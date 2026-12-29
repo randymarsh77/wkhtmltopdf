@@ -64,7 +64,7 @@ COPY . .
 
 # Build only the CLI crate (which pulls in core with qt-webkit enabled).
 # The qt-webkit feature activates the cxx-qt bridge to QWebEngineView.
-RUN cargo build --release -p wkhtmltopdf-cli --features wkhtmltopdf-core/qt-webkit
+RUN cargo build --release -p wkhtmltopdf-cli --features qt-webkit
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -126,6 +126,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Chromium has no sandbox as root, which is how GitHub runs actions.  The
+# container, made for one conversion, is what isolates the page.
+ENV QTWEBENGINE_DISABLE_SANDBOX=1
 
 # Copy the compiled binaries from the builder stage.
 COPY --from=builder /src/target/release/wkhtmltopdf   /usr/local/bin/wkhtmltopdf

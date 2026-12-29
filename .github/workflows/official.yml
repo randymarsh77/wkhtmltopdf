@@ -5,24 +5,34 @@ on:
   pull_request:
     branches: [ master ]
 
+# The conversion tests (crates/cli/tests/convert.rs) fail, and do not skip,
+# when an engine named in WKHTMLTOPDF_TEST_BACKENDS does not work.
+
 jobs:
   ci:
     name: CI (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      WKHTMLTOPDF_TEST_BACKENDS: ${{ matrix.backends }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Ubuntu 22
             os: ubuntu-22.04
+            backends: webkit,chrome
           - name: Ubuntu 24
             os: ubuntu-24.04
+            backends: webkit,chrome
           - name: macOS
             os: macos-latest
+            backends: webkit,chrome
+          # The system has no WebKit.
           - name: Windows
             os: windows-latest
+            backends: chrome
     steps:
       - name: checkout source
         uses: actions/checkout@v4
@@ -33,25 +43,35 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            xvfb \
+            xauth \
             ca-certificates
       - name: install clippy
         run: rustup component add clippy
       - name: build
         run: cargo build
+      - name: test (Linux)
+        if: runner.os == 'Linux'
+        env:
+          # The runner also has a Chromium, which AppArmor denies the sandbox
+          # that it allows Google Chrome.
+          CHROME_PATH: /usr/bin/google-chrome
+        run: xvfb-run --auto-servernum cargo test --workspace
       - name: test
-        run: cargo test
+        if: runner.os != 'Linux'
+        run: cargo test --workspace
       - name: clippy
-        run: cargo clippy -- -D warnings
-      - name: install cargo-audit
-        run: cargo install --locked cargo-audit
-      - name: audit
-        run: cargo audit
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   ci-qt-webkit:
     name: CI (Qt WebKit)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      WKHTMLTOPDF_TEST_BACKENDS: qt
     steps:
       - name: checkout source
         uses: actions/checkout@v4
@@ -71,9 +91,9 @@ jobs:
       - name: build
         run: cargo build --features qt-webkit
       - name: test
-        run: cargo test --features qt-webkit
+        run: cargo test --workspace --features qt-webkit
       - name: clippy
-        run: cargo clippy --features qt-webkit -- -D warnings
+        run: cargo clippy --workspace --all-targets --features qt-webkit -- -D warnings
 
   ci-ubuntu-25:
     name: CI (Ubuntu 25)
@@ -84,6 +104,7 @@ jobs:
       image: ubuntu:25.04
     env:
       DEBIAN_FRONTEND: noninteractive
+      WKHTMLTOPDF_TEST_BACKENDS: webkit
     steps:
       - name: install system dependencies
         run: |
@@ -93,6 +114,10 @@ jobs:
             build-essential \
             pkg-config \
             libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            xvfb \
+            xauth \
             ca-certificates
       - name: install Rust toolchain
         run: |
@@ -110,16 +135,26 @@ jobs:
       - name: test
         run: |
           . "$HOME/.cargo/env"
-          cargo test
+          xvfb-run --auto-servernum cargo test --workspace
       - name: clippy
         run: |
           . "$HOME/.cargo/env"
-          cargo clippy -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+
+  # Neither depends on the platform, so once is enough.
+  source:
+    name: Formatting and audit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: checkout source
+        uses: actions/checkout@v4
+      - name: install rustfmt
+        run: rustup component add rustfmt
+      - name: formatting
+        run: cargo fmt --all --check
       - name: install cargo-audit
-        run: |
-          . "$HOME/.cargo/env"
-          cargo install --locked cargo-audit
+        run: cargo install --locked cargo-audit
       - name: audit
-        run: |
-          . "$HOME/.cargo/env"
-          cargo audit
+        run: cargo audit

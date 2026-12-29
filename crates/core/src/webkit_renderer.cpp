@@ -1,131 +1,523 @@
-// webkit_renderer.cpp – Qt WebEngine rendering implementation.
+// webkit_renderer.cpp – Qt WebEngine rendering backend.
 //
-// This file implements the `wkhtmltopdf::render_url` function declared in
-// `webkit_renderer.h`.  It uses QWebEngineView to load the requested URL,
-// waits for the page to finish loading (with an optional JS-settle delay),
-// evaluates any requested JavaScript snippets via QWebEnginePage::runJavaScript,
-// then grabs a screenshot and returns it as PNG bytes.
-//
-// Requirements:
-//   Qt 5.6+ or Qt 6 with the WebEngineWidgets module.
-//   Must be compiled with the Qt WebEngineWidgets module linked.
+// Implements the functions declared in `webkit_renderer.h`: load a page with
+// QWebEnginePage, wait for it the way the original wkhtmltopdf does, and
+// either print it to PDF or take a picture of it.
 
 #include "wkhtmltopdf/webkit_renderer.h"
+#include "wkhtmltopdf-core/src/qt_webkit.rs.h"
 
 #include <QApplication>
 #include <QBuffer>
 #include <QByteArray>
+#include <QColor>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QImage>
+#include <QMarginsF>
+#include <QPageLayout>
+#include <QPageSize>
 #include <QPixmap>
+#include <QRandomGenerator>
 #include <QString>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
 #include <QWebEnginePage>
+#include <QWebEngineProfile>
+#include <QWebEngineScript>
 #include <QWebEngineSettings>
 #include <QWebEngineView>
 
-#include <algorithm>
-#include <iterator>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
+
+#if defined(Q_OS_MACOS)
+#include <pthread.h>
+#elif defined(Q_OS_UNIX)
+#include <unistd.h>
+#endif
 
 namespace wkhtmltopdf {
+namespace {
 
-rust::Vec<uint8_t> render_url(rust::Str url, bool js_enabled,
-                               uint32_t js_delay_ms,
-                               rust::Slice<const rust::Str> run_scripts) {
-    // Ensure a QApplication exists for the Qt event loop.  If the calling
-    // process already created one we reuse it; otherwise we own one for the
-    // duration of this call.
-    static int qt_argc = 0;
-    std::unique_ptr<QApplication> owned_app;
-    if (QApplication::instance() == nullptr) {
-        owned_app = std::make_unique<QApplication>(qt_argc, nullptr);
+QString to_qstring(const rust::String &s) {
+    return QString::fromUtf8(s.data(), static_cast<int>(s.size()));
+}
+
+// ---------------------------------------------------------------------------
+// The Qt application
+//
+// Chromium can be started only once in a process, and everything it does has
+// to happen on the thread that started it.  Callers of the library may use any
+// thread, so Qt gets one of its own, which lives until the process exits.
+// macOS allows a user interface on the main thread only; there the caller has
+// to be on it.
+// ---------------------------------------------------------------------------
+
+/// Create the QApplication on the calling thread.  It never shows a window.
+QApplication *create_application(bool sandbox) {
+    if (!sandbox) {
+        qputenv("QTWEBENGINE_DISABLE_SANDBOX", "1");
     }
-
-    QWebEngineView view;
-
-    // Apply JavaScript settings.
-    QWebEngineSettings *settings = view.page()->settings();
-    settings->setAttribute(QWebEngineSettings::JavascriptEnabled, js_enabled);
-
-    // Set a sensible default viewport size.
-    view.resize(1024, 768);
-
-    // Connect the loadFinished signal to quit the event loop, optionally
-    // honouring a post-load JS-settle delay.
-    QEventLoop loop;
-    bool page_load_ok = false;
-
-    QObject::connect(
-        &view, &QWebEngineView::loadFinished, [&](bool ok) {
-            page_load_ok = ok;
-            if (js_delay_ms > 0) {
-                QTimer::singleShot(static_cast<int>(js_delay_ms), &loop,
-                                   &QEventLoop::quit);
-            } else {
-                loop.quit();
-            }
-        });
-
-    // Build a null-terminated QString from the Rust string slice.
-    const QString qurl =
-        QString::fromUtf8(url.data(), static_cast<int>(url.size()));
-    view.load(QUrl(qurl));
-    loop.exec();
-
-    if (!page_load_ok) {
-        const std::string msg =
-            "Qt WebEngine: page load failed for URL: " +
-            std::string(url.data(), url.size());
-        throw std::runtime_error(msg);
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    // Chromium ends the whole process in this case, so say it first.
+    if (geteuid() == 0 && qgetenv("QTWEBENGINE_DISABLE_SANDBOX") != "1" &&
+        !qgetenv("QTWEBENGINE_CHROMIUM_FLAGS").contains("--no-sandbox")) {
+        throw std::runtime_error(
+            "Qt WebEngine does not run as root with its sandbox. Run as "
+            "another user, or set QTWEBENGINE_DISABLE_SANDBOX=1 if you trust "
+            "the pages you convert");
     }
+#endif
+    // QApplication keeps references to both for as long as it lives.
+    static std::vector<char *> argv;
+    static int argc;
+    const auto arg = [](const char *text) {
+        argv.push_back(const_cast<char *>(text));
+    };
+    arg("wkhtmltopdf");
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    // No display server is needed, whether or not there is one.
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        arg("-platform");
+        arg("offscreen");
+    }
+#endif
+    arg("--webEngineArgs");
+    arg("--disable-gpu");
+    argc = static_cast<int>(argv.size());
+    argv.push_back(nullptr);
 
-    // Execute any user-provided JavaScript snippets sequentially.  Each
-    // script is run via QWebEnginePage::runJavaScript; a local QEventLoop
-    // is used to block until the asynchronous callback fires, making the
-    // execution effectively synchronous from the caller's perspective.
-    //
-    // Note: Qt WebEngine's runJavaScript callback receives the script's
-    // return value as a QVariant but does not surface JavaScript runtime
-    // errors (exceptions are swallowed by the engine).  The flag guard
-    // below prevents a stall if the callback fires before exec() is reached.
-    if (js_enabled && !run_scripts.empty()) {
-        QWebEnginePage *page = view.page();
-        for (const rust::Str &script : run_scripts) {
-            const QString qscript =
-                QString::fromUtf8(script.data(), static_cast<int>(script.size()));
-            QEventLoop script_loop;
-            bool script_done = false;
-            page->runJavaScript(qscript, [&script_loop, &script_done](const QVariant &) {
-                script_done = true;
-                script_loop.quit();
+    if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND")) {
+        qputenv("QT_QUICK_BACKEND", "software");
+    }
+    auto *app = new QApplication(argc, argv.data());
+    // It has to outlive the view of the first picture.
+    app->setQuitOnLastWindowClosed(false);
+    return app;
+}
+
+#if defined(Q_OS_MACOS)
+
+void on_qt_thread(bool sandbox, const std::function<void()> &work) {
+    if (pthread_main_np() == 0) {
+        throw std::runtime_error(
+            "on macOS, Qt WebEngine has to be called from the main thread");
+    }
+    if (QCoreApplication::instance() == nullptr) {
+        create_application(sandbox);
+    }
+    work();
+}
+
+#else
+
+/// The thread runs one piece of work after another and no event loop between
+/// them.  The loops of the work are then its outermost ones: started from
+/// within another, Chromium now and then never sees that it has something to do.
+class QtThread {
+  public:
+    /// Run `work` on the Qt thread and wait for it.  One at a time.
+    static void run(bool sandbox, const std::function<void()> &work) {
+        static std::mutex mutex;
+        const std::lock_guard<std::mutex> one_at_a_time(mutex);
+        if (qt == nullptr) {
+            std::exception_ptr error;
+            auto starting = std::make_unique<QtThread>();
+            starting->hand_over([&] {
+                try {
+                    starting->app_.reset(create_application(sandbox));
+                } catch (...) {
+                    error = std::current_exception();
+                }
             });
-            if (!script_done) {
-                script_loop.exec();
+            if (error) {
+                std::rethrow_exception(error);
             }
+            qt = starting.release();
+        }
+        qt->hand_over(work);
+        // Chromium has to stop before the process ends, and while everything
+        // Qt keeps in static variables is still there.  Those are made as they
+        // are needed and are destroyed in reverse order, so the handler that
+        // stops it has to be younger than all of them.
+        std::atexit([] {
+            delete qt;
+            qt = nullptr;
+        });
+    }
+
+    QtThread() : thread_([this] { serve(); }) {}
+
+    ~QtThread() {
+        hand_over([this] {
+            app_.reset();
+            stop_ = true;
+        });
+        thread_.join();
+    }
+
+    QtThread(const QtThread &) = delete;
+    QtThread &operator=(const QtThread &) = delete;
+
+  private:
+    void hand_over(const std::function<void()> &work) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        work_ = &work;
+        changed_.notify_all();
+        changed_.wait(lock, [this] { return work_ == nullptr; });
+    }
+
+    void serve() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stop_) {
+            changed_.wait(lock, [this] { return work_ != nullptr; });
+            (*work_)();
+            work_ = nullptr;
+            changed_.notify_all();
         }
     }
 
-    // Grab the rendered viewport as a QPixmap and encode to PNG.
-    const QPixmap pixmap = view.grab();
-    QByteArray png_bytes;
-    {
-        QBuffer buffer(&png_bytes);
-        buffer.open(QIODevice::WriteOnly);
-        pixmap.save(&buffer, "PNG");
+    static QtThread *qt;
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    const std::function<void()> *work_ = nullptr;
+    bool stop_ = false;
+    std::unique_ptr<QApplication> app_;
+    std::thread thread_; // last, because it uses the others
+};
+
+QtThread *QtThread::qt = nullptr;
+
+void on_qt_thread(bool sandbox, const std::function<void()> &work) {
+    // A host program with a Qt application of its own keeps it.
+    static const bool host_has_app = QCoreApplication::instance() != nullptr;
+    if (!host_has_app) {
+        QtThread::run(sandbox, work);
+    } else if (QCoreApplication::instance()->thread() ==
+               QThread::currentThread()) {
+        work();
+    } else {
+        throw std::runtime_error("this program has its own QApplication; call "
+                                 "Qt WebEngine from the thread it lives on");
+    }
+}
+
+#endif
+
+/// Run `render` on the Qt thread and hand its result or exception back.
+rust::Vec<uint8_t> render_on_qt_thread(bool sandbox,
+                                       const std::function<QByteArray()> &render) {
+    QByteArray bytes;
+    std::exception_ptr error;
+    on_qt_thread(sandbox, [&] {
+        // An exception must not travel through Qt's event loop.
+        try {
+            bytes = render();
+        } catch (...) {
+            error = std::current_exception();
+        }
+    });
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    rust::Vec<uint8_t> result;
+    result.reserve(static_cast<std::size_t>(bytes.size()));
+    for (const char byte : bytes) {
+        result.push_back(static_cast<uint8_t>(byte));
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// A page that answers dialogs itself, as the original does: there is nobody
+/// to click them away.
+class Page : public QWebEnginePage {
+  public:
+    Page(QWebEngineProfile *profile, bool debug_javascript)
+        : QWebEnginePage(profile), debug_javascript_(debug_javascript) {
+        connect(this, &QWebEnginePage::renderProcessTerminated, this,
+                [this] { crashed_ = true; });
     }
 
-    // Copy the PNG bytes into a rust::Vec<uint8_t>.
-    rust::Vec<uint8_t> result;
-    result.reserve(static_cast<std::size_t>(png_bytes.size()));
-    const auto *data =
-        reinterpret_cast<const uint8_t *>(png_bytes.constData());
-    std::copy(data, data + png_bytes.size(), std::back_inserter(result));
-    return result;
+    void load_and_wait(const QtPageRequest &request) {
+        bool loaded = false;
+        bool ok = false;
+        const auto connection =
+            connect(this, &QWebEnginePage::loadFinished, this, [&](bool result) {
+                loaded = true;
+                ok = result;
+            });
+        load(QUrl(to_qstring(request.url)));
+        // Nobody sees it, but Chromium slows down the timers of hidden pages.
+        // It has to be told after there is something to show.
+        setVisible(true);
+        wait_until([&] { return loaded; });
+        disconnect(connection);
+        if (!ok) {
+            throw std::runtime_error("page load failed: " +
+                                     std::string(request.url));
+        }
+
+        // The original's order: scripts, window.status, delay.
+        if (request.enable_javascript) {
+            for (const rust::String &script : request.run_scripts) {
+                evaluate(to_qstring(script), QWebEngineScript::MainWorld);
+            }
+            const QString status = to_qstring(request.window_status);
+            while (!status.isEmpty() &&
+                   evaluate(QStringLiteral("window.status"),
+                            QWebEngineScript::MainWorld)
+                           .toString() != status) {
+                pause(50);
+            }
+        }
+        pause(static_cast<int>(request.js_delay_ms));
+    }
+
+    /// Evaluate a script and wait for its value.
+    QVariant evaluate(const QString &script, quint32 world) {
+        // Shared, because the engine also answers when the page is destroyed,
+        // which is after this function if it throws.
+        const auto answer = std::make_shared<std::optional<QVariant>>();
+        runJavaScript(script, world,
+                      [answer](const QVariant &value) { *answer = value; });
+        wait_until([&] { return answer->has_value(); });
+        return **answer;
+    }
+
+    /// Process events until `done`.  Throws when the page's process ends,
+    /// because nothing would ever happen again.
+    void wait_until(const std::function<bool()> &done) {
+        QEventLoop loop;
+        QTimer poll;
+        connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (crashed_ || done()) {
+                loop.quit();
+            }
+        });
+        poll.start(5);
+        while (!done()) {
+            if (crashed_) {
+                throw std::runtime_error(
+                    "Qt WebEngine: the process that renders the page ended");
+            }
+            loop.exec();
+        }
+    }
+
+    void pause(int milliseconds) {
+        QElapsedTimer timer;
+        timer.start();
+        wait_until([&] { return timer.elapsed() >= milliseconds; });
+    }
+
+  protected:
+    void javaScriptAlert(const QUrl &, const QString &) override {}
+
+    bool javaScriptConfirm(const QUrl &, const QString &) override {
+        return true;
+    }
+
+    bool javaScriptPrompt(const QUrl &, const QString &,
+                          const QString &default_value,
+                          QString *result) override {
+        *result = default_value;
+        return true;
+    }
+
+    void javaScriptConsoleMessage(JavaScriptConsoleMessageLevel,
+                                  const QString &message, int line,
+                                  const QString &source) override {
+        if (debug_javascript_) {
+            std::fprintf(stderr, "%s:%d %s\n", qUtf8Printable(source), line,
+                         qUtf8Printable(message));
+        }
+    }
+
+  private:
+    bool debug_javascript_;
+    bool crashed_ = false;
+};
+
+void apply_settings(QWebEngineSettings &settings, const QtPageRequest &request) {
+    settings.setAttribute(QWebEngineSettings::JavascriptEnabled,
+                          request.enable_javascript);
+    settings.setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
+    settings.setAttribute(QWebEngineSettings::AutoLoadImages,
+                          request.load_images);
+    settings.setAttribute(QWebEngineSettings::PrintElementBackgrounds,
+                          request.print_backgrounds);
+    settings.setAttribute(QWebEngineSettings::PluginsEnabled,
+                          request.enable_plugins);
+    settings.setAttribute(QWebEngineSettings::ShowScrollBars, false);
+    // A page that does not load is an error, not a picture of an error page.
+    settings.setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
+    if (request.minimum_font_size > 0) {
+        settings.setFontSize(QWebEngineSettings::MinimumFontSize,
+                             request.minimum_font_size);
+    }
+    if (!request.default_encoding.empty()) {
+        settings.setDefaultTextEncoding(to_qstring(request.default_encoding));
+    }
+}
+
+/// Resize the view and wait until the page has been laid out for it.
+void resize(QWebEngineView &view, Page &page, const QSize &size) {
+    view.resize(size);
+    // Two animation frames after the resize the new layout is there.  The
+    // script runs in a world of its own, where the page cannot see it.
+    page.evaluate(QStringLiteral("window.painted = false;"
+                                 "requestAnimationFrame(() =>"
+                                 "  requestAnimationFrame(() => {"
+                                 "    window.painted = true;"
+                                 "  }));"),
+                  QWebEngineScript::ApplicationWorld);
+    while (!page.evaluate(QStringLiteral("window.painted"),
+                          QWebEngineScript::ApplicationWorld)
+                .toBool()) {
+        page.pause(10);
+    }
+}
+
+/// Take a picture of the page as it is now.
+///
+/// The view shows a frame some time after Chromium has drawn it, and does not
+/// say which one it shows.  So put a mark in the corner of the page, wait until
+/// it is in the view, remove it, and wait until it is gone: that frame was
+/// drawn after everything before this call.
+QImage take_picture(QWebEngineView &view, Page &page) {
+    const QColor mark = QColor::fromRgb(QRandomGenerator::global()->generate());
+    const auto wait_for_mark = [&](bool expected) {
+        QElapsedTimer timer;
+        timer.start();
+        for (;;) {
+            const QImage image = view.grab().toImage();
+            const bool there =
+                !image.isNull() && image.pixelColor(0, 0).rgb() == mark.rgb();
+            if (there == expected) {
+                return image;
+            }
+            // Something of the page may cover the corner.
+            if (expected && timer.elapsed() > 5000) {
+                return image;
+            }
+            page.pause(20);
+        }
+    };
+    page.evaluate(
+        QStringLiteral(
+            "window.mark = document.createElement('div');"
+            "mark.style.cssText = 'all:initial;position:fixed;left:0;top:0;"
+            "width:4px;height:4px;z-index:2147483647;background:%1';"
+            "document.documentElement.appendChild(mark);")
+            .arg(mark.name()),
+        QWebEngineScript::ApplicationWorld);
+    wait_for_mark(true);
+    page.evaluate(QStringLiteral("mark.remove();"),
+                  QWebEngineScript::ApplicationWorld);
+    return wait_for_mark(false);
+}
+
+} // namespace
+
+rust::Vec<uint8_t> render_png(const QtPageRequest &request,
+                              const QtImageGeometry &geometry) {
+    return render_on_qt_thread(request.sandbox, [&] {
+        QWebEngineProfile profile; // off the record
+        Page page(&profile, request.debug_javascript);
+        apply_settings(*page.settings(), request);
+
+        QWebEngineView view;
+        view.setPage(&page);
+        view.setAttribute(Qt::WA_DontShowOnScreen);
+        view.resize(geometry.width, geometry.height > 0 ? geometry.height : 10);
+        view.show();
+        page.load_and_wait(request);
+
+        QSize size = view.size();
+        const auto content = [&page] {
+            const QSizeF contents = page.contentsSize();
+            return QSize(static_cast<int>(std::ceil(contents.width())),
+                         static_cast<int>(std::ceil(contents.height())));
+        };
+        resize(view, page, size);
+        if (geometry.smart_width && content().width() > size.width()) {
+            size.setWidth(content().width());
+            resize(view, page, size);
+        }
+        if (geometry.height <= 0) {
+            size.setHeight(content().height());
+            resize(view, page, size);
+        }
+
+        const QImage image = take_picture(view, page);
+        QByteArray png;
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        if (image.isNull() || !image.save(&buffer, "PNG")) {
+            throw std::runtime_error(
+                "Qt WebEngine: could not take a picture of the page");
+        }
+        return png;
+    });
+}
+
+rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
+                              const QtPdfGeometry &geometry) {
+    return render_on_qt_thread(request.sandbox, [&] {
+        // In whole points, as the original writes them.  Chromium rounds down,
+        // and Qt replaces a size within half a point of one it knows, such as
+        // A4, by its own, which is a fraction less than that.  So stay more than
+        // half a point above.
+        const auto inches = [](double mm) {
+            return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
+        };
+        const QPageSize size(QSizeF(inches(geometry.page_width_mm),
+                                    inches(geometry.page_height_mm)),
+                             QPageSize::Inch, QString(), QPageSize::ExactMatch);
+        const QMarginsF margins(geometry.margin_left_mm, geometry.margin_top_mm,
+                                geometry.margin_right_mm,
+                                geometry.margin_bottom_mm);
+        QPageLayout layout(size, QPageLayout::Portrait, QMarginsF(),
+                           QPageLayout::Millimeter);
+        if (!layout.isValid() || !layout.setMargins(margins) ||
+            layout.paintRect().isEmpty()) {
+            throw std::runtime_error("the margins leave no room on the page");
+        }
+
+        QWebEngineProfile profile; // off the record
+        Page page(&profile, request.debug_javascript);
+        apply_settings(*page.settings(), request);
+        page.load_and_wait(request);
+
+        // Shared for the same reason as in `evaluate`.
+        const auto pdf = std::make_shared<std::optional<QByteArray>>();
+        page.printToPdf([pdf](const QByteArray &bytes) { *pdf = bytes; },
+                        layout);
+        page.wait_until([&] { return pdf->has_value(); });
+        if ((*pdf)->isEmpty()) {
+            throw std::runtime_error("Qt WebEngine: could not print the page");
+        }
+        return **pdf;
+    });
 }
 
 } // namespace wkhtmltopdf

@@ -4,12 +4,17 @@
 //! by the Rust `ImageConverter`.  The output is compared pixel-by-pixel against
 //! a stored reference image under `fixtures/references/`.
 //!
-//! # First-run / reference generation
+//! # Where it runs
 //!
-//! When no reference image exists for a fixture the current rendering is saved
-//! as the new reference and the test passes immediately.  Set the env var
-//! `VISUAL_UPDATE_REFS=true` to force regeneration of **all** reference images
-//! regardless of whether they already exist.
+//! The references hold for one version of one engine with one set of fonts: Qt
+//! WebEngine on the runner of `.github/workflows/visual-regression.yml`.  That
+//! workflow sets `VISUAL_REGRESSION=true`, and everything has to work there.
+//! Without the variable these tests do nothing.
+//!
+//! # Reference generation
+//!
+//! Set `VISUAL_UPDATE_REFS=true` as well to write **all** reference images anew.
+//! A fixture without a reference fails.
 //!
 //! # Configurable threshold
 //!
@@ -24,17 +29,11 @@
 //! `CARGO_TARGET_TMPDIR` (or the system temp dir as a fallback).  Diff images
 //! are always written, even for passing fixtures, so they can be uploaded as
 //! CI artifacts for inspection.
-//!
-//! # Qt WebKit backend availability
-//!
-//! If the Qt WebKit backend is unavailable (e.g. Qt is not installed
-//! on the host) each test is skipped with an informational message rather than
-//! failing, so the suite remains green in environments without Qt WebKit.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wkhtmltopdf_core::{ConvertError, Converter as _};
+use wkhtmltopdf_core::Converter as _;
 use wkhtmltopdf_diff::{diff_images, DiffOptions};
 use wkhtmltopdf_image::ImageConverter;
 use wkhtmltopdf_settings::ImageGlobal;
@@ -42,6 +41,13 @@ use wkhtmltopdf_settings::ImageGlobal;
 // ---------------------------------------------------------------------------
 // Configuration helpers
 // ---------------------------------------------------------------------------
+
+/// Whether an environment variable is set to a true value.
+fn is_true(variable: &str) -> bool {
+    std::env::var(variable)
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false)
+}
 
 /// Maximum allowed diff percentage.  Reads `VISUAL_DIFF_THRESHOLD`; defaults
 /// to `5.0`.
@@ -54,9 +60,7 @@ fn threshold() -> f64 {
 
 /// Whether to unconditionally regenerate all reference images.
 fn update_refs() -> bool {
-    std::env::var("VISUAL_UPDATE_REFS")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false)
+    is_true("VISUAL_UPDATE_REFS")
 }
 
 /// Directory where diff images are written.
@@ -96,29 +100,19 @@ fn fixtures_dir() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// Render `<fixture>.html` to PNG bytes using [`ImageConverter`].
-///
-/// Returns `None` when the headless browser backend is unavailable so the
-/// caller can skip the test gracefully.
-fn try_render_fixture(name: &str) -> Option<Vec<u8>> {
+fn render_fixture(name: &str) -> Vec<u8> {
     let html_path = fixtures_dir().join(format!("{}.html", name));
     assert!(html_path.exists(), "fixture not found: {:?}", html_path);
 
-    let mut settings = ImageGlobal::default();
-    settings.page = Some(html_path.to_string_lossy().to_string());
+    let settings = ImageGlobal {
+        page: Some(html_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
 
     let converter = ImageConverter::new(settings);
-    match converter.convert() {
-        Ok(bytes) => Some(bytes),
-        // ConvertError::Render wraps RenderError::BackendUnavailable when the
-        // Qt WebKit backend cannot be located or initialised.  Treat this as
-        // a graceful skip so the suite stays green in environments without
-        // Qt WebKit (e.g. plain Rust CI without Qt installed).
-        Err(ConvertError::Render(ref msg)) if msg.contains("browser backend unavailable") => {
-            eprintln!("SKIP '{}': headless browser unavailable – {}", name, msg);
-            None
-        }
-        Err(e) => panic!("ImageConverter failed for fixture '{}': {}", name, e),
-    }
+    converter
+        .convert()
+        .unwrap_or_else(|e| panic!("ImageConverter failed for fixture '{}': {}", name, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -128,17 +122,17 @@ fn try_render_fixture(name: &str) -> Option<Vec<u8>> {
 /// Run the visual regression harness for a single HTML fixture.
 ///
 /// Steps:
-/// 1. Render the fixture to PNG (skip gracefully when Qt WebKit is absent).
-/// 2. If `VISUAL_UPDATE_REFS=true` **or** no reference exists → save as new
-///    reference and return (test passes).
+/// 1. Render the fixture to PNG.
+/// 2. If `VISUAL_UPDATE_REFS=true` → save as new reference and return (test
+///    passes).
 /// 3. Otherwise compare against the stored reference with [`diff_images`].
 /// 4. Write the annotated diff image to the output directory.
 /// 5. Fail if `diff_percentage > threshold`.
 fn run_visual_fixture(name: &str) {
-    let actual_png = match try_render_fixture(name) {
-        Some(bytes) => bytes,
-        None => return, // skip — browser unavailable
-    };
+    if !is_true("VISUAL_REGRESSION") {
+        return;
+    }
+    let actual_png = render_fixture(name);
 
     let refs_dir = references_dir();
     let ref_path = refs_dir.join(format!("{}.png", name));
@@ -146,7 +140,7 @@ fn run_visual_fixture(name: &str) {
     // ------------------------------------------------------------------
     // Reference generation / update
     // ------------------------------------------------------------------
-    if update_refs() || !ref_path.exists() {
+    if update_refs() {
         fs::create_dir_all(&refs_dir).expect("create references directory");
         fs::write(&ref_path, &actual_png).unwrap_or_else(|e| {
             panic!(
@@ -154,16 +148,7 @@ fn run_visual_fixture(name: &str) {
                 name, ref_path, e
             )
         });
-        println!(
-            "Reference {} for '{}': {}",
-            if update_refs() {
-                "updated"
-            } else {
-                "generated"
-            },
-            name,
-            ref_path.display()
-        );
+        println!("Reference updated for '{}': {}", name, ref_path.display());
         return;
     }
 

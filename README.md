@@ -3,8 +3,8 @@
 > **Project status: Active** — This project has been rewritten in Rust.
 
 `wkhtmltopdf` and `wkhtmltoimage` are command-line tools that render HTML into
-PDF and various image formats.  The rendering is performed by the Qt WebKit
-engine, so no display server is required.
+PDF and various image formats.  A browser engine renders the pages; see
+[Rendering engines](#rendering-engines).
 
 This repository contains a complete Rust reimplementation of the original
 `wkhtmltopdf` / `wkhtmltoimage` tooling.  The C FFI layer (`libwkhtmltox`) is
@@ -20,7 +20,7 @@ The workspace is organised into focused crates under the `crates/` directory:
 | Crate | Description |
 |---|---|
 | `settings` (`wkhtmltopdf-settings`) | Strongly-typed settings structs and enums for every PDF and image option. |
-| `core` (`wkhtmltopdf-core`) | `Renderer` trait, `HeadlessRenderer` (Qt WebKit engine), shared error types. |
+| `core` (`wkhtmltopdf-core`) | `Renderer` trait, the rendering engines, shared error types. |
 | `pdf` (`wkhtmltopdf-pdf`) | `PdfConverter` — multi-page PDF pipeline: margins, headers/footers, TOC, PDF/A, metadata. |
 | `image` (`wkhtmltopdf-image`) | `ImageConverter` — PNG/JPEG/BMP/SVG capture with crop, resize, and DPI support. |
 | `ffi` (`wkhtmltox`) | `cdylib` that re-exports the original `libwkhtmltox` C ABI using the Rust implementation. |
@@ -30,13 +30,29 @@ The workspace is organised into focused crates under the `crates/` directory:
 
 ### Key design choices
 
-* **Qt WebKit** is used for all HTML rendering, matching the original
-  wkhtmltopdf behaviour.  Enable with the `qt-webkit` feature flag.
-* **`printpdf`** assembles multi-page PDF documents.
-* **`ureq`** fetches remote HTML resources.
+* **A browser engine** renders the pages, chosen with `--backend`.
+* **`lopdf`** joins the documents of several inputs.
+* **`printpdf`** and **`ureq`** make up the `printpdf` backend, which needs no
+  browser engine and supports little CSS and no JavaScript.
 * **`image` crate** handles image encode/decode and transforms.
 * All settings are serialisable (`serde`) so they can be embedded in larger
   application configurations.
+
+### Rendering engines
+
+| `--backend` | Engine | Available |
+|---|---|---|
+| `webkit` | The system's WebKit: WebKit.framework or WebKitGTK | macOS; Linux when built with WebKitGTK installed. Needs a display (`xvfb-run` will do). The default. |
+| `qt` | Qt WebEngine | Builds with the `qt-webkit` feature, where it is the default. Needs no display. |
+| `chrome` | An installed Chrome or Chromium | Everywhere; set `CHROME_PATH` if it is not found. |
+| `printpdf` | None, pure Rust | Everywhere, PDF only. |
+
+The `qt` backend reports options it does not support, on stderr.  The others
+ignore them silently for now.
+
+Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
+container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
+the pages you convert.
 
 ---
 
@@ -48,8 +64,11 @@ The workspace is organised into focused crates under the `crates/` directory:
 # Rust toolchain
 curl https://sh.rustup.rs -sSf | sh
 
-# Qt 5 development libraries (required for the qt-webkit rendering backend)
-sudo apt-get install -y qt5-default libqt5webkit5-dev libqt5webenginewidgets5
+# WebKitGTK, for the webkit backend
+sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev
+
+# Or Qt 6 WebEngine, for the qt backend
+sudo apt-get install -y qt6-webengine-dev qt6-base-dev libgl-dev
 
 # Optional: fonts for full Unicode / CJK support
 sudo apt-get install -y fonts-noto fonts-noto-cjk
@@ -61,8 +80,9 @@ sudo apt-get install -y fonts-noto fonts-noto-cjk
 # Rust toolchain
 curl https://sh.rustup.rs -sSf | sh
 
-# Qt 5 via Homebrew (includes WebKit)
-brew install qt@5
+# The webkit backend uses the WebKit that comes with macOS.
+# Qt 6, only for builds with the qt-webkit feature (not tested on macOS yet)
+brew install qt
 
 # Optional: additional fonts
 brew install --cask font-noto-sans
@@ -71,9 +91,8 @@ brew install --cask font-noto-sans
 ### Windows
 
 1. Install the [Rust toolchain](https://rustup.rs/).
-2. Install [Qt 5](https://www.qt.io/download) including the `Qt WebKit` or
-   `Qt WebEngine` module.
-3. Ensure the Qt `bin/` directory is on your `PATH`.
+2. Install Chrome and convert with `--backend chrome`.  Windows has no WebKit
+   for the default backend to use.
 
 ---
 
@@ -87,7 +106,7 @@ cd wkhtmltopdf
 # Build all workspace crates (debug)
 cargo build
 
-# Build with the Qt WebKit rendering backend enabled
+# Build with the Qt WebEngine rendering backend
 cargo build --features qt-webkit
 
 # Build release binaries
@@ -151,11 +170,14 @@ wkhtmltoimage --crop-x 10 --crop-y 10 --crop-w 800 --crop-h 600 page.html out.pn
 # Unit and integration tests
 cargo test
 
-# Visual regression tests only
-cargo test -p wkhtmltopdf-tests visual_regression
+# Conversions with the engines you name (they have to be there)
+WKHTMLTOPDF_TEST_BACKENDS=webkit,chrome cargo test -p wkhtmltopdf-cli --test convert
+
+# Visual regression tests only (the references hold for CI's fonts)
+VISUAL_REGRESSION=true cargo test -p wkhtmltopdf-tests --features qt-webkit visual_regression
 
 # Force regeneration of all reference images
-VISUAL_UPDATE_REFS=true cargo test -p wkhtmltopdf-tests visual_regression
+VISUAL_REGRESSION=true VISUAL_UPDATE_REFS=true cargo test -p wkhtmltopdf-tests --features qt-webkit visual_regression
 ```
 
 ### Visual regression test suite
@@ -170,22 +192,23 @@ How it works:
 
 1. Each HTML fixture under `crates/tests/fixtures/` is rendered to PNG by
    `ImageConverter`.
-2. On the first run (or when `VISUAL_UPDATE_REFS=true`) the PNG is saved as the
-   reference image in `crates/tests/fixtures/references/`.
-3. On subsequent runs the new PNG is compared pixel-by-pixel against the stored
+2. When `VISUAL_UPDATE_REFS=true` the PNG is saved as the reference image in `crates/tests/fixtures/references/`.
+3. Otherwise the new PNG is compared pixel-by-pixel against the stored
    reference using the `wkhtmltopdf-diff` crate.
 4. The test fails if the diff percentage exceeds the threshold set by
    `VISUAL_DIFF_THRESHOLD` (default `5.0`%).
 5. An annotated diff image is always written to the output directory
    (`VISUAL_REGRESSION_OUTPUT_DIR`) so failing pixels can be inspected as CI
    artefacts.
-6. If the Qt WebKit backend is unavailable the test is **skipped**
-   (rather than failed) so the suite stays green in minimal CI environments.
+6. Without `VISUAL_REGRESSION=true` the suite does nothing.  The references
+   hold for the engine and fonts of the workflow that compares them,
+   `.github/workflows/visual-regression.yml`, which can also regenerate them.
 
 Environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
+| `VISUAL_REGRESSION` | `false` | Set to `true` to run the comparison at all. |
 | `VISUAL_UPDATE_REFS` | `false` | Set to `true` to regenerate all reference images. |
 | `VISUAL_DIFF_THRESHOLD` | `5.0` | Maximum allowed diff percentage before a test fails. |
 | `VISUAL_REGRESSION_OUTPUT_DIR` | `$CARGO_TARGET_TMPDIR/visual_regression_diffs` | Where diff PNG images are written. |

@@ -14,8 +14,10 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer};
 use wkhtmltopdf_core::ChromeRenderer;
+use wkhtmltopdf_core::{
+    ignored_option_warnings, ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer,
+};
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
 // ---------------------------------------------------------------------------
@@ -102,12 +104,16 @@ impl Converter for ImageConverter {
                     .render(&input)
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
-            RenderBackend::Printpdf => {
-                let renderer = HeadlessRenderer::with_js_settings(
-                    self.settings.web.enable_javascript,
-                    self.settings.load_page.js_delay,
-                    self.settings.load_page.run_script.clone(),
-                );
+            // printpdf has no picture of its own to offer; it always came here.
+            RenderBackend::Qt | RenderBackend::Printpdf => {
+                let mut renderer =
+                    HeadlessRenderer::from_settings(&self.settings.web, &self.settings.load_page)
+                        .map_err(|e| ConvertError::Render(e.to_string()))?;
+                if let Some(w) = self.settings.screen_width.filter(|w| *w > 0) {
+                    renderer.viewport_width = w;
+                }
+                renderer.viewport_height = self.settings.screen_height.unwrap_or(0);
+                renderer.smart_width = self.settings.smart_width;
                 renderer
                     .render(&input)
                     .map_err(|e| ConvertError::Render(e.to_string()))?
@@ -120,11 +126,28 @@ impl Converter for ImageConverter {
         // Apply crop settings when any crop dimension is non-zero.
         let img = apply_crop(img, &self.settings)?;
 
-        // Resize to screen_width if requested, preserving aspect ratio.
-        let img = apply_resize(img, &self.settings);
+        // Resize to screen_width if requested, preserving aspect ratio.  The Qt
+        // backend already laid the page out at that width: a picture that is
+        // wider or narrower is so because of smart width or a crop.
+        let img = match self.backend {
+            RenderBackend::Qt | RenderBackend::Printpdf => img,
+            _ => apply_resize(img, &self.settings),
+        };
 
         // Encode to the target format.
         encode_image(img, &self.settings)
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        if !matches!(self.backend, RenderBackend::Qt | RenderBackend::Printpdf) {
+            return Vec::new();
+        }
+        let s = &self.settings;
+        let mut ignored = HeadlessRenderer::ignored_options(&s.web, &s.load_page);
+        ignored.extend(s.dpi.is_some().then_some("--dpi"));
+        ignored.extend(s.transparent.then_some("--transparent"));
+        ignored.extend(s.load_global.cookie_jar.is_some().then_some("--cookie-jar"));
+        ignored_option_warnings(ignored)
     }
 }
 
@@ -321,12 +344,14 @@ mod tests {
     #[test]
     fn apply_crop_with_dimensions() {
         let img = DynamicImage::new_rgb8(100, 200);
-        let mut settings = ImageGlobal::default();
-        settings.crop = CropSettings {
-            left: 10,
-            top: 20,
-            width: 50,
-            height: 80,
+        let settings = ImageGlobal {
+            crop: CropSettings {
+                left: 10,
+                top: 20,
+                width: 50,
+                height: 80,
+            },
+            ..Default::default()
         };
         let result = apply_crop(img, &settings).unwrap();
         assert_eq!(result.width(), 50);
@@ -336,12 +361,14 @@ mod tests {
     #[test]
     fn apply_crop_zero_width_means_to_edge() {
         let img = DynamicImage::new_rgb8(100, 200);
-        let mut settings = ImageGlobal::default();
-        settings.crop = CropSettings {
-            left: 10,
-            top: 0,
-            width: 0,
-            height: 100,
+        let settings = ImageGlobal {
+            crop: CropSettings {
+                left: 10,
+                top: 0,
+                width: 0,
+                height: 100,
+            },
+            ..Default::default()
         };
         let result = apply_crop(img, &settings).unwrap();
         assert_eq!(result.width(), 90); // 100 - 10
@@ -359,8 +386,10 @@ mod tests {
     #[test]
     fn apply_resize_to_screen_width() {
         let img = DynamicImage::new_rgb8(200, 100);
-        let mut settings = ImageGlobal::default();
-        settings.screen_width = Some(100);
+        let settings = ImageGlobal {
+            screen_width: Some(100),
+            ..Default::default()
+        };
         let result = apply_resize(img, &settings);
         assert_eq!(result.width(), 100);
     }
@@ -377,8 +406,10 @@ mod tests {
     #[test]
     fn encode_image_jpeg() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("jpg".into());
+        let settings = ImageGlobal {
+            format: Some("jpg".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         // JPEG files start with 0xFF 0xD8.
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
@@ -387,8 +418,10 @@ mod tests {
     #[test]
     fn encode_image_bmp() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("bmp".into());
+        let settings = ImageGlobal {
+            format: Some("bmp".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         // BMP files start with 'BM'.
         assert_eq!(&bytes[..2], b"BM");
@@ -397,8 +430,10 @@ mod tests {
     #[test]
     fn encode_image_svg_contains_xml() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("svg".into());
+        let settings = ImageGlobal {
+            format: Some("svg".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         let s = String::from_utf8(bytes).unwrap();
         assert!(s.contains("<svg"));

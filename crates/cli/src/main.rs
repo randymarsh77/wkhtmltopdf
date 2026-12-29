@@ -1,5 +1,12 @@
 use clap::Parser;
 
+/// Builds with Qt WebEngine use it unless told otherwise.
+const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
+    "qt"
+} else {
+    "webkit"
+};
+
 /// Convert one or more HTML pages into a PDF document.
 ///
 /// Usage: wkhtmltopdf \[GLOBAL OPTION\]... \[PAGE_URL\]... \<output file\>
@@ -20,8 +27,8 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Global options
     // -----------------------------------------------------------------------
-    /// Rendering backend: webkit (default, native WebKit), chrome (headless Chrome), or printpdf (pure Rust).
-    #[arg(long, value_name = "backend", value_parser = ["webkit", "chrome", "printpdf"], default_value = "webkit")]
+    /// Rendering backend: qt (Qt WebEngine, in builds with the qt-webkit feature), webkit (native WebKit), chrome (headless Chrome), or printpdf (pure Rust).
+    #[arg(long, value_name = "backend", value_parser = ["qt", "webkit", "chrome", "printpdf"], default_value = DEFAULT_BACKEND)]
     pub backend: String,
 
     /// Collate when printing multiple copies (default: enabled).
@@ -581,6 +588,7 @@ fn main() {
 
     // Select rendering backend.
     let backend = match cli.backend.as_str() {
+        "qt" => wkhtmltopdf_settings::RenderBackend::Qt,
         "chrome" => wkhtmltopdf_settings::RenderBackend::Chrome,
         "printpdf" => wkhtmltopdf_settings::RenderBackend::Printpdf,
         _ => wkhtmltopdf_settings::RenderBackend::Webkit,
@@ -602,6 +610,14 @@ fn main() {
 
     // Run the conversion.
     use wkhtmltopdf_core::Converter;
+    if matches!(
+        converter.global().log_level,
+        wkhtmltopdf_settings::LogLevel::Warn | wkhtmltopdf_settings::LogLevel::Info
+    ) {
+        for warning in converter.warnings() {
+            eprintln!("Warning: {warning}");
+        }
+    }
     let pdf_bytes = match converter.convert() {
         Ok(bytes) => bytes,
         Err(e) => {

@@ -18,7 +18,7 @@ use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 /// 1. `CHROME_PATH` environment variable (explicit user override).
 /// 2. Well-known binary names on `$PATH`: `chromium`, `chromium-browser`,
 ///    `google-chrome-stable`, `google-chrome`.
-/// 3. macOS application bundle paths.
+/// 3. The usual installation paths on macOS and Windows.
 fn find_chrome() -> Result<PathBuf, RenderError> {
     // 1. Explicit env-var override.
     if let Ok(p) = std::env::var("CHROME_PATH") {
@@ -58,6 +58,17 @@ fn find_chrome() -> Result<PathBuf, RenderError> {
         ];
         for p in &mac_paths {
             let path = PathBuf::from(p);
+            if path.exists() {
+                return Ok(path);
+            }
+        }
+    }
+
+    // 3. Windows installations, for the machine or for the user.
+    #[cfg(target_os = "windows")]
+    for root in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+        if let Some(root) = std::env::var_os(root) {
+            let path = PathBuf::from(root).join(r"Google\Chrome\Application\chrome.exe");
             if path.exists() {
                 return Ok(path);
             }
@@ -109,15 +120,9 @@ impl Renderer for ChromeRenderer {
         let mut cmd = Command::new(&chrome);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
-            .arg(format!(
-                "--screenshot={}",
-                screenshot_path.display()
-            ))
+            .arg(format!("--screenshot={}", screenshot_path.display()))
             .arg("--window-size=1280,960")
-            .arg(format!(
-                "--virtual-time-budget={}",
-                self.js_delay
-            ))
+            .arg(format!("--virtual-time-budget={}", self.js_delay))
             .arg("--hide-scrollbars");
 
         if self.no_sandbox {
@@ -182,7 +187,7 @@ impl Default for ChromePdfOptions {
         Self {
             page_width_inches: 8.27,
             page_height_inches: 11.69,
-            margin_top_inches: 0.39,  // ~10mm
+            margin_top_inches: 0.39, // ~10mm
             margin_bottom_inches: 0.39,
             margin_left_inches: 0.39,
             margin_right_inches: 0.39,
@@ -216,10 +221,7 @@ pub fn chrome_print_to_pdf(
         .arg("--disable-gpu")
         .arg(format!("--print-to-pdf={}", pdf_path.display()))
         .arg("--no-pdf-header-footer")
-        .arg(format!(
-            "--virtual-time-budget={}",
-            opts.js_delay
-        ))
+        .arg(format!("--virtual-time-budget={}", opts.js_delay))
         .arg("--hide-scrollbars");
 
     if opts.print_background {

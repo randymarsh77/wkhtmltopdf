@@ -65,9 +65,7 @@ fn last_error() -> String {
         if ptr.is_null() {
             return "unknown error".into();
         }
-        std::ffi::CStr::from_ptr(ptr)
-            .to_string_lossy()
-            .into_owned()
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
 }
 
@@ -125,9 +123,8 @@ pub fn webkit_print_to_pdf(
     use std::ptr;
 
     let url_str = input.to_url_string();
-    let c_url = CString::new(url_str.as_str()).map_err(|e| {
-        RenderError::RenderFailed(format!("URL contains interior NUL byte: {e}"))
-    })?;
+    let c_url = CString::new(url_str.as_str())
+        .map_err(|e| RenderError::RenderFailed(format!("URL contains interior NUL byte: {e}")))?;
 
     let c_opts = ffi::WkPdfOptions {
         page_width_mm: opts.page_width_mm,
@@ -234,10 +231,7 @@ impl Renderer for WebkitRenderer {
         if rc != 0 {
             return Err(match rc {
                 -1 => RenderError::BackendUnavailable(last_error()),
-                -2 => RenderError::RenderFailed(format!(
-                    "page load failed: {}",
-                    last_error()
-                )),
+                -2 => RenderError::RenderFailed(format!("page load failed: {}", last_error())),
                 -3 => RenderError::RenderFailed(last_error()),
                 _ => RenderError::Io(std::io::Error::other(last_error())),
             });

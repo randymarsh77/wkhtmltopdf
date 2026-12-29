@@ -1153,6 +1153,14 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
     conv.current_phase = 0;
     fire_phase_changed(conv);
 
+    if let Some(cb) = conv.warning_cb {
+        for warning in pdf.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(converter, msg.as_ptr());
+            }
+        }
+    }
+
     match pdf.convert() {
         Ok(bytes) => {
             conv.current_phase = 5;
@@ -1508,6 +1516,13 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
     fire_image_phase_changed(conv);
 
     let img_conv = ImageConverter::new(settings);
+    if let Some(cb) = conv.warning_cb {
+        for warning in img_conv.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(converter, msg.as_ptr());
+            }
+        }
+    }
     match img_conv.convert() {
         Ok(bytes) => {
             conv.current_phase = 2;
@@ -1710,7 +1725,7 @@ mod tests {
             );
 
             // Get "out"
-            let mut buf = [0i8; 256];
+            let mut buf = [0 as c_char; 256];
             assert_eq!(
                 wkhtmltopdf_get_global_setting(gs, name.as_ptr(), buf.as_mut_ptr(), 256),
                 1
@@ -1744,7 +1759,7 @@ mod tests {
             let val = cstr("A fairly long document title");
             wkhtmltopdf_set_global_setting(gs, name.as_ptr(), val.as_ptr());
 
-            let mut buf = [0i8; 4]; // too small
+            let mut buf = [0 as c_char; 4]; // too small
             assert_eq!(
                 wkhtmltopdf_get_global_setting(gs, name.as_ptr(), buf.as_mut_ptr(), 4),
                 0
@@ -1768,7 +1783,7 @@ mod tests {
                 1
             );
 
-            let mut buf = [0i8; 256];
+            let mut buf = [0 as c_char; 256];
             assert_eq!(
                 wkhtmltopdf_get_object_setting(os, name.as_ptr(), buf.as_mut_ptr(), 256),
                 1
@@ -1792,7 +1807,7 @@ mod tests {
                 1
             );
 
-            let mut buf = [0i8; 64];
+            let mut buf = [0 as c_char; 64];
             assert_eq!(
                 wkhtmltopdf_get_object_setting(os, n.as_ptr(), buf.as_mut_ptr(), 64),
                 1
@@ -1902,7 +1917,7 @@ mod tests {
                 1
             );
 
-            let mut buf = [0i8; 64];
+            let mut buf = [0 as c_char; 64];
             assert_eq!(
                 wkhtmltoimage_get_global_setting(gs, n.as_ptr(), buf.as_mut_ptr(), 64),
                 1
@@ -2035,7 +2050,7 @@ mod tests {
             let v = cstr("20mm");
             wkhtmltopdf_set_global_setting(gs, n.as_ptr(), v.as_ptr());
 
-            let mut buf = [0i8; 64];
+            let mut buf = [0 as c_char; 64];
             wkhtmltopdf_get_global_setting(gs, n.as_ptr(), buf.as_mut_ptr(), 64);
             let got = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
             assert_eq!(got, "20mm");
