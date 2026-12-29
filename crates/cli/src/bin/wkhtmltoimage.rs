@@ -1,5 +1,12 @@
 use clap::Parser;
 
+/// Builds with Qt WebEngine use it unless told otherwise.
+const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
+    "qt"
+} else {
+    "webkit"
+};
+
 /// Convert an HTML page into an image.
 ///
 /// Usage: wkhtmltoimage \[OPTIONS\] \<URL|file\> \<output\>
@@ -14,8 +21,8 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Backend selection
     // -----------------------------------------------------------------------
-    /// Rendering backend: webkit (default, native WebKit), chrome (headless Chrome), or printpdf (pure Rust).
-    #[arg(long, value_name = "backend", value_parser = ["webkit", "chrome", "printpdf"], default_value = "webkit")]
+    /// Rendering backend: qt (Qt WebEngine, in builds with the qt-webkit feature), webkit (native WebKit), chrome (headless Chrome), or printpdf (pure Rust).
+    #[arg(long, value_name = "backend", value_parser = ["qt", "webkit", "chrome", "printpdf"], default_value = DEFAULT_BACKEND)]
     pub backend: String,
 
     // -----------------------------------------------------------------------
@@ -264,12 +271,21 @@ fn main() {
     }
 
     let backend = match cli.backend.as_str() {
+        "qt" => RenderBackend::Qt,
         "chrome" => RenderBackend::Chrome,
         "printpdf" => RenderBackend::Printpdf,
         _ => RenderBackend::Webkit,
     };
 
     let converter = ImageConverter::with_backend(settings, backend);
+    if matches!(
+        converter.settings().log_level,
+        LogLevel::Warn | LogLevel::Info
+    ) {
+        for warning in converter.warnings() {
+            eprintln!("Warning: {warning}");
+        }
+    }
     let bytes = match converter.convert() {
         Ok(b) => b,
         Err(e) => {

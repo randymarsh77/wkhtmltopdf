@@ -13,16 +13,18 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lopdf::Bookmark as LopdfBookmark;
+use lopdf::{dictionary, Bookmark as LopdfBookmark, Document, Object};
 use printpdf::{
     conformance::PdfConformance, deserialize::PdfWarnMsg, serialize::PdfSaveOptions,
     GeneratePdfOptions, PdfDocument,
 };
 use thiserror::Error;
-use wkhtmltopdf_core::{ConvertError, Converter};
+use wkhtmltopdf_core::{
+    ignored_option_warnings, ConvertError, Converter, HeadlessRenderer, HtmlInput, PageGeometry,
+};
 use wkhtmltopdf_settings::{
-    HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal, PdfObject,
-    ProxyType, TableOfContent, Unit, UnitReal,
+    ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
+    PdfObject, ProxyType, TableOfContent, Unit, UnitReal,
 };
 
 // ---------------------------------------------------------------------------
@@ -140,34 +142,7 @@ impl PdfConverter {
             ));
         }
 
-        // If there's only one part, return it directly.
-        if pdf_parts.len() == 1 {
-            return Ok(pdf_parts.into_iter().next().unwrap());
-        }
-
-        // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0])
-            .map_err(|e| ConvertError::Render(format!("failed to parse Chrome PDF output: {e}")))?;
-
-        for part in &pdf_parts[1..] {
-            let other = lopdf::Document::load_mem(part).map_err(|e| {
-                ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-            })?;
-            // Merge pages from `other` into `base_doc`.
-            let other_pages: Vec<lopdf::ObjectId> = other.page_iter().collect();
-            for &page_id in &other_pages {
-                if let Ok(page_obj) = other.get_object(page_id) {
-                    base_doc.add_object(page_obj.clone());
-                }
-            }
-        }
-
-        let mut buf: Vec<u8> = Vec::new();
-        base_doc
-            .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| ConvertError::Render(format!("failed to save merged Chrome PDF: {e}")))?;
-
-        Ok(buf)
+        merge_pdfs(pdf_parts)
     }
 }
 
@@ -227,33 +202,183 @@ impl PdfConverter {
             ));
         }
 
-        if pdf_parts.len() == 1 {
-            return Ok(pdf_parts.into_iter().next().unwrap());
+        merge_pdfs(pdf_parts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qt WebEngine backend
+// ---------------------------------------------------------------------------
+
+impl PdfConverter {
+    /// Render all page objects using Qt WebEngine and merge them.
+    fn convert_qt(&self) -> Result<Vec<u8>, ConvertError> {
+        let (page_width, page_height) = page_dimensions_mm(&self.global);
+        let margin = &self.global.margin;
+        let geometry = PageGeometry {
+            page_width_mm: page_width.into(),
+            page_height_mm: page_height.into(),
+            margin_top_mm: unit_real_to_mm(&margin.top).into(),
+            margin_right_mm: unit_real_to_mm(&margin.right).into(),
+            margin_bottom_mm: unit_real_to_mm(&margin.bottom).into(),
+            margin_left_mm: unit_real_to_mm(&margin.left).into(),
+        };
+
+        let mut parts = Vec::new();
+        for object in self.objects.iter().filter(|o| !o.is_table_of_content) {
+            let Some(page) = &object.page else { continue };
+            let input = if page.starts_with("http://") || page.starts_with("https://") {
+                HtmlInput::Url(page.clone())
+            } else {
+                HtmlInput::File(page.into())
+            };
+            let pdf = HeadlessRenderer::from_settings(&object.web, &object.load)
+                .and_then(|renderer| renderer.print_to_pdf(&input, &geometry))
+                .map_err(|e| ConvertError::Render(e.to_string()))?;
+            parts.push(pdf);
         }
+        if parts.is_empty() {
+            return Err(ConvertError::Render(
+                "no pages to convert: add at least one PdfObject with a page URL".into(),
+            ));
+        }
+        merge_pdfs(parts)
+    }
 
-        // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0])
-            .map_err(|e| ConvertError::Render(format!("failed to parse WebKit PDF output: {e}")))?;
+    /// The options that were given and have no effect with the Qt backend.
+    fn qt_ignored_options(&self) -> Vec<&'static str> {
+        let g = &self.global;
+        let defaults = PdfGlobal::default();
+        let mut ignored: Vec<&str> = [
+            ("--cookie-jar", g.load.cookie_jar.is_some()),
+            ("--copies", g.copies != 1),
+            ("--dpi", g.dpi.is_some()),
+            ("--dump-outline", g.dump_outline.is_some()),
+            ("--grayscale", g.color_mode == ColorMode::Grayscale),
+            ("--image-dpi", g.image_dpi != defaults.image_dpi),
+            ("--image-quality", g.image_quality != defaults.image_quality),
+            ("--no-pdf-compression", !g.use_compression),
+            ("--outline-depth", g.outline_depth != defaults.outline_depth),
+            ("--page-offset", g.page_offset != 0),
+            ("--title", g.document_title.is_some()),
+            ("--viewport-size", g.viewport_size.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(option, given)| given.then_some(option))
+        .collect();
 
-        for part in &pdf_parts[1..] {
-            let other = lopdf::Document::load_mem(part).map_err(|e| {
-                ConvertError::Render(format!("failed to parse WebKit PDF output: {e}"))
-            })?;
-            let other_pages: Vec<lopdf::ObjectId> = other.page_iter().collect();
-            for &page_id in &other_pages {
-                if let Ok(page_obj) = other.get_object(page_id) {
-                    base_doc.add_object(page_obj.clone());
-                }
+        let has_band = |band: &HeaderFooter| {
+            band.left.is_some()
+                || band.center.is_some()
+                || band.right.is_some()
+                || band.html_url.is_some()
+                || band.line
+        };
+        for o in &self.objects {
+            if o.is_table_of_content {
+                ignored.push("--toc");
+                continue;
+            }
+            ignored.extend(HeadlessRenderer::ignored_options(&o.web, &o.load));
+            ignored.extend(has_band(&o.header).then_some("--header-*"));
+            ignored.extend(has_band(&o.footer).then_some("--footer-*"));
+            ignored.extend((!o.use_external_links).then_some("--disable-external-links"));
+            ignored.extend((!o.use_local_links).then_some("--disable-internal-links"));
+            ignored.extend(o.produce_forms.then_some("--enable-forms"));
+        }
+        ignored.sort_unstable();
+        ignored.dedup();
+        ignored
+    }
+}
+
+/// Append the pages of all documents to the first one, in order.
+fn merge_pdfs(parts: Vec<Vec<u8>>) -> Result<Vec<u8>, ConvertError> {
+    if parts.len() == 1 {
+        return Ok(parts.into_iter().next().unwrap_or_default());
+    }
+    let failed = |e: lopdf::Error| ConvertError::Render(format!("failed to merge PDFs: {e}"));
+
+    let mut merged: Option<Document> = None;
+    let mut page_trees = Vec::new();
+    let mut page_count = 0;
+    for part in &parts {
+        let mut doc = Document::load_mem(part).map_err(failed)?;
+        page_count += doc.get_pages().len() as i64;
+        if let Some(merged) = &merged {
+            doc.renumber_objects_with(merged.max_id + 1);
+        }
+        resolve_named_destinations(&mut doc).map_err(failed)?;
+        page_trees.push(
+            doc.catalog()
+                .and_then(|catalog| catalog.get(b"Pages"))
+                .and_then(Object::as_reference)
+                .map_err(failed)?,
+        );
+        match &mut merged {
+            None => merged = Some(doc),
+            Some(merged) => {
+                merged.max_id = doc.max_id;
+                merged.objects.extend(doc.objects);
             }
         }
-
-        let mut buf: Vec<u8> = Vec::new();
-        base_doc
-            .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| ConvertError::Render(format!("failed to save merged WebKit PDF: {e}")))?;
-
-        Ok(buf)
     }
+    let Some(mut merged) = merged else {
+        return Err(ConvertError::Render("no pages to convert".into()));
+    };
+
+    // A new root above the page trees, so that what pages inherit from their
+    // own tree stays theirs.
+    let kids = page_trees.iter().map(|id| Object::Reference(*id)).collect();
+    let root = merged.add_object(dictionary! {
+        "Type" => "Pages",
+        "Kids" => Object::Array(kids),
+        "Count" => page_count,
+    });
+    for id in page_trees {
+        merged
+            .get_object_mut(id)
+            .and_then(Object::as_dict_mut)
+            .map_err(failed)?
+            .set("Parent", root);
+    }
+    merged.catalog_mut().map_err(failed)?.set("Pages", root);
+
+    let mut buf = Vec::new();
+    merged.save_to(&mut buf).map_err(ConvertError::Io)?;
+    Ok(buf)
+}
+
+/// Point links at their destination instead of naming it.  Names belong to one
+/// document, and two merged documents may use the same one.
+fn resolve_named_destinations(doc: &mut Document) -> Result<(), lopdf::Error> {
+    let catalog = doc.catalog()?;
+    let Ok(destinations) = catalog
+        .get(b"Dests")
+        .and_then(|dests| doc.dereference(dests))
+        .and_then(|(_, dests)| dests.as_dict())
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let named = |target: &Object| match target {
+        Object::Name(name) | Object::String(name, _) => destinations.get(name).ok().cloned(),
+        _ => None,
+    };
+    for object in doc.objects.values_mut() {
+        let Ok(link) = object.as_dict_mut() else {
+            continue;
+        };
+        if let Some(target) = link.get(b"Dest").ok().and_then(named) {
+            link.set("Dest", target);
+        }
+        if let Ok(action) = link.get_mut(b"A").and_then(Object::as_dict_mut) {
+            if let Some(target) = action.get(b"D").ok().and_then(named) {
+                action.set("D", target);
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +386,15 @@ impl PdfConverter {
 // ---------------------------------------------------------------------------
 
 impl Converter for PdfConverter {
+    fn warnings(&self) -> Vec<String> {
+        match self.backend {
+            wkhtmltopdf_settings::RenderBackend::Qt => {
+                ignored_option_warnings(self.qt_ignored_options())
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Render all added page objects to a PDF and return the raw PDF bytes.
     ///
     /// Each [`PdfObject`] whose `page` field is `Some` is fetched (from a
@@ -278,6 +412,9 @@ impl Converter for PdfConverter {
         }
         if self.backend == wkhtmltopdf_settings::RenderBackend::Webkit {
             return self.convert_webkit();
+        }
+        if self.backend == wkhtmltopdf_settings::RenderBackend::Qt {
+            return self.convert_qt();
         }
 
         // -----------------------------------------------------------------------

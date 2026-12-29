@@ -2213,6 +2213,9 @@ name = "wkhtmltopdf-cli"
 version = "0.13.0"
 dependencies = [
  "clap",
+ "image",
+ "lopdf",
+ "tempfile",
  "wkhtmltopdf-core",
  "wkhtmltopdf-image",
  "wkhtmltopdf-pdf",
@@ -2224,12 +2227,14 @@ name = "wkhtmltopdf-core"
 version = "0.13.0"
 dependencies = [
  "cc",
+ "cxx",
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
  "pkg-config",
  "tempfile",
  "thiserror 2.0.27",
+ "wkhtmltopdf-settings",
 ]
 
 [[package]]

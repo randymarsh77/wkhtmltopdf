@@ -21,11 +21,17 @@ pub enum LogLevel {
 }
 
 /// Rendering backend selection.
+///
+/// The default is Qt WebEngine in builds with the `qt-webkit` feature, and
+/// `printpdf` in others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RenderBackend {
     /// Use the built-in pure-Rust printpdf renderer (fast, limited CSS).
-    #[default]
+    #[cfg_attr(not(feature = "qt-webkit"), default)]
     Printpdf,
+    /// Use Qt WebEngine, which needs a build with the `qt-webkit` feature.
+    #[cfg_attr(feature = "qt-webkit", default)]
+    Qt,
     /// Use a headless Chrome/Chromium browser for high-fidelity rendering.
     Chrome,
     /// Use the native WebKit engine (JavaScriptCore + WebKit).

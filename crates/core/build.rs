@@ -2,8 +2,8 @@ fn main() {
     // Declare has_webkit as a valid cfg for downstream check-cfg.
     println!("cargo::rustc-check-cfg=cfg(has_webkit)");
     // When the `qt-webkit` feature is enabled, invoke cxx-qt-build to compile
-    // the Qt C++ bridge.  Qt 5.6+ or Qt 6 with the WebEngineWidgets module
-    // (plus cmake) must be installed on the build host for this to succeed.
+    // the Qt C++ bridge.  Qt 6 with the WebEngineWidgets module must be
+    // installed on the build host for this to succeed.
     #[cfg(feature = "qt-webkit")]
     {
         // SAFETY: we only add an include path to the cc::Build; no ABI or
@@ -12,7 +12,7 @@ fn main() {
             cxx_qt_build::CxxQtBuilder::new()
                 // Rust source file containing the #[cxx_qt::bridge] module.
                 .file("src/qt_webkit.rs")
-                // C++ source file that implements render_url() via QWebEngineView.
+                // C++ source file that implements the bridge with Qt WebEngine.
                 .cpp_file("src/webkit_renderer.cpp")
                 // Add the crate-local include directory so that the C++ compiler
                 // can find "wkhtmltopdf/webkit_renderer.h".

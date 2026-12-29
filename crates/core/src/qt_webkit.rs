@@ -1,45 +1,63 @@
-//! Qt WebKit/WebEngine rendering backend.
+//! Bindings to the Qt WebEngine rendering backend.
 //!
 //! This module is compiled only when the `qt-webkit` Cargo feature is enabled.
-//! It exposes a single function, [`render_url`], which delegates to the C++
-//! implementation in `webkit_renderer.cpp` via a `cxx` FFI bridge.
+//! It is the `cxx` bridge to the C++ implementation in `webkit_renderer.cpp`;
+//! [`crate::HeadlessRenderer`] is the safe interface the rest of the port uses.
 //!
-//! # Feature flag
-//!
-//! Enable the backend by activating the `qt-webkit` feature:
-//!
-//! ```toml
-//! [dependencies]
-//! wkhtmltopdf-core = { version = "0.13", features = ["qt-webkit"] }
-//! ```
-//!
-//! Qt 5.6+ or Qt 6 with the `WebEngineWidgets` module (plus `cmake`) must be
-//! installed on the build host.
+//! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
 #[cxx_qt::bridge(namespace = "wkhtmltopdf")]
 mod ffi {
+    /// What to load, and how.
+    struct QtPageRequest {
+        url: String,
+        enable_javascript: bool,
+        /// Write the page's console messages to stderr.
+        debug_javascript: bool,
+        load_images: bool,
+        print_backgrounds: bool,
+        enable_plugins: bool,
+        /// Zero leaves the engine's default.
+        minimum_font_size: i32,
+        /// Empty leaves the engine's default.
+        default_encoding: String,
+        /// Evaluated in order as soon as the page has loaded.
+        run_scripts: Vec<String>,
+        /// When not empty, wait until `window.status` is this string.
+        window_status: String,
+        /// Milliseconds to wait after all of the above.
+        js_delay_ms: u32,
+        /// Keep Chromium's process sandbox.  Only the first request of a
+        /// process can turn it off, because the engine starts once.
+        sandbox: bool,
+    }
+
+    /// The picture to take, in CSS pixels.
+    struct QtImageGeometry {
+        width: i32,
+        /// Zero takes the whole page, however tall it is.
+        height: i32,
+        /// Widen the picture when the page does not fit in `width`.
+        smart_width: bool,
+    }
+
+    /// The paper to print on, in millimetres.  The margins are inside the page.
+    struct QtPdfGeometry {
+        page_width_mm: f64,
+        page_height_mm: f64,
+        margin_top_mm: f64,
+        margin_right_mm: f64,
+        margin_bottom_mm: f64,
+        margin_left_mm: f64,
+    }
+
     unsafe extern "C++" {
         include!("wkhtmltopdf/webkit_renderer.h");
 
-        /// Render the HTML page at `url` using Qt WebEngine and return the
-        /// result as raw PNG bytes.
-        ///
-        /// `run_scripts` contains JavaScript snippets that are evaluated in
-        /// the page context after the page has loaded and the settle delay has
-        /// elapsed.  Each script runs sequentially and the call blocks until
-        /// each one completes before the next starts.
-        ///
-        /// # Errors
-        ///
-        /// Propagates any C++ exception thrown by the implementation as a Rust
-        /// `Err` (e.g. when the page fails to load).
-        fn render_url(
-            url: &str,
-            js_enabled: bool,
-            js_delay_ms: u32,
-            run_scripts: &[&str],
-        ) -> Result<Vec<u8>>;
+        fn render_png(request: &QtPageRequest, geometry: &QtImageGeometry) -> Result<Vec<u8>>;
+
+        fn render_pdf(request: &QtPageRequest, geometry: &QtPdfGeometry) -> Result<Vec<u8>>;
     }
 }
 
-pub use ffi::render_url;
+pub use ffi::{render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry};

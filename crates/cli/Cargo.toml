@@ -14,9 +14,18 @@ path = "src/main.rs"
 name = "wkhtmltoimage"
 path = "src/bin/wkhtmltoimage.rs"
 
+[features]
+# Build with the Qt WebEngine rendering backend and use it by default.
+qt-webkit = ["wkhtmltopdf-core/qt-webkit"]
+
 [dependencies]
 wkhtmltopdf-core = { path = "../core" }
 wkhtmltopdf-pdf = { path = "../pdf" }
 wkhtmltopdf-image = { path = "../image" }
 wkhtmltopdf-settings = { path = "../settings" }
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+lopdf = "0.47"
+tempfile = "3"

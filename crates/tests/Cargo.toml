@@ -6,6 +6,10 @@ rust-version = "1.80"
 description = "Integration and regression tests for wkhtmltopdf"
 license = "LGPL-3.0"
 
+[features]
+# Build with the Qt WebEngine rendering backend and use it by default.
+qt-webkit = ["wkhtmltopdf-core/qt-webkit"]
+
 [dependencies]
 wkhtmltopdf-core = { path = "../core" }
 wkhtmltopdf-pdf = { path = "../pdf" }

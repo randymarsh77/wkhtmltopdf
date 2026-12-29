@@ -1153,6 +1153,14 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
     conv.current_phase = 0;
     fire_phase_changed(conv);
 
+    if let Some(cb) = conv.warning_cb {
+        for warning in pdf.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(converter, msg.as_ptr());
+            }
+        }
+    }
+
     match pdf.convert() {
         Ok(bytes) => {
             conv.current_phase = 5;
@@ -1508,6 +1516,13 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
     fire_image_phase_changed(conv);
 
     let img_conv = ImageConverter::new(settings);
+    if let Some(cb) = conv.warning_cb {
+        for warning in img_conv.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(converter, msg.as_ptr());
+            }
+        }
+    }
     match img_conv.convert() {
         Ok(bytes) => {
             conv.current_phase = 2;
