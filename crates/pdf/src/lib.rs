@@ -295,7 +295,6 @@ impl Converter for PdfConverter {
             margin_right: Some(unit_real_to_mm(&self.global.margin.right)),
             margin_bottom: Some(unit_real_to_mm(&self.global.margin.bottom)),
             margin_left: Some(unit_real_to_mm(&self.global.margin.left)),
-            font_embedding: Some(true),
             ..Default::default()
         };
 

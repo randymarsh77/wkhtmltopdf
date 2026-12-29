@@ -10,7 +10,7 @@ license = "LGPL-3.0"
 wkhtmltopdf-core = { path = "../core" }
 wkhtmltopdf-settings = { path = "../settings" }
 thiserror = "2"
-printpdf = "0.9.1"
-lopdf = "0.39.0"
+printpdf = ">=0.13.2, <0.13.3"
+lopdf = "0.47"
 ureq = "3.2.0"
 base64 = "0.22"
