@@ -242,7 +242,7 @@ impl PdfConverter {
                 "no pages to convert: add at least one PdfObject with a page URL".into(),
             ));
         }
-        merge_pdfs(parts)
+        set_metadata(merge_pdfs(parts)?, &self.global)
     }
 
     /// The options that were given and have no effect with the Qt backend.
@@ -260,7 +260,6 @@ impl PdfConverter {
             ("--no-pdf-compression", !g.use_compression),
             ("--outline-depth", g.outline_depth != defaults.outline_depth),
             ("--page-offset", g.page_offset != 0),
-            ("--title", g.document_title.is_some()),
             ("--viewport-size", g.viewport_size.is_some()),
         ]
         .into_iter()
@@ -290,6 +289,40 @@ impl PdfConverter {
         ignored.dedup();
         ignored
     }
+}
+
+/// Write the title, author and subject that were given into a document.
+fn set_metadata(pdf: Vec<u8>, global: &PdfGlobal) -> Result<Vec<u8>, ConvertError> {
+    let entries: Vec<(&str, &String)> = [
+        ("Title", &global.document_title),
+        ("Author", &global.author),
+        ("Subject", &global.subject),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key, value.as_ref()?)))
+    .collect();
+    if entries.is_empty() {
+        return Ok(pdf);
+    }
+
+    let mut doc = Document::load_mem(&pdf)
+        .map_err(|e| ConvertError::Render(format!("failed to read the printed PDF: {e}")))?;
+    let mut info = doc
+        .trailer
+        .get(b"Info")
+        .and_then(|info| doc.dereference(info))
+        .and_then(|(_, info)| info.as_dict())
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in entries {
+        info.set(key, lopdf::text_string(value));
+    }
+    let info = doc.add_object(info);
+    doc.trailer.set("Info", info);
+
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf).map_err(ConvertError::Io)?;
+    Ok(buf)
 }
 
 /// Append the pages of all documents to the first one, in order.

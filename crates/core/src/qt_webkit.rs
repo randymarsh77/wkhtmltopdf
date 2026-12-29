@@ -6,7 +6,7 @@
 //!
 //! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
-#[cxx_qt::bridge(namespace = "wkhtmltopdf")]
+#[cxx::bridge(namespace = "wkhtmltopdf")]
 mod ffi {
     /// What to load, and how.
     struct QtPageRequest {

@@ -1,36 +1,8 @@
 fn main() {
     // Declare has_webkit as a valid cfg for downstream check-cfg.
     println!("cargo::rustc-check-cfg=cfg(has_webkit)");
-    // When the `qt-webkit` feature is enabled, invoke cxx-qt-build to compile
-    // the Qt C++ bridge.  Qt 6 with the WebEngineWidgets module must be
-    // installed on the build host for this to succeed.
     #[cfg(feature = "qt-webkit")]
-    {
-        // SAFETY: we only add an include path to the cc::Build; no ABI or
-        // linkage invariants are violated.
-        unsafe {
-            cxx_qt_build::CxxQtBuilder::new()
-                // Rust source file containing the #[cxx_qt::bridge] module.
-                .file("src/qt_webkit.rs")
-                // C++ source file that implements the bridge with Qt WebEngine.
-                .cpp_file("src/webkit_renderer.cpp")
-                // Add the crate-local include directory so that the C++ compiler
-                // can find "wkhtmltopdf/webkit_renderer.h".
-                .cc_builder(|cc| {
-                    cc.include("include");
-                })
-                // Link against required Qt modules:
-                // - Gui: QImage, QPixmap
-                // - Widgets: QApplication
-                // - WebEngineCore: QWebEnginePage, QWebEngineSettings
-                // - WebEngineWidgets: QWebEngineView
-                .qt_module("Gui")
-                .qt_module("Widgets")
-                .qt_module("WebEngineCore")
-                .qt_module("WebEngineWidgets")
-                .build();
-        }
-    }
+    build_qt_backend();
 
     // ── Native WebKit rendering backend ──────────────────────────────────
     //
@@ -87,4 +59,41 @@ fn main() {
             );
         }
     }
+}
+
+/// Compile the Qt WebEngine backend and its bridge to Rust.
+///
+/// Qt 6 with the WebEngineWidgets module must be installed on the build host.
+/// `qmake6` or `qmake` on the PATH, or in the QMAKE variable, says where.
+#[cfg(feature = "qt-webkit")]
+fn build_qt_backend() {
+    let modules = [
+        "Core",
+        "Gui",
+        "Widgets",
+        "WebEngineCore",
+        "WebEngineWidgets",
+    ];
+    let qt = qt_build_utils::QtBuild::new(modules.map(String::from).to_vec())
+        .expect("the qt-webkit feature needs Qt 6 with WebEngineWidgets");
+
+    let mut build = cxx_build::bridge("src/qt_webkit.rs");
+    build
+        .file("src/webkit_renderer.cpp")
+        .include("include")
+        .includes(qt.include_paths())
+        .std("c++17")
+        // What Qt's headers ask of Visual C++, which others do not know.
+        .flag_if_supported("/Zc:__cplusplus")
+        .flag_if_supported("/permissive-");
+    for path in qt.framework_paths() {
+        build.flag(format!("-F{}", path.display()));
+    }
+    // In this order: the linker drops libraries that nothing before them uses.
+    build.compile("wkhtmltopdf_qt");
+    qt.cargo_link_libraries(&mut build);
+
+    println!("cargo:rerun-if-changed=src/qt_webkit.rs");
+    println!("cargo:rerun-if-changed=src/webkit_renderer.cpp");
+    println!("cargo:rerun-if-changed=include/wkhtmltopdf/webkit_renderer.h");
 }

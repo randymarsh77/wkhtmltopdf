@@ -94,7 +94,16 @@ static gboolean js_delay_done(gpointer data) {
 
 /* ── Common: create web view, load URL, wait ─────────────────────────────── */
 
-static int load_page(const char *url, int js_delay_ms,
+static void close_page(WebKitWebView *wv, GMainLoop *loop) {
+    GtkWidget *window = gtk_widget_get_toplevel(GTK_WIDGET(wv));
+    if (window != GTK_WIDGET(wv)) gtk_widget_destroy(window);
+    g_object_unref(wv);
+    g_main_loop_unref(loop);
+}
+
+/* A picture needs a view with a size, which it gets from an off-screen
+ * window.  Printing does not: pass 0 for both. */
+static int load_page(const char *url, int width, int height, int js_delay_ms,
                      WebKitWebView **out_wv, GMainLoop **out_loop) {
     int rc = ensure_gtk();
     if (rc != WK_OK) return rc;
@@ -103,6 +112,13 @@ static int load_page(const char *url, int js_delay_ms,
 
     WebKitWebView *wv = WEBKIT_WEB_VIEW(webkit_web_view_new());
     g_object_ref_sink(wv);
+
+    if (width > 0 && height > 0) {
+        GtkWidget *window = gtk_offscreen_window_new();
+        gtk_window_set_default_size(GTK_WINDOW(window), width, height);
+        gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
+        gtk_widget_show_all(window);
+    }
 
     LoadCtx ctx = { .loop = loop, .done = FALSE, .failed = FALSE };
     ctx.msg[0] = '\0';
@@ -137,8 +153,7 @@ static int load_page(const char *url, int js_delay_ms,
 
     if (ctx.failed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", ctx.msg);
-        g_object_unref(wv);
-        g_main_loop_unref(loop);
+        close_page(wv, loop);
         return WK_ERR_LOAD;
     }
 
@@ -196,7 +211,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url, opts->js_delay_ms, &wv, &loop);
+    int rc = load_page(url, 0, 0, opts->js_delay_ms, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Create temp file path for the PDF output. */
@@ -204,8 +219,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     int fd = mkstemp(tmp_path);
     if (fd < 0) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "mkstemp failed");
-        g_object_unref(wv);
-        g_main_loop_unref(loop);
+        close_page(wv, loop);
         return WK_ERR_IO;
     }
     close(fd);
@@ -294,8 +308,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     gtk_paper_size_free(paper);
     g_object_unref(page_setup);
     g_object_unref(ps);
-    g_object_unref(wv);
-    g_main_loop_unref(loop);
+    close_page(wv, loop);
 
     return result;
 }
@@ -362,15 +375,12 @@ int wk_render_png(const char *url,
                   unsigned char **out_data, size_t *out_len) {
     wk_err_buf[0] = '\0';
 
-    /* Viewport sizing: WebKitGTK sizes via the widget allocation;
-     * here we just set up the web view (not in a window) and rely on
-     * the snapshot to capture the full document. */
-    (void)viewport_width;
-    (void)viewport_height;
-
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url, js_delay_ms, &wv, &loop);
+    int rc = load_page(url,
+                       viewport_width  > 0 ? viewport_width  : 1280,
+                       viewport_height > 0 ? viewport_height : 960,
+                       js_delay_ms, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Take a snapshot. */
@@ -394,8 +404,7 @@ int wk_render_png(const char *url,
         snprintf(wk_err_buf, sizeof(wk_err_buf),
                  "snapshot failed: %s",
                  sctx.msg[0] ? sctx.msg : "unknown error");
-        g_object_unref(wv);
-        g_main_loop_unref(loop);
+        close_page(wv, loop);
         return WK_ERR_RENDER;
     }
 
@@ -405,8 +414,7 @@ int wk_render_png(const char *url,
         cairo_surface_write_to_png_stream(sctx.surface, png_write_cb, &pb);
     cairo_surface_destroy(sctx.surface);
 
-    g_object_unref(wv);
-    g_main_loop_unref(loop);
+    close_page(wv, loop);
 
     if (cs != CAIRO_STATUS_SUCCESS || !pb.buf) {
         free(pb.buf);

@@ -173,11 +173,11 @@ cargo test
 # Conversions with the engines you name (they have to be there)
 WKHTMLTOPDF_TEST_BACKENDS=webkit,chrome cargo test -p wkhtmltopdf-cli --test convert
 
-# Visual regression tests only
-cargo test -p wkhtmltopdf-tests visual_regression
+# Visual regression tests only (the references hold for CI's fonts)
+VISUAL_REGRESSION=true cargo test -p wkhtmltopdf-tests --features qt-webkit visual_regression
 
 # Force regeneration of all reference images
-VISUAL_UPDATE_REFS=true cargo test -p wkhtmltopdf-tests visual_regression
+VISUAL_REGRESSION=true VISUAL_UPDATE_REFS=true cargo test -p wkhtmltopdf-tests --features qt-webkit visual_regression
 ```
 
 ### Visual regression test suite
@@ -192,22 +192,23 @@ How it works:
 
 1. Each HTML fixture under `crates/tests/fixtures/` is rendered to PNG by
    `ImageConverter`.
-2. On the first run (or when `VISUAL_UPDATE_REFS=true`) the PNG is saved as the
-   reference image in `crates/tests/fixtures/references/`.
-3. On subsequent runs the new PNG is compared pixel-by-pixel against the stored
+2. When `VISUAL_UPDATE_REFS=true` the PNG is saved as the reference image in `crates/tests/fixtures/references/`.
+3. Otherwise the new PNG is compared pixel-by-pixel against the stored
    reference using the `wkhtmltopdf-diff` crate.
 4. The test fails if the diff percentage exceeds the threshold set by
    `VISUAL_DIFF_THRESHOLD` (default `5.0`%).
 5. An annotated diff image is always written to the output directory
    (`VISUAL_REGRESSION_OUTPUT_DIR`) so failing pixels can be inspected as CI
    artefacts.
-6. In builds without the `qt-webkit` feature the test is **skipped**
-   (rather than failed) so the suite stays green in minimal CI environments.
+6. Without `VISUAL_REGRESSION=true` the suite does nothing.  The references
+   hold for the engine and fonts of the workflow that compares them,
+   `.github/workflows/visual-regression.yml`, which can also regenerate them.
 
 Environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
+| `VISUAL_REGRESSION` | `false` | Set to `true` to run the comparison at all. |
 | `VISUAL_UPDATE_REFS` | `false` | Set to `true` to regenerate all reference images. |
 | `VISUAL_DIFF_THRESHOLD` | `5.0` | Maximum allowed diff percentage before a test fails. |
 | `VISUAL_REGRESSION_OUTPUT_DIR` | `$CARGO_TARGET_TMPDIR/visual_regression_diffs` | Where diff PNG images are written. |

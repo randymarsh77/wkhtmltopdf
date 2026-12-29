@@ -8,6 +8,7 @@
 //! with the `qt-webkit` feature.  Without the feature it returns
 //! [`RenderError::BackendUnavailable`].
 
+use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use std::path::PathBuf;
 use thiserror::Error;
 use wkhtmltopdf_settings::{LoadErrorHandling, LoadPage, ProxyType, Web};
@@ -25,19 +26,41 @@ pub enum HtmlInput {
     File(PathBuf),
 }
 
+/// The characters of a file path that a URL cannot hold as they are.
+const NOT_IN_A_PATH: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
 impl HtmlInput {
     /// Return the URL string that the browser should navigate to.
     ///
     /// For `Url` variants the string is returned as-is.  For `File` variants
-    /// the path is canonicalized to an absolute path before being formatted as
-    /// a `file://` URL; if canonicalization fails the original path is used as
-    /// a best-effort fallback.
+    /// it is the `file://` URL of the absolute path, with the characters that
+    /// mean something in a URL escaped.
     pub fn to_url_string(&self) -> String {
         match self {
             HtmlInput::Url(url) => url.clone(),
             HtmlInput::File(path) => {
-                let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
-                format!("file://{}", abs.display())
+                let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+                let path = path.as_os_str().as_encoded_bytes();
+                if cfg!(windows) {
+                    // C:\dir\page.html is file:///C:/dir/page.html.
+                    let path: Vec<u8> = path
+                        .iter()
+                        .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
+                        .collect();
+                    format!("file:///{}", percent_encode(&path, NOT_IN_A_PATH))
+                } else {
+                    format!("file://{}", percent_encode(path, NOT_IN_A_PATH))
+                }
             }
         }
     }
@@ -385,9 +408,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn html_input_file_to_url_string() {
         let input = HtmlInput::File(PathBuf::from("/tmp/test.html"));
         assert_eq!(input.to_url_string(), "file:///tmp/test.html");
+        let input = HtmlInput::File(PathBuf::from("/tmp/100% #1?.html"));
+        assert_eq!(input.to_url_string(), "file:///tmp/100%25%20%231%3F.html");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn html_input_file_to_url_string() {
+        let input = HtmlInput::File(PathBuf::from(r"C:\tmp\#1.html"));
+        assert_eq!(input.to_url_string(), "file:///C:/tmp/%231.html");
     }
 
     #[test]

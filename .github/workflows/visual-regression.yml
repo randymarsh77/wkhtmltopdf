@@ -23,11 +23,13 @@ on:
 # ---------------------------------------------------------------------------
 env:
   VISUAL_DIFF_THRESHOLD: "5.0"
+  VISUAL_REGRESSION: "true"
 
 jobs:
   visual-regression:
     name: Visual Regression Tests
-    runs-on: ubuntu-latest
+    # The references depend on its version of Qt WebEngine and on its fonts.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
 
@@ -41,25 +43,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libssl-dev \
-            ca-certificates
-
-      - name: Install Chrome for headless rendering
-        run: |
-          # Install Google Chrome if no Chrome/Chromium binary is present.
-          # On GitHub-hosted ubuntu-latest runners Chrome is pre-installed, so
-          # this step is a no-op there.  On self-hosted or minimal images it
-          # adds the official Google repository and installs the stable release.
-          if ! command -v google-chrome-stable &>/dev/null \
-             && ! command -v google-chrome &>/dev/null \
-             && ! command -v chromium-browser &>/dev/null; then
-            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
-              | gpg --dearmor \
-              | sudo tee /etc/apt/trusted.gpg.d/google-chrome.gpg >/dev/null
-            echo "deb [arch=amd64] https://dl.google.com/linux/chrome/deb/ stable main" \
-              | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
-            sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends google-chrome-stable
-          fi
+            ca-certificates \
+            qt6-webengine-dev \
+            qt6-base-dev \
+            libgl-dev
 
       - name: Create diff output directory
         run: mkdir -p "${{ github.workspace }}/visual-diffs"
@@ -70,7 +57,7 @@ jobs:
           VISUAL_REGRESSION_OUTPUT_DIR: ${{ github.workspace }}/visual-diffs
           VISUAL_UPDATE_REFS: ${{ github.event.inputs.update_refs || 'false' }}
         run: |
-          cargo test -p wkhtmltopdf-tests --test visual_regression -- --nocapture
+          cargo test -p wkhtmltopdf-tests --features qt-webkit --test visual_regression -- --nocapture
 
       # Upload diff images regardless of whether the tests passed so that
       # developers can always inspect which pixels changed.

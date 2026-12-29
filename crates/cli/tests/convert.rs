@@ -235,6 +235,16 @@ mod qt {
     }
 
     #[test]
+    fn the_title_option_is_followed() {
+        let doc = qt_pdf(&["--title", "Prüfung"], "<p>Hello</p>");
+        let info = doc.trailer.get(b"Info").expect("Info");
+        let info = doc.dereference(info).expect("Info").1;
+        let title = info.as_dict().and_then(|info| info.get(b"Title"));
+        let title = title.and_then(lopdf::decode_text_string);
+        assert_eq!(title.expect("Title"), "Prüfung");
+    }
+
+    #[test]
     fn paper_options_are_followed() {
         let doc = qt_pdf(&["--orientation", "Landscape"], "<p>Hello</p>");
         assert_page_size(&doc, 1, (A4.1, A4.0));

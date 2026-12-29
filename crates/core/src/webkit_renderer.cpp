@@ -5,11 +5,12 @@
 // either print it to PDF or take a picture of it.
 
 #include "wkhtmltopdf/webkit_renderer.h"
-#include "wkhtmltopdf-core/src/qt_webkit.cxx.h"
+#include "wkhtmltopdf-core/src/qt_webkit.rs.h"
 
 #include <QApplication>
 #include <QBuffer>
 #include <QByteArray>
+#include <QColor>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QImage>
@@ -17,6 +18,7 @@
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPixmap>
+#include <QRandomGenerator>
 #include <QString>
 #include <QThread>
 #include <QTimer>
@@ -102,7 +104,10 @@ QApplication *create_application(bool sandbox) {
     if (!qEnvironmentVariableIsSet("QT_QUICK_BACKEND")) {
         qputenv("QT_QUICK_BACKEND", "software");
     }
-    return new QApplication(argc, argv.data());
+    auto *app = new QApplication(argc, argv.data());
+    // It has to outlive the view of the first picture.
+    app->setQuitOnLastWindowClosed(false);
+    return app;
 }
 
 #if defined(Q_OS_MACOS)
@@ -120,76 +125,89 @@ void on_qt_thread(bool sandbox, const std::function<void()> &work) {
 
 #else
 
+/// The thread runs one piece of work after another and no event loop between
+/// them.  The loops of the work are then its outermost ones: started from
+/// within another, Chromium now and then never sees that it has something to do.
 class QtThread {
   public:
-    /// The thread, started by the first call.
-    static QtThread &instance(bool sandbox) {
-        static QtThread qt(sandbox);
-        return qt;
+    /// Run `work` on the Qt thread and wait for it.  One at a time.
+    static void run(bool sandbox, const std::function<void()> &work) {
+        static std::mutex mutex;
+        const std::lock_guard<std::mutex> one_at_a_time(mutex);
+        if (qt == nullptr) {
+            std::exception_ptr error;
+            auto starting = std::make_unique<QtThread>();
+            starting->hand_over([&] {
+                try {
+                    starting->app_.reset(create_application(sandbox));
+                } catch (...) {
+                    error = std::current_exception();
+                }
+            });
+            if (error) {
+                std::rethrow_exception(error);
+            }
+            qt = starting.release();
+        }
+        qt->hand_over(work);
+        // Chromium has to stop before the process ends, and while everything
+        // Qt keeps in static variables is still there.  Those are made as they
+        // are needed and are destroyed in reverse order, so the handler that
+        // stops it has to be younger than all of them.
+        std::atexit([] {
+            delete qt;
+            qt = nullptr;
+        });
     }
 
-    /// Run `work` on the Qt thread and wait for it.  One at a time.
-    void run(const std::function<void()> &work) {
-        const std::lock_guard<std::mutex> one_at_a_time(run_mutex_);
-        QMetaObject::invokeMethod(app_, work, Qt::BlockingQueuedConnection);
+    QtThread() : thread_([this] { serve(); }) {}
+
+    ~QtThread() {
+        hand_over([this] {
+            app_.reset();
+            stop_ = true;
+        });
+        thread_.join();
     }
 
     QtThread(const QtThread &) = delete;
     QtThread &operator=(const QtThread &) = delete;
 
   private:
-    explicit QtThread(bool sandbox) {
-        std::mutex mutex;
-        std::condition_variable started;
-        bool done = false;
-        std::exception_ptr error;
-        thread_ = std::thread([&, sandbox] {
-            QApplication *app = nullptr;
-            try {
-                app = create_application(sandbox);
-            } catch (...) {
-                error = std::current_exception();
-            }
-            {
-                const std::lock_guard<std::mutex> lock(mutex);
-                app_ = app;
-                done = true;
-                // Under the lock: `started` is gone once the constructor
-                // sees `done`.
-                started.notify_one();
-            }
-            if (app != nullptr) {
-                app->exec();
-                delete app;
-            }
-        });
-        {
-            std::unique_lock<std::mutex> lock(mutex);
-            started.wait(lock, [&] { return done; });
-        }
-        if (error) {
-            thread_.join();
-            std::rethrow_exception(error);
+    void hand_over(const std::function<void()> &work) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        work_ = &work;
+        changed_.notify_all();
+        changed_.wait(lock, [this] { return work_ == nullptr; });
+    }
+
+    void serve() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stop_) {
+            changed_.wait(lock, [this] { return work_ != nullptr; });
+            (*work_)();
+            work_ = nullptr;
+            changed_.notify_all();
         }
     }
 
-    // Chromium has to be shut down before the process unloads it.
-    ~QtThread() {
-        QMetaObject::invokeMethod(app_, &QCoreApplication::quit,
-                                  Qt::QueuedConnection);
-        thread_.join();
-    }
+    static QtThread *qt;
 
-    std::thread thread_;
-    std::mutex run_mutex_;
-    QApplication *app_ = nullptr;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    const std::function<void()> *work_ = nullptr;
+    bool stop_ = false;
+    std::unique_ptr<QApplication> app_;
+    std::thread thread_; // last, because it uses the others
 };
+
+QtThread *QtThread::qt = nullptr;
 
 void on_qt_thread(bool sandbox, const std::function<void()> &work) {
     // A host program with a Qt application of its own keeps it.
     static const bool host_has_app = QCoreApplication::instance() != nullptr;
     if (!host_has_app) {
-        QtThread::instance(sandbox).run(work);
+        QtThread::run(sandbox, work);
     } else if (QCoreApplication::instance()->thread() ==
                QThread::currentThread()) {
         work();
@@ -285,12 +303,20 @@ class Page : public QWebEnginePage {
     /// Process events until `done`.  Throws when the page's process ends,
     /// because nothing would ever happen again.
     void wait_until(const std::function<bool()> &done) {
+        QEventLoop loop;
+        QTimer poll;
+        connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (crashed_ || done()) {
+                loop.quit();
+            }
+        });
+        poll.start(5);
         while (!done()) {
             if (crashed_) {
                 throw std::runtime_error(
                     "Qt WebEngine: the process that renders the page ended");
             }
-            QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 50);
+            loop.exec();
         }
     }
 
@@ -350,10 +376,10 @@ void apply_settings(QWebEngineSettings &settings, const QtPageRequest &request) 
     }
 }
 
-/// Resize the view and wait until the page has been laid out and painted.
-void resize_and_paint(QWebEngineView &view, Page &page, const QSize &size) {
+/// Resize the view and wait until the page has been laid out for it.
+void resize(QWebEngineView &view, Page &page, const QSize &size) {
     view.resize(size);
-    // Two animation frames after the resize the new layout is on screen.  The
+    // Two animation frames after the resize the new layout is there.  The
     // script runs in a world of its own, where the page cannot see it.
     page.evaluate(QStringLiteral("window.painted = false;"
                                  "requestAnimationFrame(() =>"
@@ -366,6 +392,45 @@ void resize_and_paint(QWebEngineView &view, Page &page, const QSize &size) {
                 .toBool()) {
         page.pause(10);
     }
+}
+
+/// Take a picture of the page as it is now.
+///
+/// The view shows a frame some time after Chromium has drawn it, and does not
+/// say which one it shows.  So put a mark in the corner of the page, wait until
+/// it is in the view, remove it, and wait until it is gone: that frame was
+/// drawn after everything before this call.
+QImage take_picture(QWebEngineView &view, Page &page) {
+    const QColor mark = QColor::fromRgb(QRandomGenerator::global()->generate());
+    const auto wait_for_mark = [&](bool expected) {
+        QElapsedTimer timer;
+        timer.start();
+        for (;;) {
+            const QImage image = view.grab().toImage();
+            const bool there =
+                !image.isNull() && image.pixelColor(0, 0).rgb() == mark.rgb();
+            if (there == expected) {
+                return image;
+            }
+            // Something of the page may cover the corner.
+            if (expected && timer.elapsed() > 5000) {
+                return image;
+            }
+            page.pause(20);
+        }
+    };
+    page.evaluate(
+        QStringLiteral(
+            "window.mark = document.createElement('div');"
+            "mark.style.cssText = 'all:initial;position:fixed;left:0;top:0;"
+            "width:4px;height:4px;z-index:2147483647;background:%1';"
+            "document.documentElement.appendChild(mark);")
+            .arg(mark.name()),
+        QWebEngineScript::ApplicationWorld);
+    wait_for_mark(true);
+    page.evaluate(QStringLiteral("mark.remove();"),
+                  QWebEngineScript::ApplicationWorld);
+    return wait_for_mark(false);
 }
 
 } // namespace
@@ -390,17 +455,17 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
             return QSize(static_cast<int>(std::ceil(contents.width())),
                          static_cast<int>(std::ceil(contents.height())));
         };
-        resize_and_paint(view, page, size);
+        resize(view, page, size);
         if (geometry.smart_width && content().width() > size.width()) {
             size.setWidth(content().width());
-            resize_and_paint(view, page, size);
+            resize(view, page, size);
         }
         if (geometry.height <= 0) {
             size.setHeight(content().height());
-            resize_and_paint(view, page, size);
+            resize(view, page, size);
         }
 
-        const QImage image = view.grab().toImage();
+        const QImage image = take_picture(view, page);
         QByteArray png;
         QBuffer buffer(&png);
         buffer.open(QIODevice::WriteOnly);
@@ -415,9 +480,16 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
                               const QtPdfGeometry &geometry) {
     return render_on_qt_thread(request.sandbox, [&] {
-        const QPageSize size(
-            QSizeF(geometry.page_width_mm, geometry.page_height_mm),
-            QPageSize::Millimeter, QString(), QPageSize::ExactMatch);
+        // In whole points, as the original writes them.  Chromium rounds down,
+        // and Qt replaces a size within half a point of one it knows, such as
+        // A4, by its own, which is a fraction less than that.  So stay more than
+        // half a point above.
+        const auto inches = [](double mm) {
+            return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
+        };
+        const QPageSize size(QSizeF(inches(geometry.page_width_mm),
+                                    inches(geometry.page_height_mm)),
+                             QPageSize::Inch, QString(), QPageSize::ExactMatch);
         const QMarginsF margins(geometry.margin_left_mm, geometry.margin_top_mm,
                                 geometry.margin_right_mm,
                                 geometry.margin_bottom_mm);
