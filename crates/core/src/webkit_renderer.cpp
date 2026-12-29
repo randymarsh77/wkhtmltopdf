@@ -266,6 +266,9 @@ class Page : public QWebEnginePage {
                 ok = result;
             });
         load(QUrl(to_qstring(request.url)));
+        // Nobody sees it, but Chromium slows down the timers of hidden pages.
+        // It has to be told after there is something to show.
+        setVisible(true);
         wait_until([&] { return loaded; });
         disconnect(connection);
         if (!ok) {

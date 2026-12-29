@@ -288,6 +288,16 @@ mod qt {
     }
 
     #[test]
+    fn timers_run_at_full_speed() {
+        // In a hidden page each of these would wait for the next full second.
+        let body = "<p id=p>0</p><script>let n = 0; const step = () => {\
+                    p.textContent = ++n; if (n < 8) setTimeout(step, 50) };\
+                    setTimeout(step, 50)</script>";
+        let doc = qt_pdf(&["--javascript-delay", "2000"], body);
+        assert_eq!(text(&doc, 1), "8");
+    }
+
+    #[test]
     fn window_status_is_waited_for() {
         let body = "<p id=p>Before</p><script>setTimeout(() => {\
                     p.textContent = 'After'; window.status = 'ready' }, 1000)</script>";
