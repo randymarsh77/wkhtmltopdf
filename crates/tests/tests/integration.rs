@@ -181,10 +181,12 @@ fn margin_default_is_all_zero() {
 
 #[test]
 fn pdf_global_serializes_and_deserializes() {
-    let mut settings = PdfGlobal::default();
-    settings.output = Some("output.pdf".into());
-    settings.document_title = Some("Test Title".into());
-    settings.dpi = Some(300);
+    let settings = PdfGlobal {
+        output: Some("output.pdf".into()),
+        document_title: Some("Test Title".into()),
+        dpi: Some(300),
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&settings).expect("serialize");
     let restored: PdfGlobal = serde_json::from_str(&json).expect("deserialize");
@@ -196,9 +198,11 @@ fn pdf_global_serializes_and_deserializes() {
 
 #[test]
 fn pdf_object_serializes_and_deserializes() {
-    let mut obj = PdfObject::default();
-    obj.page = Some("https://example.com".into());
-    obj.produce_forms = true;
+    let obj = PdfObject {
+        page: Some("https://example.com".into()),
+        produce_forms: true,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&obj).expect("serialize");
     let restored: PdfObject = serde_json::from_str(&json).expect("deserialize");
@@ -209,10 +213,12 @@ fn pdf_object_serializes_and_deserializes() {
 
 #[test]
 fn image_global_serializes_and_deserializes() {
-    let mut settings = ImageGlobal::default();
-    settings.output = Some("out.png".into());
-    settings.format = Some("png".into());
-    settings.quality = 80;
+    let settings = ImageGlobal {
+        output: Some("out.png".into()),
+        format: Some("png".into()),
+        quality: 80,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&settings).expect("serialize");
     let restored: ImageGlobal = serde_json::from_str(&json).expect("deserialize");
@@ -224,10 +230,12 @@ fn image_global_serializes_and_deserializes() {
 
 #[test]
 fn load_page_serializes_and_deserializes() {
-    let mut lp = LoadPage::default();
-    lp.username = Some("user".into());
-    lp.cookies = vec![("session".into(), "abc123".into())];
-    lp.print_media_type = true;
+    let lp = LoadPage {
+        username: Some("user".into()),
+        cookies: vec![("session".into(), "abc123".into())],
+        print_media_type: true,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&lp).expect("serialize");
     let restored: LoadPage = serde_json::from_str(&json).expect("deserialize");
@@ -240,9 +248,11 @@ fn load_page_serializes_and_deserializes() {
 
 #[test]
 fn table_of_content_serializes_and_deserializes() {
-    let mut toc = TableOfContent::default();
-    toc.caption_text = "Contents".into();
-    toc.use_dotted_lines = false;
+    let toc = TableOfContent {
+        caption_text: "Contents".into(),
+        use_dotted_lines: false,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&toc).expect("serialize");
     let restored: TableOfContent = serde_json::from_str(&json).expect("deserialize");
@@ -270,11 +280,13 @@ fn pdf_global_default_pdf_a_conformance_is_none() {
 
 #[test]
 fn pdf_global_metadata_serializes_and_deserializes() {
-    let mut settings = PdfGlobal::default();
-    settings.document_title = Some("My Document".into());
-    settings.author = Some("Jane Doe".into());
-    settings.subject = Some("Testing".into());
-    settings.pdf_a_conformance = PdfAConformance::A2b;
+    let settings = PdfGlobal {
+        document_title: Some("My Document".into()),
+        author: Some("Jane Doe".into()),
+        subject: Some("Testing".into()),
+        pdf_a_conformance: PdfAConformance::A2b,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&settings).expect("serialize");
     let restored: PdfGlobal = serde_json::from_str(&json).expect("deserialize");
@@ -309,14 +321,18 @@ fn pdf_converter_produces_pdf_from_local_html() {
     write!(tmp, "<html><body><p>Hello PDF</p></body></html>").expect("write");
     let path = tmp.path().to_string_lossy().to_string();
 
-    let mut global = PdfGlobal::default();
-    global.document_title = Some("Test PDF".into());
-    global.author = Some("Test Author".into());
-    global.subject = Some("Test Subject".into());
+    let global = PdfGlobal {
+        document_title: Some("Test PDF".into()),
+        author: Some("Test Author".into()),
+        subject: Some("Test Subject".into()),
+        ..Default::default()
+    };
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -340,11 +356,15 @@ fn pdf_converter_multi_page_produces_pdf() {
     let path2 = tmp2.path().to_string_lossy().to_string();
 
     let mut converter = PdfConverter::new(PdfGlobal::default());
-    let mut obj1 = PdfObject::default();
-    obj1.page = Some(path1);
+    let obj1 = PdfObject {
+        page: Some(path1),
+        ..Default::default()
+    };
     converter.add_object(obj1);
-    let mut obj2 = PdfObject::default();
-    obj2.page = Some(path2);
+    let obj2 = PdfObject {
+        page: Some(path2),
+        ..Default::default()
+    };
     converter.add_object(obj2);
 
     let result = converter.convert();
@@ -360,12 +380,16 @@ fn pdf_converter_landscape_orientation() {
     write!(tmp, "<html><body>Landscape</body></html>").expect("write");
     let path = tmp.path().to_string_lossy().to_string();
 
-    let mut global = PdfGlobal::default();
-    global.orientation = Orientation::Landscape;
+    let global = PdfGlobal {
+        orientation: Orientation::Landscape,
+        ..Default::default()
+    };
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -381,13 +405,17 @@ fn pdf_converter_pdf_a_conformance() {
     write!(tmp, "<html><body>PDF/A</body></html>").expect("write");
     let path = tmp.path().to_string_lossy().to_string();
 
-    let mut global = PdfGlobal::default();
-    global.pdf_a_conformance = PdfAConformance::A2b;
-    global.document_title = Some("Archived Doc".into());
+    let global = PdfGlobal {
+        pdf_a_conformance: PdfAConformance::A2b,
+        document_title: Some("Archived Doc".into()),
+        ..Default::default()
+    };
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -408,17 +436,21 @@ fn load_page_default_ssl_verify_enabled() {
 
 #[test]
 fn load_page_ssl_verify_can_be_disabled() {
-    let mut lp = LoadPage::default();
-    lp.ssl_verify_peer = false;
-    lp.ssl_verify_host = false;
+    let lp = LoadPage {
+        ssl_verify_peer: false,
+        ssl_verify_host: false,
+        ..Default::default()
+    };
     assert!(!lp.ssl_verify_peer);
     assert!(!lp.ssl_verify_host);
 }
 
 #[test]
 fn load_page_ssl_verify_roundtrips_via_json() {
-    let mut lp = LoadPage::default();
-    lp.ssl_verify_peer = false;
+    let lp = LoadPage {
+        ssl_verify_peer: false,
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&lp).expect("serialize");
     let restored: LoadPage = serde_json::from_str(&json).expect("deserialize");
@@ -503,14 +535,16 @@ fn pdf_object_default_replacements_empty() {
 
 #[test]
 fn header_footer_serializes_and_deserializes() {
-    let mut hf = HeaderFooter::default();
-    hf.left = Some("Left Text".into());
-    hf.center = Some("Center".into());
-    hf.right = Some("[page]".into());
-    hf.line = true;
-    hf.spacing = 2.5;
-    hf.font_size = 10;
-    hf.font_name = "Times New Roman".into();
+    let hf = HeaderFooter {
+        left: Some("Left Text".into()),
+        center: Some("Center".into()),
+        right: Some("[page]".into()),
+        line: true,
+        spacing: 2.5,
+        font_size: 10,
+        font_name: "Times New Roman".into(),
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&hf).expect("serialize");
     let restored: HeaderFooter = serde_json::from_str(&json).expect("deserialize");
@@ -526,16 +560,17 @@ fn header_footer_serializes_and_deserializes() {
 
 #[test]
 fn size_serializes_and_deserializes_with_custom_page() {
-    let mut size = Size::default();
-    size.page_size = PageSize::Letter;
-    size.height = Some(UnitReal {
-        value: 279.4,
-        unit: Unit::Millimeter,
-    });
-    size.width = Some(UnitReal {
-        value: 215.9,
-        unit: Unit::Millimeter,
-    });
+    let size = Size {
+        page_size: PageSize::Letter,
+        height: Some(UnitReal {
+            value: 279.4,
+            unit: Unit::Millimeter,
+        }),
+        width: Some(UnitReal {
+            value: 215.9,
+            unit: Unit::Millimeter,
+        }),
+    };
 
     let json = serde_json::to_string(&size).expect("serialize");
     let restored: Size = serde_json::from_str(&json).expect("deserialize");
@@ -581,10 +616,12 @@ fn margin_with_mixed_units_serializes_and_deserializes() {
 
 #[test]
 fn toc_depth_setting_serializes_correctly() {
-    let mut toc = TableOfContent::default();
-    toc.depth = 6;
-    toc.font_scale = 0.7;
-    toc.indentation = "2em".into();
+    let toc = TableOfContent {
+        depth: 6,
+        font_scale: 0.7,
+        indentation: "2em".into(),
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&toc).expect("serialize");
     let restored: TableOfContent = serde_json::from_str(&json).expect("deserialize");
@@ -596,13 +633,15 @@ fn toc_depth_setting_serializes_correctly() {
 
 #[test]
 fn web_settings_serializes_and_deserializes() {
-    let mut web = Web::default();
-    web.enable_javascript = false;
-    web.background = false;
-    web.load_images = false;
-    web.minimum_font_size = Some(14);
-    web.user_style_sheet = Some("/path/to/custom.css".into());
-    web.default_encoding = Some("UTF-8".into());
+    let web = Web {
+        enable_javascript: false,
+        background: false,
+        load_images: false,
+        minimum_font_size: Some(14),
+        user_style_sheet: Some("/path/to/custom.css".into()),
+        default_encoding: Some("UTF-8".into()),
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&web).expect("serialize");
     let restored: Web = serde_json::from_str(&json).expect("deserialize");
@@ -620,14 +659,16 @@ fn web_settings_serializes_and_deserializes() {
 
 #[test]
 fn image_global_with_jpeg_format_and_quality_serializes() {
-    let mut img = ImageGlobal::default();
-    img.format = Some("jpg".into());
-    img.quality = 75;
-    img.dpi = Some(150);
-    img.transparent = false;
-    img.smart_width = false;
-    img.screen_width = Some(1280);
-    img.screen_height = Some(1024);
+    let img = ImageGlobal {
+        format: Some("jpg".into()),
+        quality: 75,
+        dpi: Some(150),
+        transparent: false,
+        smart_width: false,
+        screen_width: Some(1280),
+        screen_height: Some(1024),
+        ..Default::default()
+    };
 
     let json = serde_json::to_string(&img).expect("serialize");
     let restored: ImageGlobal = serde_json::from_str(&json).expect("deserialize");
@@ -643,12 +684,14 @@ fn image_global_with_jpeg_format_and_quality_serializes() {
 
 #[test]
 fn image_global_with_crop_settings_serializes() {
-    let mut img = ImageGlobal::default();
-    img.crop = CropSettings {
-        left: 10,
-        top: 20,
-        width: 640,
-        height: 480,
+    let img = ImageGlobal {
+        crop: CropSettings {
+            left: 10,
+            top: 20,
+            width: 640,
+            height: 480,
+        },
+        ..Default::default()
     };
 
     let json = serde_json::to_string(&img).expect("serialize");
@@ -692,20 +735,24 @@ fn image_global_with_load_page_settings_serializes() {
 
 #[test]
 fn image_converter_no_page_with_format_returns_error() {
-    let mut settings = ImageGlobal::default();
-    settings.format = Some("jpg".into());
+    let settings = ImageGlobal {
+        format: Some("jpg".into()),
+        ..Default::default()
+    };
     let conv = ImageConverter::new(settings);
     assert!(conv.convert().is_err());
 }
 
 #[test]
 fn image_converter_no_page_with_crop_returns_error() {
-    let mut settings = ImageGlobal::default();
-    settings.crop = CropSettings {
-        left: 0,
-        top: 0,
-        width: 100,
-        height: 100,
+    let settings = ImageGlobal {
+        crop: CropSettings {
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+        },
+        ..Default::default()
     };
     let conv = ImageConverter::new(settings);
     assert!(conv.convert().is_err());
@@ -713,8 +760,10 @@ fn image_converter_no_page_with_crop_returns_error() {
 
 #[test]
 fn image_converter_no_page_with_transparent_returns_error() {
-    let mut settings = ImageGlobal::default();
-    settings.transparent = true;
+    let settings = ImageGlobal {
+        transparent: true,
+        ..Default::default()
+    };
     let conv = ImageConverter::new(settings);
     assert!(conv.convert().is_err());
 }
@@ -730,8 +779,10 @@ fn make_pdf_with_global(html: &str, global: PdfGlobal) -> Vec<u8> {
     write!(tmp, "{}", html).expect("write html");
     let path = tmp.path().to_string_lossy().to_string();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(obj);
     converter.convert().expect("PDF conversion failed")
 }
@@ -770,32 +821,36 @@ fn pdf_converter_legal_page_size() {
 
 #[test]
 fn pdf_converter_grayscale_color_mode() {
-    let mut global = PdfGlobal::default();
-    global.color_mode = ColorMode::Grayscale;
+    let global = PdfGlobal {
+        color_mode: ColorMode::Grayscale,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Grayscale</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_custom_margins() {
-    let mut global = PdfGlobal::default();
-    global.margin = Margin {
-        top: UnitReal {
-            value: 20.0,
-            unit: Unit::Millimeter,
+    let global = PdfGlobal {
+        margin: Margin {
+            top: UnitReal {
+                value: 20.0,
+                unit: Unit::Millimeter,
+            },
+            right: UnitReal {
+                value: 15.0,
+                unit: Unit::Millimeter,
+            },
+            bottom: UnitReal {
+                value: 20.0,
+                unit: Unit::Millimeter,
+            },
+            left: UnitReal {
+                value: 15.0,
+                unit: Unit::Millimeter,
+            },
         },
-        right: UnitReal {
-            value: 15.0,
-            unit: Unit::Millimeter,
-        },
-        bottom: UnitReal {
-            value: 20.0,
-            unit: Unit::Millimeter,
-        },
-        left: UnitReal {
-            value: 15.0,
-            unit: Unit::Millimeter,
-        },
+        ..Default::default()
     };
     let bytes = make_pdf_with_global("<html><body><p>Custom margins</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
@@ -803,33 +858,41 @@ fn pdf_converter_custom_margins() {
 
 #[test]
 fn pdf_converter_custom_dpi() {
-    let mut global = PdfGlobal::default();
-    global.dpi = Some(150);
+    let global = PdfGlobal {
+        dpi: Some(150),
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>DPI 150</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_no_compression() {
-    let mut global = PdfGlobal::default();
-    global.use_compression = false;
+    let global = PdfGlobal {
+        use_compression: false,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>No compression</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_outline_disabled() {
-    let mut global = PdfGlobal::default();
-    global.outline = false;
+    let global = PdfGlobal {
+        outline: false,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><h1>No outline</h1></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_outline_custom_depth() {
-    let mut global = PdfGlobal::default();
-    global.outline = true;
-    global.outline_depth = 2;
+    let global = PdfGlobal {
+        outline: true,
+        outline_depth: 2,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global(
         "<html><body><h1>H1</h1><h2>H2</h2><h3>H3 hidden</h3></body></html>",
         global,
@@ -839,43 +902,53 @@ fn pdf_converter_outline_custom_depth() {
 
 #[test]
 fn pdf_converter_pdf_a_a1b_conformance() {
-    let mut global = PdfGlobal::default();
-    global.pdf_a_conformance = PdfAConformance::A1b;
-    global.document_title = Some("PDF/A-1b Doc".into());
+    let global = PdfGlobal {
+        pdf_a_conformance: PdfAConformance::A1b,
+        document_title: Some("PDF/A-1b Doc".into()),
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>PDF/A-1b</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_pdf_a_a3b_conformance() {
-    let mut global = PdfGlobal::default();
-    global.pdf_a_conformance = PdfAConformance::A3b;
-    global.document_title = Some("PDF/A-3b Doc".into());
+    let global = PdfGlobal {
+        pdf_a_conformance: PdfAConformance::A3b,
+        document_title: Some("PDF/A-3b Doc".into()),
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>PDF/A-3b</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_with_page_offset() {
-    let mut global = PdfGlobal::default();
-    global.page_offset = 5;
+    let global = PdfGlobal {
+        page_offset: 5,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Page offset 5</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_with_viewport_size() {
-    let mut global = PdfGlobal::default();
-    global.viewport_size = Some("1280x1024".into());
+    let global = PdfGlobal {
+        viewport_size: Some("1280x1024".into()),
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Viewport</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_with_low_image_quality() {
-    let mut global = PdfGlobal::default();
-    global.image_quality = 50;
-    global.image_dpi = 150;
+    let global = PdfGlobal {
+        image_quality: 50,
+        image_dpi: 150,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Low image quality</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
@@ -889,8 +962,10 @@ fn pdf_converter_object_with_header_text() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let mut obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     obj.header.left = Some("Left Header".into());
     obj.header.center = Some("Center Header".into());
     obj.header.right = Some("[page]".into());
@@ -910,8 +985,10 @@ fn pdf_converter_object_with_footer_text_and_line() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let mut obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     obj.footer.center = Some("Page [page] of [toPage]".into());
     obj.footer.line = true;
     converter.add_object(obj);
@@ -928,12 +1005,16 @@ fn pdf_converter_object_with_header_and_footer() {
     write!(tmp, "<html><body><p>Header and footer</p></body></html>").expect("write");
     let path = tmp.path().to_string_lossy().to_string();
 
-    let mut global = PdfGlobal::default();
-    global.document_title = Some("My Doc".into());
+    let global = PdfGlobal {
+        document_title: Some("My Doc".into()),
+        ..Default::default()
+    };
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let mut obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     obj.header.left = Some("[title]".into());
     obj.header.right = Some("[date]".into());
     obj.footer.center = Some("[page] / [toPage]".into());
@@ -961,14 +1042,18 @@ fn pdf_converter_toc_object_produces_pdf() {
     let mut converter = PdfConverter::new(global);
 
     // First: TOC object
-    let mut toc_obj = PdfObject::default();
-    toc_obj.is_table_of_content = true;
-    toc_obj.page = Some("<toc>".into());
+    let toc_obj = PdfObject {
+        is_table_of_content: true,
+        page: Some("<toc>".into()),
+        ..Default::default()
+    };
     converter.add_object(toc_obj);
 
     // Second: content
-    let mut content_obj = PdfObject::default();
-    content_obj.page = Some(content_path);
+    let content_obj = PdfObject {
+        page: Some(content_path),
+        ..Default::default()
+    };
     converter.add_object(content_obj);
 
     let result = converter.convert();
@@ -991,16 +1076,20 @@ fn pdf_converter_toc_with_custom_depth() {
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
 
-    let mut toc_obj = PdfObject::default();
-    toc_obj.is_table_of_content = true;
+    let mut toc_obj = PdfObject {
+        is_table_of_content: true,
+        ..Default::default()
+    };
     toc_obj.toc.depth = 2;
     toc_obj.toc.caption_text = "Contents".into();
     toc_obj.toc.use_dotted_lines = false;
     toc_obj.page = Some("<toc>".into());
     converter.add_object(toc_obj);
 
-    let mut content_obj = PdfObject::default();
-    content_obj.page = Some(path);
+    let content_obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(content_obj);
 
     let result = converter.convert();
@@ -1017,9 +1106,11 @@ fn pdf_converter_object_with_replacements() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
-    obj.replacements = vec![("PLACEHOLDER".into(), "World".into())];
+    let obj = PdfObject {
+        page: Some(path),
+        replacements: vec![("PLACEHOLDER".into(), "World".into())],
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -1036,9 +1127,11 @@ fn pdf_converter_object_include_in_outline_false() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
-    obj.include_in_outline = false;
+    let obj = PdfObject {
+        page: Some(path),
+        include_in_outline: false,
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -1059,9 +1152,11 @@ fn pdf_converter_object_produce_forms() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
-    obj.produce_forms = true;
+    let obj = PdfObject {
+        page: Some(path),
+        produce_forms: true,
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -1083,8 +1178,10 @@ fn pdf_converter_object_with_print_media_type() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let mut obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     obj.load.print_media_type = true;
     converter.add_object(obj);
 
@@ -1102,8 +1199,10 @@ fn pdf_converter_object_with_zoom() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let mut obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     obj.load.zoom = 1.5;
     converter.add_object(obj);
 
@@ -1125,9 +1224,11 @@ fn pdf_converter_object_disable_external_links() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
-    obj.use_external_links = false;
+    let obj = PdfObject {
+        page: Some(path),
+        use_external_links: false,
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -1148,9 +1249,11 @@ fn pdf_converter_object_disable_local_links() {
 
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
-    obj.use_local_links = false;
+    let obj = PdfObject {
+        page: Some(path),
+        use_local_links: false,
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let result = converter.convert();
@@ -1160,20 +1263,24 @@ fn pdf_converter_object_disable_local_links() {
 
 #[test]
 fn pdf_converter_multiple_copies_setting() {
-    let mut global = PdfGlobal::default();
-    global.copies = 3;
-    global.collate = true;
+    let global = PdfGlobal {
+        copies: 3,
+        collate: true,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Multiple copies</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
 
 #[test]
 fn pdf_converter_full_metadata_set() {
-    let mut global = PdfGlobal::default();
-    global.document_title = Some("Full Metadata Test".into());
-    global.author = Some("Test Author".into());
-    global.subject = Some("Integration Testing".into());
-    global.pdf_a_conformance = PdfAConformance::A2b;
+    let global = PdfGlobal {
+        document_title: Some("Full Metadata Test".into()),
+        author: Some("Test Author".into()),
+        subject: Some("Integration Testing".into()),
+        pdf_a_conformance: PdfAConformance::A2b,
+        ..Default::default()
+    };
     let bytes = make_pdf_with_global("<html><body><p>Full metadata</p></body></html>", global);
     assert!(bytes.starts_with(b"%PDF-"));
 }
@@ -1193,14 +1300,18 @@ fn pdf_converter_two_objects_one_without_outline() {
     let global = PdfGlobal::default();
     let mut converter = PdfConverter::new(global);
 
-    let mut obj1 = PdfObject::default();
-    obj1.page = Some(path1);
-    obj1.include_in_outline = true;
+    let obj1 = PdfObject {
+        page: Some(path1),
+        include_in_outline: true,
+        ..Default::default()
+    };
     converter.add_object(obj1);
 
-    let mut obj2 = PdfObject::default();
-    obj2.page = Some(path2);
-    obj2.include_in_outline = false;
+    let obj2 = PdfObject {
+        page: Some(path2),
+        include_in_outline: false,
+        ..Default::default()
+    };
     converter.add_object(obj2);
 
     let result = converter.convert();
@@ -1210,27 +1321,29 @@ fn pdf_converter_two_objects_one_without_outline() {
 
 #[test]
 fn pdf_converter_landscape_with_margins_and_metadata() {
-    let mut global = PdfGlobal::default();
-    global.orientation = Orientation::Landscape;
-    global.margin = Margin {
-        top: UnitReal {
-            value: 10.0,
-            unit: Unit::Millimeter,
+    let global = PdfGlobal {
+        orientation: Orientation::Landscape,
+        margin: Margin {
+            top: UnitReal {
+                value: 10.0,
+                unit: Unit::Millimeter,
+            },
+            right: UnitReal {
+                value: 10.0,
+                unit: Unit::Millimeter,
+            },
+            bottom: UnitReal {
+                value: 10.0,
+                unit: Unit::Millimeter,
+            },
+            left: UnitReal {
+                value: 10.0,
+                unit: Unit::Millimeter,
+            },
         },
-        right: UnitReal {
-            value: 10.0,
-            unit: Unit::Millimeter,
-        },
-        bottom: UnitReal {
-            value: 10.0,
-            unit: Unit::Millimeter,
-        },
-        left: UnitReal {
-            value: 10.0,
-            unit: Unit::Millimeter,
-        },
+        document_title: Some("Landscape with margins".into()),
+        ..Default::default()
     };
-    global.document_title = Some("Landscape with margins".into());
     let bytes = make_pdf_with_global(
         "<html><body><p>Landscape with margins and title</p></body></html>",
         global,
@@ -1309,8 +1422,10 @@ fn build_band_html_empty_when_no_content() {
 
 #[test]
 fn build_band_html_non_empty_with_left_text() {
-    let mut hf = HeaderFooter::default();
-    hf.left = Some("Header Left".into());
+    let hf = HeaderFooter {
+        left: Some("Header Left".into()),
+        ..Default::default()
+    };
     let result = build_band_html(
         &hf,
         true,
@@ -1327,10 +1442,12 @@ fn build_band_html_non_empty_with_left_text() {
 
 #[test]
 fn build_band_html_contains_font_settings() {
-    let mut hf = HeaderFooter::default();
-    hf.center = Some("Centered".into());
-    hf.font_name = "Courier".into();
-    hf.font_size = 9;
+    let hf = HeaderFooter {
+        center: Some("Centered".into()),
+        font_name: "Courier".into(),
+        font_size: 9,
+        ..Default::default()
+    };
     let result = build_band_html(
         &hf,
         false,
@@ -1347,8 +1464,10 @@ fn build_band_html_contains_font_settings() {
 
 #[test]
 fn build_band_html_contains_line_separator_for_header() {
-    let mut hf = HeaderFooter::default();
-    hf.line = true;
+    let hf = HeaderFooter {
+        line: true,
+        ..Default::default()
+    };
     let result = build_band_html(
         &hf,
         true,
@@ -1364,8 +1483,10 @@ fn build_band_html_contains_line_separator_for_header() {
 
 #[test]
 fn build_band_html_contains_line_separator_for_footer() {
-    let mut hf = HeaderFooter::default();
-    hf.line = true;
+    let hf = HeaderFooter {
+        line: true,
+        ..Default::default()
+    };
     let result = build_band_html(
         &hf,
         false,
@@ -1381,9 +1502,11 @@ fn build_band_html_contains_line_separator_for_footer() {
 
 #[test]
 fn build_band_html_replaces_title_and_url() {
-    let mut hf = HeaderFooter::default();
-    hf.left = Some("[title]".into());
-    hf.right = Some("[url]".into());
+    let hf = HeaderFooter {
+        left: Some("[title]".into()),
+        right: Some("[url]".into()),
+        ..Default::default()
+    };
     let result = build_band_html(
         &hf,
         true,
@@ -1504,8 +1627,10 @@ fn inject_heading_anchors_adds_id_to_headings() {
 fn generate_toc_html_contains_caption_text() {
     let html = "<html><body><h1>Chapter 1</h1><h2>Section 1.1</h2></body></html>";
     let headings = extract_headings(html, 3);
-    let mut toc = TableOfContent::default();
-    toc.caption_text = "My Contents".into();
+    let toc = TableOfContent {
+        caption_text: "My Contents".into(),
+        ..Default::default()
+    };
     let toc_html = generate_toc_html(&headings, &toc);
     assert!(
         toc_html.contains("My Contents"),
@@ -1527,8 +1652,10 @@ fn generate_toc_html_contains_heading_entries() {
 fn generate_toc_html_with_forward_links_contains_anchors() {
     let html = "<html><body><h1>Chapter</h1></body></html>";
     let headings = extract_headings(html, 1);
-    let mut toc = TableOfContent::default();
-    toc.forward_links = true;
+    let toc = TableOfContent {
+        forward_links: true,
+        ..Default::default()
+    };
     let toc_html = generate_toc_html(&headings, &toc);
     assert!(
         toc_html.contains("href"),
@@ -1540,8 +1667,10 @@ fn generate_toc_html_with_forward_links_contains_anchors() {
 fn generate_toc_html_without_dotted_lines() {
     let html = "<html><body><h1>Chapter</h1></body></html>";
     let headings = extract_headings(html, 1);
-    let mut toc = TableOfContent::default();
-    toc.use_dotted_lines = false;
+    let toc = TableOfContent {
+        use_dotted_lines: false,
+        ..Default::default()
+    };
     let toc_html = generate_toc_html(&headings, &toc);
     // Should be valid HTML regardless.
     assert!(!toc_html.is_empty());

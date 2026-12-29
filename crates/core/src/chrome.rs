@@ -109,15 +109,9 @@ impl Renderer for ChromeRenderer {
         let mut cmd = Command::new(&chrome);
         cmd.arg("--headless=new")
             .arg("--disable-gpu")
-            .arg(format!(
-                "--screenshot={}",
-                screenshot_path.display()
-            ))
+            .arg(format!("--screenshot={}", screenshot_path.display()))
             .arg("--window-size=1280,960")
-            .arg(format!(
-                "--virtual-time-budget={}",
-                self.js_delay
-            ))
+            .arg(format!("--virtual-time-budget={}", self.js_delay))
             .arg("--hide-scrollbars");
 
         if self.no_sandbox {
@@ -182,7 +176,7 @@ impl Default for ChromePdfOptions {
         Self {
             page_width_inches: 8.27,
             page_height_inches: 11.69,
-            margin_top_inches: 0.39,  // ~10mm
+            margin_top_inches: 0.39, // ~10mm
             margin_bottom_inches: 0.39,
             margin_left_inches: 0.39,
             margin_right_inches: 0.39,
@@ -216,10 +210,7 @@ pub fn chrome_print_to_pdf(
         .arg("--disable-gpu")
         .arg(format!("--print-to-pdf={}", pdf_path.display()))
         .arg("--no-pdf-header-footer")
-        .arg(format!(
-            "--virtual-time-budget={}",
-            opts.js_delay
-        ))
+        .arg(format!("--virtual-time-budget={}", opts.js_delay))
         .arg("--hide-scrollbars");
 
     if opts.print_background {

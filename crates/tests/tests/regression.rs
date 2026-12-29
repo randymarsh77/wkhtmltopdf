@@ -63,18 +63,22 @@ fn find_legacy_binary() -> Option<PathBuf> {
 /// Render `html_path` to PDF using the Rust implementation, write the bytes
 /// to `out_path`, and assert the output is a valid PDF.
 fn render_with_rust(html_path: &Path, out_path: &Path) {
-    let mut global = PdfGlobal::default();
-    global.document_title = Some(
-        html_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string(),
-    );
+    let global = PdfGlobal {
+        document_title: Some(
+            html_path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        ),
+        ..Default::default()
+    };
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(html_path.to_string_lossy().to_string());
+    let obj = PdfObject {
+        page: Some(html_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     let bytes = converter
@@ -281,8 +285,10 @@ fn pdf_from_html(html: &str, title: Option<&str>, author: Option<&str>) -> Vec<u
     }
 
     let mut converter = PdfConverter::new(global);
-    let mut obj = PdfObject::default();
-    obj.page = Some(path);
+    let obj = PdfObject {
+        page: Some(path),
+        ..Default::default()
+    };
     converter.add_object(obj);
 
     converter.convert().expect("PDF conversion failed")

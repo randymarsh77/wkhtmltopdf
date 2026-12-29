@@ -14,8 +14,8 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer};
 use wkhtmltopdf_core::ChromeRenderer;
+use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer};
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
 // ---------------------------------------------------------------------------
@@ -321,12 +321,14 @@ mod tests {
     #[test]
     fn apply_crop_with_dimensions() {
         let img = DynamicImage::new_rgb8(100, 200);
-        let mut settings = ImageGlobal::default();
-        settings.crop = CropSettings {
-            left: 10,
-            top: 20,
-            width: 50,
-            height: 80,
+        let settings = ImageGlobal {
+            crop: CropSettings {
+                left: 10,
+                top: 20,
+                width: 50,
+                height: 80,
+            },
+            ..Default::default()
         };
         let result = apply_crop(img, &settings).unwrap();
         assert_eq!(result.width(), 50);
@@ -336,12 +338,14 @@ mod tests {
     #[test]
     fn apply_crop_zero_width_means_to_edge() {
         let img = DynamicImage::new_rgb8(100, 200);
-        let mut settings = ImageGlobal::default();
-        settings.crop = CropSettings {
-            left: 10,
-            top: 0,
-            width: 0,
-            height: 100,
+        let settings = ImageGlobal {
+            crop: CropSettings {
+                left: 10,
+                top: 0,
+                width: 0,
+                height: 100,
+            },
+            ..Default::default()
         };
         let result = apply_crop(img, &settings).unwrap();
         assert_eq!(result.width(), 90); // 100 - 10
@@ -359,8 +363,10 @@ mod tests {
     #[test]
     fn apply_resize_to_screen_width() {
         let img = DynamicImage::new_rgb8(200, 100);
-        let mut settings = ImageGlobal::default();
-        settings.screen_width = Some(100);
+        let settings = ImageGlobal {
+            screen_width: Some(100),
+            ..Default::default()
+        };
         let result = apply_resize(img, &settings);
         assert_eq!(result.width(), 100);
     }
@@ -377,8 +383,10 @@ mod tests {
     #[test]
     fn encode_image_jpeg() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("jpg".into());
+        let settings = ImageGlobal {
+            format: Some("jpg".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         // JPEG files start with 0xFF 0xD8.
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
@@ -387,8 +395,10 @@ mod tests {
     #[test]
     fn encode_image_bmp() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("bmp".into());
+        let settings = ImageGlobal {
+            format: Some("bmp".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         // BMP files start with 'BM'.
         assert_eq!(&bytes[..2], b"BM");
@@ -397,8 +407,10 @@ mod tests {
     #[test]
     fn encode_image_svg_contains_xml() {
         let img = DynamicImage::new_rgb8(4, 4);
-        let mut settings = ImageGlobal::default();
-        settings.format = Some("svg".into());
+        let settings = ImageGlobal {
+            format: Some("svg".into()),
+            ..Default::default()
+        };
         let bytes = encode_image(img, &settings).unwrap();
         let s = String::from_utf8(bytes).unwrap();
         assert!(s.contains("<svg"));

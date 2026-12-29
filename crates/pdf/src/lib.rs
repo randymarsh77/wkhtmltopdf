@@ -84,7 +84,7 @@ impl PdfConverter {
 impl PdfConverter {
     /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{ChromePdfOptions, HtmlInput, chrome_print_to_pdf};
+        use wkhtmltopdf_core::{chrome_print_to_pdf, ChromePdfOptions, HtmlInput};
 
         let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
         let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
@@ -104,11 +104,7 @@ impl PdfConverter {
             margin_right_inches: mm_to_in(margin_right_mm),
             print_background: true,
             landscape: matches!(self.global.orientation, Orientation::Landscape),
-            js_delay: self
-                .objects
-                .first()
-                .map(|o| o.load.js_delay)
-                .unwrap_or(200),
+            js_delay: self.objects.first().map(|o| o.load.js_delay).unwrap_or(200),
             no_sandbox: false,
             generate_tagged_pdf: false,
         };
@@ -150,18 +146,15 @@ impl PdfConverter {
         }
 
         // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0]).map_err(|e| {
-            ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
-        })?;
+        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0])
+            .map_err(|e| ConvertError::Render(format!("failed to parse Chrome PDF output: {e}")))?;
 
         for part in &pdf_parts[1..] {
             let other = lopdf::Document::load_mem(part).map_err(|e| {
                 ConvertError::Render(format!("failed to parse Chrome PDF output: {e}"))
             })?;
             // Merge pages from `other` into `base_doc`.
-            let other_pages: Vec<lopdf::ObjectId> = other
-                .page_iter()
-                .collect();
+            let other_pages: Vec<lopdf::ObjectId> = other.page_iter().collect();
             for &page_id in &other_pages {
                 if let Ok(page_obj) = other.get_object(page_id) {
                     base_doc.add_object(page_obj.clone());
@@ -172,9 +165,7 @@ impl PdfConverter {
         let mut buf: Vec<u8> = Vec::new();
         base_doc
             .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| {
-                ConvertError::Render(format!("failed to save merged Chrome PDF: {e}"))
-            })?;
+            .map_err(|e| ConvertError::Render(format!("failed to save merged Chrome PDF: {e}")))?;
 
         Ok(buf)
     }
@@ -187,7 +178,7 @@ impl PdfConverter {
 impl PdfConverter {
     /// Render all page objects using the native WebKit engine.
     fn convert_webkit(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{HtmlInput, WebkitPdfOptions, webkit_print_to_pdf};
+        use wkhtmltopdf_core::{webkit_print_to_pdf, HtmlInput, WebkitPdfOptions};
 
         let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
         let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
@@ -203,11 +194,7 @@ impl PdfConverter {
             margin_left_mm: margin_left_mm as f64,
             margin_right_mm: margin_right_mm as f64,
             print_backgrounds: true,
-            js_delay_ms: self
-                .objects
-                .first()
-                .map(|o| o.load.js_delay)
-                .unwrap_or(200),
+            js_delay_ms: self.objects.first().map(|o| o.load.js_delay).unwrap_or(200),
         };
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
@@ -245,9 +232,8 @@ impl PdfConverter {
         }
 
         // Merge multiple PDFs using lopdf.
-        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0]).map_err(|e| {
-            ConvertError::Render(format!("failed to parse WebKit PDF output: {e}"))
-        })?;
+        let mut base_doc = lopdf::Document::load_mem(&pdf_parts[0])
+            .map_err(|e| ConvertError::Render(format!("failed to parse WebKit PDF output: {e}")))?;
 
         for part in &pdf_parts[1..] {
             let other = lopdf::Document::load_mem(part).map_err(|e| {
@@ -264,9 +250,7 @@ impl PdfConverter {
         let mut buf: Vec<u8> = Vec::new();
         base_doc
             .save_to(&mut std::io::Cursor::new(&mut buf))
-            .map_err(|e| {
-                ConvertError::Render(format!("failed to save merged WebKit PDF: {e}"))
-            })?;
+            .map_err(|e| ConvertError::Render(format!("failed to save merged WebKit PDF: {e}")))?;
 
         Ok(buf)
     }
@@ -1402,8 +1386,10 @@ mod tests {
 
     #[test]
     fn pdf_converter_global_returns_settings() {
-        let mut g = PdfGlobal::default();
-        g.document_title = Some("Test".into());
+        let g = PdfGlobal {
+            document_title: Some("Test".into()),
+            ..Default::default()
+        };
         let conv = PdfConverter::new(g);
         assert_eq!(conv.global().document_title.as_deref(), Some("Test"));
     }
@@ -1460,8 +1446,10 @@ mod tests {
 
     #[test]
     fn page_dimensions_landscape_a4() {
-        let mut g = PdfGlobal::default();
-        g.orientation = Orientation::Landscape;
+        let g = PdfGlobal {
+            orientation: Orientation::Landscape,
+            ..Default::default()
+        };
         let (w, h) = page_dimensions_mm(&g);
         // Landscape swaps width and height.
         assert!((w - 297.0).abs() < 0.1);
@@ -1569,8 +1557,10 @@ mod tests {
 
     #[test]
     fn build_band_html_returns_html_when_left_set() {
-        let mut hf = HeaderFooter::default();
-        hf.left = Some("Left text".into());
+        let hf = HeaderFooter {
+            left: Some("Left text".into()),
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,
@@ -1587,8 +1577,10 @@ mod tests {
 
     #[test]
     fn build_band_html_footer_positions_at_bottom() {
-        let mut hf = HeaderFooter::default();
-        hf.right = Some("Footer".into());
+        let hf = HeaderFooter {
+            right: Some("Footer".into()),
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             false,
@@ -1603,9 +1595,11 @@ mod tests {
 
     #[test]
     fn build_band_html_line_adds_border() {
-        let mut hf = HeaderFooter::default();
-        hf.center = Some("Title".into());
-        hf.line = true;
+        let hf = HeaderFooter {
+            center: Some("Title".into()),
+            line: true,
+            ..Default::default()
+        };
         let header = build_band_html(
             &hf,
             true,
@@ -1630,10 +1624,12 @@ mod tests {
 
     #[test]
     fn build_band_html_applies_font_settings() {
-        let mut hf = HeaderFooter::default();
-        hf.left = Some("x".into());
-        hf.font_name = "Times New Roman".into();
-        hf.font_size = 10;
+        let hf = HeaderFooter {
+            left: Some("x".into()),
+            font_name: "Times New Roman".into(),
+            font_size: 10,
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,
@@ -1649,8 +1645,10 @@ mod tests {
 
     #[test]
     fn build_band_html_only_line_produces_output() {
-        let mut hf = HeaderFooter::default();
-        hf.line = true;
+        let hf = HeaderFooter {
+            line: true,
+            ..Default::default()
+        };
         let result = build_band_html(
             &hf,
             true,

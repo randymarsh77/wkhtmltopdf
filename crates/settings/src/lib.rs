@@ -623,7 +623,6 @@ impl Default for ImageGlobal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json;
 
     // -----------------------------------------------------------------------
     // Enum default values
@@ -893,15 +892,16 @@ mod tests {
 
     #[test]
     fn web_fields_can_be_mutated() {
-        let mut web = Web::default();
-        web.background = false;
-        web.load_images = false;
-        web.enable_javascript = false;
-        web.enable_intelligent_shrinking = false;
-        web.enable_plugins = true;
-        web.minimum_font_size = Some(10);
-        web.default_encoding = Some("utf-8".into());
-        web.user_style_sheet = Some("style.css".into());
+        let web = Web {
+            background: false,
+            load_images: false,
+            enable_javascript: false,
+            enable_intelligent_shrinking: false,
+            enable_plugins: true,
+            minimum_font_size: Some(10),
+            default_encoding: Some("utf-8".into()),
+            user_style_sheet: Some("style.css".into()),
+        };
 
         assert!(!web.background);
         assert!(!web.load_images);
@@ -925,8 +925,9 @@ mod tests {
 
     #[test]
     fn load_global_cookie_jar_roundtrip() {
-        let mut lg = LoadGlobal::default();
-        lg.cookie_jar = Some("/tmp/cookies.jar".into());
+        let lg = LoadGlobal {
+            cookie_jar: Some("/tmp/cookies.jar".into()),
+        };
         let json = serde_json::to_string(&lg).expect("serialize");
         let restored: LoadGlobal = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored.cookie_jar.as_deref(), Some("/tmp/cookies.jar"));
@@ -957,23 +958,25 @@ mod tests {
 
     #[test]
     fn load_page_fields_can_be_mutated() {
-        let mut lp = LoadPage::default();
-        lp.username = Some("admin".into());
-        lp.password = Some("secret".into());
-        lp.js_delay = 500;
-        lp.zoom = 1.5;
-        lp.block_local_file_access = true;
-        lp.debug_javascript = true;
-        lp.print_media_type = true;
-        lp.ssl_verify_peer = false;
-        lp.ssl_verify_host = false;
-        lp.load_error_handling = LoadErrorHandling::Skip;
-        lp.media_load_error_handling = LoadErrorHandling::Abort;
-        lp.cookies = vec![("session".into(), "abc".into())];
-        lp.custom_headers = vec![("X-Auth".into(), "token".into())];
-        lp.run_script = vec!["console.log('hi');".into()];
-        lp.allowed = vec!["/tmp/data".into()];
-        lp.bypass_proxy_for_hosts = vec!["internal.host".into()];
+        let lp = LoadPage {
+            username: Some("admin".into()),
+            password: Some("secret".into()),
+            js_delay: 500,
+            zoom: 1.5,
+            block_local_file_access: true,
+            debug_javascript: true,
+            print_media_type: true,
+            ssl_verify_peer: false,
+            ssl_verify_host: false,
+            load_error_handling: LoadErrorHandling::Skip,
+            media_load_error_handling: LoadErrorHandling::Abort,
+            cookies: vec![("session".into(), "abc".into())],
+            custom_headers: vec![("X-Auth".into(), "token".into())],
+            run_script: vec!["console.log('hi');".into()],
+            allowed: vec!["/tmp/data".into()],
+            bypass_proxy_for_hosts: vec!["internal.host".into()],
+            ..Default::default()
+        };
 
         assert_eq!(lp.username.as_deref(), Some("admin"));
         assert_eq!(lp.js_delay, 500);
@@ -987,11 +990,13 @@ mod tests {
 
     #[test]
     fn load_page_ssl_settings_roundtrip() {
-        let mut lp = LoadPage::default();
-        lp.ssl_verify_peer = false;
-        lp.client_ssl_key_path = Some("/path/to/key.pem".into());
-        lp.client_ssl_key_password = Some("keypass".into());
-        lp.client_ssl_crt_path = Some("/path/to/cert.pem".into());
+        let lp = LoadPage {
+            ssl_verify_peer: false,
+            client_ssl_key_path: Some("/path/to/key.pem".into()),
+            client_ssl_key_password: Some("keypass".into()),
+            client_ssl_crt_path: Some("/path/to/cert.pem".into()),
+            ..Default::default()
+        };
 
         let json = serde_json::to_string(&lp).expect("serialize");
         let restored: LoadPage = serde_json::from_str(&json).expect("deserialize");
@@ -1092,14 +1097,15 @@ mod tests {
 
     #[test]
     fn table_of_content_fields_can_be_mutated() {
-        let mut toc = TableOfContent::default();
-        toc.use_dotted_lines = false;
-        toc.caption_text = "Index".into();
-        toc.forward_links = false;
-        toc.back_links = false;
-        toc.depth = 5;
-        toc.indentation = "2em".into();
-        toc.font_scale = 0.9;
+        let toc = TableOfContent {
+            use_dotted_lines: false,
+            caption_text: "Index".into(),
+            forward_links: false,
+            back_links: false,
+            depth: 5,
+            indentation: "2em".into(),
+            font_scale: 0.9,
+        };
 
         assert!(!toc.use_dotted_lines);
         assert_eq!(toc.caption_text, "Index");
@@ -1129,15 +1135,16 @@ mod tests {
 
     #[test]
     fn header_footer_fields_can_be_mutated() {
-        let mut hf = HeaderFooter::default();
-        hf.left = Some("Left".into());
-        hf.center = Some("Center".into());
-        hf.right = Some("Right".into());
-        hf.font_size = 14;
-        hf.font_name = "Helvetica".into();
-        hf.line = true;
-        hf.html_url = Some("header.html".into());
-        hf.spacing = 5.0;
+        let hf = HeaderFooter {
+            left: Some("Left".into()),
+            center: Some("Center".into()),
+            right: Some("Right".into()),
+            font_size: 14,
+            font_name: "Helvetica".into(),
+            line: true,
+            html_url: Some("header.html".into()),
+            spacing: 5.0,
+        };
 
         assert_eq!(hf.left.as_deref(), Some("Left"));
         assert_eq!(hf.center.as_deref(), Some("Center"));
@@ -1181,17 +1188,19 @@ mod tests {
 
     #[test]
     fn pdf_global_metadata_can_be_set() {
-        let mut g = PdfGlobal::default();
-        g.document_title = Some("My Title".into());
-        g.author = Some("Jane Doe".into());
-        g.subject = Some("Testing".into());
-        g.pdf_a_conformance = PdfAConformance::A2b;
-        g.dpi = Some(300);
-        g.copies = 2;
-        g.collate = false;
-        g.outline = false;
-        g.use_compression = false;
-        g.page_offset = 5;
+        let g = PdfGlobal {
+            document_title: Some("My Title".into()),
+            author: Some("Jane Doe".into()),
+            subject: Some("Testing".into()),
+            pdf_a_conformance: PdfAConformance::A2b,
+            dpi: Some(300),
+            copies: 2,
+            collate: false,
+            outline: false,
+            use_compression: false,
+            page_offset: 5,
+            ..Default::default()
+        };
 
         assert_eq!(g.document_title.as_deref(), Some("My Title"));
         assert_eq!(g.author.as_deref(), Some("Jane Doe"));
@@ -1207,13 +1216,15 @@ mod tests {
 
     #[test]
     fn pdf_global_full_roundtrip() {
-        let mut g = PdfGlobal::default();
-        g.document_title = Some("Round-trip".into());
-        g.author = Some("Author".into());
-        g.pdf_a_conformance = PdfAConformance::A1b;
-        g.orientation = Orientation::Landscape;
-        g.color_mode = ColorMode::Grayscale;
-        g.dpi = Some(150);
+        let g = PdfGlobal {
+            document_title: Some("Round-trip".into()),
+            author: Some("Author".into()),
+            pdf_a_conformance: PdfAConformance::A1b,
+            orientation: Orientation::Landscape,
+            color_mode: ColorMode::Grayscale,
+            dpi: Some(150),
+            ..Default::default()
+        };
 
         let json = serde_json::to_string(&g).expect("serialize");
         let restored: PdfGlobal = serde_json::from_str(&json).expect("deserialize");
@@ -1246,15 +1257,17 @@ mod tests {
 
     #[test]
     fn pdf_object_fields_can_be_mutated() {
-        let mut obj = PdfObject::default();
-        obj.page = Some("https://example.com".into());
-        obj.use_external_links = false;
-        obj.use_local_links = false;
-        obj.produce_forms = true;
-        obj.include_in_outline = false;
-        obj.is_table_of_content = true;
-        obj.toc_xsl = Some("custom.xsl".into());
-        obj.replacements = vec![("FOO".into(), "bar".into())];
+        let obj = PdfObject {
+            page: Some("https://example.com".into()),
+            use_external_links: false,
+            use_local_links: false,
+            produce_forms: true,
+            include_in_outline: false,
+            is_table_of_content: true,
+            toc_xsl: Some("custom.xsl".into()),
+            replacements: vec![("FOO".into(), "bar".into())],
+            ..Default::default()
+        };
 
         assert_eq!(obj.page.as_deref(), Some("https://example.com"));
         assert!(!obj.use_external_links);
@@ -1331,16 +1344,18 @@ mod tests {
 
     #[test]
     fn image_global_fields_can_be_mutated() {
-        let mut img = ImageGlobal::default();
-        img.format = Some("jpg".into());
-        img.screen_width = Some(800);
-        img.screen_height = Some(600);
-        img.quality = 80;
-        img.transparent = true;
-        img.smart_width = false;
-        img.dpi = Some(150);
-        img.page = Some("https://example.com".into());
-        img.output = Some("out.jpg".into());
+        let img = ImageGlobal {
+            format: Some("jpg".into()),
+            screen_width: Some(800),
+            screen_height: Some(600),
+            quality: 80,
+            transparent: true,
+            smart_width: false,
+            dpi: Some(150),
+            page: Some("https://example.com".into()),
+            output: Some("out.jpg".into()),
+            ..Default::default()
+        };
 
         assert_eq!(img.format.as_deref(), Some("jpg"));
         assert_eq!(img.screen_width, Some(800));
@@ -1353,10 +1368,12 @@ mod tests {
 
     #[test]
     fn image_global_roundtrip() {
-        let mut img = ImageGlobal::default();
-        img.format = Some("png".into());
-        img.quality = 75;
-        img.dpi = Some(96);
+        let img = ImageGlobal {
+            format: Some("png".into()),
+            quality: 75,
+            dpi: Some(96),
+            ..Default::default()
+        };
 
         let json = serde_json::to_string(&img).expect("serialize");
         let restored: ImageGlobal = serde_json::from_str(&json).expect("deserialize");

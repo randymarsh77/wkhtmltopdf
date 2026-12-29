@@ -103,8 +103,10 @@ fn try_render_fixture(name: &str) -> Option<Vec<u8>> {
     let html_path = fixtures_dir().join(format!("{}.html", name));
     assert!(html_path.exists(), "fixture not found: {:?}", html_path);
 
-    let mut settings = ImageGlobal::default();
-    settings.page = Some(html_path.to_string_lossy().to_string());
+    let settings = ImageGlobal {
+        page: Some(html_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
 
     let converter = ImageConverter::new(settings);
     match converter.convert() {
