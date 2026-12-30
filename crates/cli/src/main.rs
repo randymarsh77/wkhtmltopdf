@@ -561,11 +561,12 @@ pub struct Cli {
     // Positional arguments: one or more input URLs/files, then output path
     // -----------------------------------------------------------------------
     /// One or more input HTML URLs or file paths followed by the output PDF path.
+    /// `-` is stdin as an input and stdout as the output.
     #[arg(
         required = true,
         num_args = 2..,
         value_name = "URL|file",
-        help = "Input URL(s)/file(s) followed by the output PDF path"
+        help = "Input URL(s)/file(s) followed by the output PDF path; - for stdin or stdout"
     )]
     pub inputs_and_output: Vec<String>,
 }
@@ -627,7 +628,7 @@ fn main() {
     };
 
     // Write output file.
-    if let Err(e) = std::fs::write(&output, &pdf_bytes) {
+    if let Err(e) = wkhtmltopdf_core::io::write_document(&output, &pdf_bytes) {
         eprintln!("error writing output file '{output}': {e}");
         std::process::exit(1);
     }

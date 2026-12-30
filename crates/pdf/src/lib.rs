@@ -19,11 +19,12 @@ use printpdf::{
     GeneratePdfOptions, PdfDocument,
 };
 use thiserror::Error;
+use wkhtmltopdf_core::io::PageSource;
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
     refuse_lost_protection,
 };
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, PageGeometry};
+use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, PageGeometry};
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
     PdfObject, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
@@ -88,7 +89,7 @@ impl PdfConverter {
 impl PdfConverter {
     /// Render all page objects using Chrome and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{chrome_print_to_pdf, ChromePdfOptions, HtmlInput};
+        use wkhtmltopdf_core::{chrome_print_to_pdf, ChromePdfOptions};
 
         let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
         let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
@@ -118,19 +119,11 @@ impl PdfConverter {
                 continue;
             }
 
-            let page_src = match &object.page {
-                Some(p) => p.clone(),
-                None => continue,
-            };
-
-            let input = if page_src.starts_with("http://") || page_src.starts_with("https://") {
-                HtmlInput::Url(page_src)
-            } else {
-                HtmlInput::File(page_src.into())
-            };
+            let Some(page) = &object.page else { continue };
+            let page = PageSource::open(page)?;
 
             opts.js_delay = object.load.js_delay;
-            let pdf_bytes = chrome_print_to_pdf(&input, &opts)
+            let pdf_bytes = chrome_print_to_pdf(page.input(), &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
             pdf_parts.push(pdf_bytes);
@@ -153,7 +146,7 @@ impl PdfConverter {
 impl PdfConverter {
     /// Render all page objects using the native WebKit engine.
     fn convert_webkit(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{webkit_print_to_pdf, HtmlInput, WebkitPdfOptions};
+        use wkhtmltopdf_core::{webkit_print_to_pdf, WebkitPdfOptions};
 
         let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
         let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
@@ -179,21 +172,13 @@ impl PdfConverter {
                 continue;
             }
 
-            let page_src = match &object.page {
-                Some(p) => p.clone(),
-                None => continue,
-            };
-
-            let input = if page_src.starts_with("http://") || page_src.starts_with("https://") {
-                HtmlInput::Url(page_src)
-            } else {
-                HtmlInput::File(page_src.into())
-            };
+            let Some(page) = &object.page else { continue };
+            let page = PageSource::open(page)?;
 
             opts.js_delay_ms = object.load.js_delay;
             opts.enable_javascript = object.web.enable_javascript;
             opts.print_media_type = object.load.print_media_type;
-            let pdf_bytes = webkit_print_to_pdf(&input, &opts)
+            let pdf_bytes = webkit_print_to_pdf(page.input(), &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
             pdf_parts.push(pdf_bytes);
@@ -230,13 +215,9 @@ impl PdfConverter {
         let mut parts = Vec::new();
         for object in self.objects.iter().filter(|o| !o.is_table_of_content) {
             let Some(page) = &object.page else { continue };
-            let input = if page.starts_with("http://") || page.starts_with("https://") {
-                HtmlInput::Url(page.clone())
-            } else {
-                HtmlInput::File(page.into())
-            };
+            let page = PageSource::open(page)?;
             let pdf = HeadlessRenderer::from_settings(&object.web, &object.load)
-                .and_then(|renderer| renderer.print_to_pdf(&input, &geometry))
+                .and_then(|renderer| renderer.print_to_pdf(page.input(), &geometry))
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
             parts.push(pdf);
         }
@@ -733,7 +714,7 @@ fn validate_local_path(path: &str) -> Result<(), ConvertError> {
     Ok(())
 }
 
-/// Fetch HTML content from a local file path or an HTTP/HTTPS URL,
+/// Fetch HTML content from a local file path, an HTTP/HTTPS URL or stdin (`-`),
 /// applying the per-page network settings (proxy, auth, cookies, headers,
 /// SSL verification).
 fn fetch_html(source: &str, load: &LoadPage) -> Result<String, ConvertError> {
@@ -772,6 +753,8 @@ fn fetch_html(source: &str, load: &LoadPage) -> Result<String, ConvertError> {
             .body_mut()
             .read_to_string()
             .map_err(|e| ConvertError::Render(format!("failed to read HTTP response: {e}")))
+    } else if source == "-" {
+        std::io::read_to_string(std::io::stdin()).map_err(ConvertError::Io)
     } else {
         validate_local_path(source)?;
         std::fs::read_to_string(source).map_err(ConvertError::Io)

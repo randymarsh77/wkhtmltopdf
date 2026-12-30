@@ -7,6 +7,7 @@
 
 pub mod chrome;
 mod devtools;
+pub mod io;
 pub mod options;
 pub mod renderer;
 pub mod webkit;

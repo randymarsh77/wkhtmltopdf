@@ -5,8 +5,9 @@
 //! it is missing.  Without the variable only Qt WebEngine is tested, in builds
 //! that have it: the others need a display or a browser on the machine.
 
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use lopdf::{Document, Object};
@@ -45,12 +46,38 @@ impl Pages {
 
 /// Run a binary, and fail when it does not end.
 fn run(binary: &str, args: &[&str], files: &[&Path]) -> Output {
-    let mut child = Command::new(binary)
+    let child = Command::new(binary)
         .args(args)
         .args(files)
         .stderr(Stdio::piped())
         .spawn()
         .expect("run the binary");
+    wait(child, args)
+}
+
+/// Run a binary with `page` on stdin, and give what it wrote to stdout.
+fn pipe(binary: &str, args: &[&str], page: &str) -> (Output, Vec<u8>) {
+    // A file has room for all of it, and a pipe nobody reads does not.
+    let mut stdout = tempfile::tempfile().expect("temp file");
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(stdout.try_clone().expect("the same file"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the binary");
+    let mut stdin = child.stdin.take().expect("stdin");
+    // A binary that does not read stdin fails the test later, with a message.
+    let _ = stdin.write_all(page.as_bytes());
+    drop(stdin);
+    let output = wait(child, args);
+    let mut document = Vec::new();
+    stdout.rewind().expect("go to its start");
+    stdout.read_to_end(&mut document).expect("read it");
+    (output, document)
+}
+
+fn wait(mut child: Child, args: &[&str]) -> Output {
     let deadline = Instant::now() + Duration::from_secs(180);
     while child.try_wait().expect("wait for the binary").is_none() {
         if Instant::now() > deadline {
@@ -489,6 +516,59 @@ fn protection_a_backend_cannot_give_is_refused() {
             assert!(stderr.contains(option), "{backend}: {stderr}");
             assert!(!out.exists(), "{backend} {option}");
         }
+    }
+}
+
+#[test]
+fn a_pdf_goes_from_stdin_to_stdout() {
+    // printpdf is in every build, and takes well-formed pages only.
+    let page = "<html><body><p>Piped</p>\
+                <script>console.log('Hello'); alert('Hello')</script></body></html>";
+    let mut backends = backends();
+    backends.push("printpdf".into());
+    for backend in backends {
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let (output, document) = pipe(binary, &["--backend", &backend, "-", "-"], page);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{backend}: {stderr}");
+        // Nothing else is on stdout.
+        assert!(document.starts_with(b"%PDF-"), "{backend}");
+        assert!(document.trim_ascii_end().ends_with(b"%%EOF"), "{backend}");
+        let doc = Document::load_mem(&document).expect("a PDF");
+        assert!(text(&doc, 1).starts_with("Piped"), "{backend}");
+    }
+}
+
+#[test]
+fn a_picture_goes_from_stdin_to_stdout() {
+    let page = "<!DOCTYPE html><body style='margin:0'>\
+                <div style='height:200px;background:#f00'></div>\
+                <script>console.log('Hello')</script>";
+    for backend in backends() {
+        let binary = env!("CARGO_BIN_EXE_wkhtmltoimage");
+        let args = ["--backend", &backend, "--format", "png", "-", "-"];
+        let (output, document) = pipe(binary, &args, page);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{backend}: {stderr}");
+        // Nothing else is on stdout: a PNG ends with an empty IEND chunk.
+        assert!(document.starts_with(b"\x89PNG"), "{backend}");
+        assert!(document.ends_with(b"IEND\xaeB\x60\x82"), "{backend}");
+        let picture = image::load_from_memory(&document).expect("an image");
+        let colour = *picture.to_rgb8().get_pixel(100, 100);
+        assert!(is_near(&colour, [255, 0, 0]), "{backend}: {colour:?}");
+    }
+}
+
+#[test]
+fn nothing_is_on_stdout_after_an_error() {
+    let missing = "missing-directory/missing.html";
+    let mut backends = backends();
+    backends.push("printpdf".into());
+    for backend in backends {
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let (output, document) = pipe(binary, &["--backend", &backend, missing, "-"], "");
+        assert_eq!(output.status.code(), Some(1), "{backend}");
+        assert!(document.is_empty(), "{backend}");
     }
 }
 
