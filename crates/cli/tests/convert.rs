@@ -647,12 +647,29 @@ fn a_page_is_laid_out_for_the_width_of_the_paper() {
                 @media (min-width: 600px) and (max-width: 799px) { #a4 { display: block } }\
                 @media (min-width: 800px) { #wide { display: block } }</style>\
                 <p id=narrow>Narrow</p><p id=a4>A4</p><p id=wide>Wide</p>";
-    for backend in backends() {
-        assert_eq!(text(&page_pdf(&backend, &[], body), 1), "A4");
-        let doc = page_pdf(&backend, &["--orientation", "Landscape"], body);
+    // Older versions of Qt take the paper for narrower: issue #116.
+    for backend in backends().iter().filter(|name| *name != "qt") {
+        assert_eq!(text(&page_pdf(backend, &[], body), 1), "A4");
+        let doc = page_pdf(backend, &["--orientation", "Landscape"], body);
         assert_eq!(text(&doc, 1), "Wide");
-        let doc = page_pdf(&backend, &["--page-size", "A6"], body);
+        let doc = page_pdf(backend, &["--page-size", "A6"], body);
         assert_eq!(text(&doc, 1), "Narrow");
+    }
+}
+
+#[test]
+fn scripts_see_the_width_of_the_paper() {
+    let body = "<p id=p></p><script>p.textContent = innerWidth</script>";
+    // Chrome has a window of its own size.
+    for backend in backends().iter().filter(|name| *name != "chrome") {
+        let width = |args| -> i32 {
+            let doc = page_pdf(backend, args, body);
+            text(&doc, 1).parse().expect("a number")
+        };
+        // 190 and 277 mm.  webkit on macOS has fewer pixels: issue #105.
+        let (portrait, landscape) = (width(&[]), width(&["--orientation", "Landscape"]));
+        assert!((670..=720).contains(&portrait), "{backend}: {portrait}");
+        assert!((980..=1050).contains(&landscape), "{backend}: {landscape}");
     }
 }
 
