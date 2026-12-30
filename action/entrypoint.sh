@@ -24,7 +24,7 @@ extension="${INPUT_OUTPUT##*.}"
 extension="${extension,,}"
 case "${extension}" in
     png | jpg | jpeg | bmp | svg)
-        command=(wkhtmltoimage --format "${extension}")
+        command=(wkhtmltoimage)
         ;;
     *)
         command=(wkhtmltopdf)

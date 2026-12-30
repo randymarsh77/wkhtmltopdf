@@ -255,6 +255,43 @@ fn the_document_is_written_to_out() {
 }
 
 #[test]
+fn out_names_the_format_of_a_picture() {
+    use image::ImageFormat::{Bmp, Jpeg};
+    for backend in browsers() {
+        let files = Files::new();
+        let page = files.path("page.html");
+        let convert = |out: &str, settings: &[(&str, &str)]| {
+            let settings = [&[("backend", backend.as_str()), ("out", out)], settings].concat();
+            run("image", &page, &files.path("output"), &settings)
+        };
+        for (name, settings, format) in [
+            ("out.jpg", &[][..], Jpeg),
+            ("out.bmp", &[("fmt", "")], Bmp),
+            ("out.png", &[("fmt", "jpg")], Jpeg),
+        ] {
+            let what = format!("{backend} {name}");
+            assert_converted(&convert(&files.name(name), settings), &what);
+            let picture = files.read(name);
+            assert_eq!(image::guess_format(&picture).ok(), Some(format), "{what}");
+            assert_is_the_page_as_picture(&picture, &what);
+        }
+
+        let output = convert("-", &[]);
+        assert_converted(&output, &backend);
+        let format = image::guess_format(&output.stdout).ok();
+        assert_eq!(format, Some(Jpeg), "{backend}");
+
+        for (name, settings) in [("out.gif", &[][..]), ("gif.png", &[("fmt", "gif")])] {
+            let output = convert(&files.name(name), settings);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{backend}: {stderr}");
+            assert!(stderr.contains("image format"), "{backend}: {stderr}");
+            assert!(!files.path(name).exists(), "{backend}");
+        }
+    }
+}
+
+#[test]
 fn a_dash_as_out_is_stdout() {
     for backend in backends() {
         let files = Files::new();
@@ -275,7 +312,7 @@ fn a_file_that_cannot_be_written_is_an_error() {
     runs.extend(browsers().into_iter().map(|backend| ("image", backend)));
     for (kind, backend) in runs {
         let files = Files::new();
-        let out = files.name("missing-directory/out");
+        let out = files.name("missing-directory/out.png");
         let settings = [("backend", backend.as_str()), ("out", out.as_str())];
         let page = files.path("page.html");
         let output = run(kind, &page, &files.path("output"), &settings);

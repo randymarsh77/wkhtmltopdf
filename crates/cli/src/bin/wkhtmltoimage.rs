@@ -28,8 +28,8 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Output format
     // -----------------------------------------------------------------------
-    /// Output format: png, jpg, jpeg, bmp, svg [default: png].
-    #[arg(long, short = 'f', value_name = "format",
+    /// Output format [default: the extension of the output file; jpg for stdout].
+    #[arg(long, short = 'f', value_name = "format", ignore_case = true,
           value_parser = ["png", "jpg", "jpeg", "bmp", "svg"])]
     pub format: Option<String>,
 

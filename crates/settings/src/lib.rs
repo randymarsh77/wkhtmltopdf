@@ -605,7 +605,8 @@ pub struct ImageGlobal {
     pub page: Option<String>,
     /// Path to the output image file.
     pub output: Option<String>,
-    /// Output image format (e.g. `"png"`, `"jpg"`, `"bmp"`, `"svg"`).
+    /// Output image format: `"png"`, `"jpg"`, `"jpeg"`, `"bmp"` or `"svg"`.
+    /// `None` takes the one that the extension of `output` names.
     pub format: Option<String>,
     /// Viewport width in pixels.
     pub screen_width: Option<i32>,

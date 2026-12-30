@@ -26,6 +26,6 @@ wkhtmltopdf-settings = { path = "../settings" }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
 lopdf = "0.47"
 tempfile = "3"
