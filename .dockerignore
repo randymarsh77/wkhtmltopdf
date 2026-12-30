@@ -1,0 +1,6 @@
+# Only what the Dockerfile copies.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!action/entrypoint.sh

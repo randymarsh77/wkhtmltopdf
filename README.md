@@ -162,6 +162,21 @@ wkhtmltoimage --format jpg --width 1280 page.html screenshot.jpg
 wkhtmltoimage --crop-x 10 --crop-y 10 --crop-w 800 --crop-h 600 page.html out.png
 ```
 
+### GitHub Action
+
+The action in `action/` converts a page in a workflow, with Qt WebEngine.  It
+builds its image from source in each job, which takes about five minutes.
+
+```yaml
+- uses: randymarsh77/wkhtmltopdf/action@master
+  with:
+    input: page.html        # or a URL
+    output: page.pdf        # page.png, .jpg, .bmp or .svg for an image
+    args: --orientation Landscape --title "My report"
+```
+
+`docker build -t wkhtmltopdf .` builds the same image to use elsewhere.
+
 ---
 
 ## Running the tests
