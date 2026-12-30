@@ -424,17 +424,219 @@ fn paper_options_win_over_the_rules_of_the_page() {
     }
 }
 
+/// Style sheet for [`MEDIA_BODY`]: each paragraph is there with one media type.
+const MEDIA_STYLES: &str = "@media print { #s1 { display: none } }\
+    @media ONLY SCREEN and (min-width: 1px) { #p1 { display: none } }\
+    @media not print { #p2 { display: none } }\
+    @media (max-width: 1px), not screen { #s2 { display: none } }\
+    @media all { @supports (display: block) { @media print { #s3 { display: none } } } }\
+    @media screen, print { #never { display: none } }";
+const MEDIA_BODY: &str = "<p id=s1>S1</p><p id=s2>S2</p><p id=s3>S3</p>\
+    <p id=p1>P1</p><p id=p2>P2</p><p id=never>Never</p>";
+
+/// Convert a page that has [`MEDIA_STYLES`] with each media type.
+fn assert_media_types(backend: &str, args: &[&str], page: &Path) {
+    let pages = Pages::new();
+    let out = pages.output("out.pdf");
+    for (option, expected) in [
+        ("--no-print-media-type", "S1S2S3"),
+        ("--print-media-type", "P1P2"),
+    ] {
+        println!("{backend} {option}");
+        let args = [&["--backend", backend, option], args].concat();
+        let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[page, &out]);
+        let doc = Document::load(&out).expect("a PDF");
+        assert_eq!(text(&doc, 1), expected, "{backend} {option}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Warning"), "{backend} {option}: {stderr}");
+    }
+}
+
 #[test]
-#[cfg(target_os = "macos")]
-fn webkit_uses_print_styles_only_when_asked() {
-    // The other engines always use them: issue #102.
-    for backend in backends().iter().filter(|name| *name == "webkit") {
-        let body = "<style>@media print { #s { display: none } }\
-                    @media screen { #p { display: none } }</style>\
-                    <p id=s>Screen</p><p id=p>Print</p>";
-        assert_eq!(text(&page_pdf(backend, &[], body), 1), "Screen");
-        let doc = page_pdf(backend, &["--print-media-type"], body);
-        assert_eq!(text(&doc, 1), "Print");
+fn print_styles_apply_only_when_asked() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add(
+            "page.html",
+            &format!("<style>{MEDIA_STYLES}</style>{MEDIA_BODY}"),
+        );
+        assert_media_types(&backend, &[], &page);
+        // Chrome refuses: see protection_a_backend_cannot_give_is_refused.
+        if backend != "chrome" {
+            assert_media_types(&backend, &["--disable-javascript"], &page);
+        }
+    }
+}
+
+#[test]
+fn print_styles_in_other_files_apply_only_when_asked() {
+    // A local page may not read the style sheets it uses.
+    let picture =
+        image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8 * 30, y as u8 * 30, 0]));
+    for backend in backends() {
+        let pages = Pages::new();
+        std::fs::create_dir(pages.output("styles")).expect("a directory");
+        for (name, css) in [
+            (
+                "linked.css",
+                "/* @import 'missing.css'; */ @import 'imported.css' all;\n\
+                 @import url(print.css) print;\n\
+                 #s1 { background: url('picture.png') }",
+            ),
+            ("imported.css", MEDIA_STYLES),
+            ("print.css", "#s1, #s2, #s3 { display: none }"),
+            ("screen.css", "#p1, #p2 { display: none }"),
+        ] {
+            std::fs::write(pages.output("styles").join(name), css).expect("write styles");
+        }
+        let picture_file = pages.output("styles").join("picture.png");
+        picture.save(picture_file).expect("write the picture");
+        let page = pages.add(
+            "page.html",
+            &format!(
+                "<link rel=stylesheet href=styles/linked.css>\
+                 <link rel=stylesheet href=styles/print.css media=print>\
+                 <style>@import 'styles/screen.css' screen;</style>{MEDIA_BODY}"
+            ),
+        );
+        assert_media_types(&backend, &[], &page);
+
+        // URLs in a style sheet still count from where it was.
+        let doc = pdf(&["--backend", &backend], &[&page, &pages.output("out.pdf")]);
+        let has_picture = doc.objects.values().any(|object| {
+            let stream = object.as_stream();
+            stream.is_ok_and(|stream| {
+                let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name);
+                subtype.is_ok_and(|name| name == b"Image")
+            })
+        });
+        assert!(has_picture, "{backend}");
+    }
+}
+
+/// Serve files over HTTP for as long as the test runs, and give the address.
+fn serve(files: Vec<(&'static str, &'static str, String)>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let files = files.clone();
+            // Browsers open connections that they do not use.
+            std::thread::spawn(move || {
+                let mut request = String::new();
+                let mut reader = std::io::BufReader::new(&stream);
+                let read = std::io::BufRead::read_line(&mut reader, &mut request);
+                let Some(path) = request.split(' ').nth(1) else {
+                    return;
+                };
+                read.expect("a request");
+                // Closing with a part of it unread would lose the response.
+                let mut line = String::new();
+                while std::io::BufRead::read_line(&mut reader, &mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let file = files.iter().find(|(name, ..)| *name == path);
+                let (status, kind, body) = match file {
+                    Some((_, kind, body)) => ("200 OK", *kind, body.as_str()),
+                    None => ("404 Not Found", "text/plain", ""),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+#[test]
+fn print_styles_from_another_server_apply_only_when_asked() {
+    // Without CORS headers a page may not read them.
+    let styles = serve(vec![
+        (
+            "/style.css",
+            "text/css",
+            "@import '/imported.css?a;b';".into(),
+        ),
+        (
+            "/imported.css?a;b",
+            "text/css; charset=utf-8",
+            MEDIA_STYLES.into(),
+        ),
+    ]);
+    let body =
+        format!("<!DOCTYPE html><link rel=stylesheet href='{styles}/style.css'>{MEDIA_BODY}");
+    let page = serve(vec![("/", "text/html", body)]);
+    for backend in backends() {
+        assert_media_types(&backend, &[], Path::new(&page));
+    }
+}
+
+#[test]
+fn a_page_from_a_server_cannot_read_local_style_sheets() {
+    let pages = Pages::new();
+    let secret = pages.output("secret.css");
+    std::fs::write(&secret, "/* screen */ p::after { content: 'Secret' }").expect("write styles");
+    let path = secret.to_string_lossy().replace('\\', "/");
+    let url = format!("file:///{}", path.trim_start_matches('/'));
+    let styles = serve(vec![(
+        "/style.css",
+        "text/css",
+        format!("@import '{url}'; p::before {{ content: 'Own' }}"),
+    )]);
+    let body = format!(
+        "<!DOCTYPE html><link rel=stylesheet href='{url}'>\
+         <link rel=stylesheet href='{styles}/style.css'><p>Hello</p>"
+    );
+    let page = serve(vec![("/", "text/html", body)]);
+    for backend in backends() {
+        let args = ["--backend", &backend];
+        let doc = pdf(&args, &[Path::new(&page), &pages.output("out.pdf")]);
+        assert_eq!(text(&doc, 1), "OwnHello", "{backend}");
+    }
+}
+
+#[test]
+fn print_styles_in_parts_of_a_page_apply_only_when_asked() {
+    let part = format!("<style>{MEDIA_STYLES}</style>{MEDIA_BODY}");
+    for backend in backends() {
+        for body in [
+            format!(
+                "<div id=host></div><script>\
+                 host.attachShadow({{ mode: 'open' }}).innerHTML = '{part}'</script>"
+            ),
+            format!("<iframe style='height:500px;border:0' srcdoc='{part}'></iframe>"),
+        ] {
+            let pages = Pages::new();
+            assert_media_types(&backend, &[], &pages.add("page.html", &body));
+        }
+    }
+}
+
+#[test]
+fn what_may_still_use_its_print_styles_is_reported() {
+    let other = serve(vec![("/", "text/html", "<p>Other</p>".into())]);
+    let body = format!("<!DOCTYPE html><p>Hello</p><iframe src='{other}/'></iframe>");
+    let page = serve(vec![("/", "text/html", body)]);
+    for backend in backends() {
+        let pages = Pages::new();
+        let out = pages.output("out.pdf");
+        let run = |args: &[&str]| {
+            let args = [&["--backend", &backend], args].concat();
+            let files = [Path::new(&page), &out];
+            let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
+        let has_setting = backend == "chrome" || cfg!(target_os = "macos") && backend == "webkit";
+        let warning = format!("Warning: print styles may apply in {other}/, ");
+        assert_eq!(run(&[]).contains(&warning), !has_setting, "{backend}");
+        for option in ["--quiet", "--print-media-type"] {
+            assert!(!run(&[option]).contains("Warning"), "{backend} {option}");
+        }
     }
 }
 

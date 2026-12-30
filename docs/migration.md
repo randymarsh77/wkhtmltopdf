@@ -169,8 +169,10 @@ some pages may render differently:
   WebKit.
 * **Font stack**: ensure the fonts your pages depend on are installed on the
   host system.  The Qt build shipped bundled fonts which are no longer present.
-* **`print` media queries**: Chromium applies `@media print` rules; behaviour
-  should be the same or better than Qt WebKit.
+* **`print` media queries**: as before, a PDF has the page's screen styles
+  unless `--print-media-type` is given.  With the `qt` backend, and with
+  `webkit` on Linux, this does not reach into frames from another server; a
+  warning names what it could not read.
 * **`page-break-inside: avoid`**: honoured by Chromium; the Qt WebKit
   patch for this feature is no longer required.
 

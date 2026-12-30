@@ -1337,14 +1337,21 @@ unsafe fn convert_pdf(conv: &mut wkhtmltopdf_converter) -> Result<Option<Vec<u8>
         }
         pdf.add_object(object);
     }
+    fire_warnings(conv, pdf.warnings());
+    let document = convert_to(&pdf, conv.global.output.as_deref())?;
+    fire_warnings(conv, pdf.page_warnings());
+    Ok(document)
+}
+
+unsafe fn fire_warnings(conv: &mut wkhtmltopdf_converter, warnings: Vec<String>) {
+    let raw: *mut wkhtmltopdf_converter = conv;
     if let Some(cb) = conv.warning_cb {
-        for warning in pdf.warnings() {
+        for warning in warnings {
             if let Ok(msg) = CString::new(warning) {
-                cb(conv, msg.as_ptr());
+                cb(raw, msg.as_ptr());
             }
         }
     }
-    convert_to(&pdf, conv.global.output.as_deref())
 }
 
 unsafe fn fire_phase_changed(conv: &mut wkhtmltopdf_converter) {

@@ -12,7 +12,9 @@
 //! [`RenderError::BackendUnavailable`] error so that downstream crates
 //! can compile unconditionally.
 
-use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
+#[cfg(has_webkit)]
+use crate::renderer::SCREEN_STYLES_SCRIPT;
+use crate::renderer::{HtmlInput, PrintedPage, RenderError, RenderedPage, Renderer};
 
 // ---------------------------------------------------------------------------
 // FFI declarations — only compiled when native WebKit is available
@@ -20,7 +22,7 @@ use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 
 #[cfg(has_webkit)]
 mod ffi {
-    use std::os::raw::{c_char, c_int, c_uchar};
+    use std::os::raw::{c_char, c_int, c_uchar, c_void};
 
     #[repr(C)]
     pub(super) struct WkPdfOptions {
@@ -34,6 +36,7 @@ mod ffi {
         pub js_delay_ms: c_int,
         pub enable_javascript: c_int,
         pub print_media_type: c_int,
+        pub screen_styles: *const c_char,
         pub css: *const c_char,
     }
 
@@ -43,6 +46,7 @@ mod ffi {
             opts: *const WkPdfOptions,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
+            out_unread: *mut *mut c_char,
         ) -> c_int;
 
         pub fn wk_render_png(
@@ -58,7 +62,7 @@ mod ffi {
 
         pub fn wk_last_error() -> *const c_char;
 
-        pub fn wk_free(ptr: *mut c_uchar);
+        pub fn wk_free(ptr: *mut c_void);
     }
 }
 
@@ -96,8 +100,7 @@ pub struct WebkitPdfOptions {
     pub print_backgrounds: bool,
     pub js_delay_ms: u32,
     pub enable_javascript: bool,
-    /// Use the page's print styles instead of its screen styles.  Only macOS
-    /// has the choice: WebKitGTK always prints with the print styles.
+    /// Use the page's print styles instead of its screen styles.
     pub print_media_type: bool,
 }
 
@@ -123,13 +126,13 @@ impl Default for WebkitPdfOptions {
 // webkit_print_to_pdf — high-level PDF rendering function
 // ---------------------------------------------------------------------------
 
-/// Render an HTML page to PDF bytes via the native WebKit engine.
+/// Print an HTML page to PDF via the native WebKit engine.
 #[cfg(has_webkit)]
 pub fn webkit_print_to_pdf(
     input: &HtmlInput,
     opts: &WebkitPdfOptions,
-) -> Result<Vec<u8>, RenderError> {
-    use std::ffi::CString;
+) -> Result<PrintedPage, RenderError> {
+    use std::ffi::{CStr, CString};
     use std::os::raw::c_int;
     use std::ptr;
 
@@ -148,6 +151,8 @@ pub fn webkit_print_to_pdf(
         opts.margin_left_mm,
     ))
     .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let screen_styles =
+        CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let c_opts = ffi::WkPdfOptions {
         page_width_mm: opts.page_width_mm,
@@ -160,13 +165,16 @@ pub fn webkit_print_to_pdf(
         js_delay_ms: opts.js_delay_ms as c_int,
         enable_javascript: opts.enable_javascript as c_int,
         print_media_type: opts.print_media_type as c_int,
+        screen_styles: screen_styles.as_ptr(),
         css: css.as_ptr(),
     };
 
     let mut data: *mut u8 = ptr::null_mut();
     let mut len: usize = 0;
+    let mut unread = ptr::null_mut();
 
-    let rc = unsafe { ffi::wk_render_pdf(c_url.as_ptr(), &c_opts, &mut data, &mut len) };
+    let rc =
+        unsafe { ffi::wk_render_pdf(c_url.as_ptr(), &c_opts, &mut data, &mut len, &mut unread) };
 
     if rc != 0 {
         return Err(match rc {
@@ -184,9 +192,14 @@ pub fn webkit_print_to_pdf(
     }
 
     let bytes = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
-    unsafe { ffi::wk_free(data) };
+    unsafe { ffi::wk_free(data.cast()) };
 
-    Ok(bytes)
+    if unread.is_null() {
+        return Ok(PrintedPage::new(bytes, []));
+    }
+    let urls = unsafe { CStr::from_ptr(unread).to_string_lossy().into_owned() };
+    unsafe { ffi::wk_free(unread.cast()) };
+    Ok(PrintedPage::new(bytes, urls.lines()))
 }
 
 /// Stub when native WebKit was not found at build time.
@@ -194,7 +207,7 @@ pub fn webkit_print_to_pdf(
 pub fn webkit_print_to_pdf(
     _input: &HtmlInput,
     _opts: &WebkitPdfOptions,
-) -> Result<Vec<u8>, RenderError> {
+) -> Result<PrintedPage, RenderError> {
     Err(RenderError::BackendUnavailable(NOT_AVAILABLE.into()))
 }
 
@@ -278,7 +291,7 @@ impl Renderer for WebkitRenderer {
         }
 
         let bytes = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
-        unsafe { ffi::wk_free(data) };
+        unsafe { ffi::wk_free(data.cast()) };
 
         Ok(RenderedPage {
             bytes,

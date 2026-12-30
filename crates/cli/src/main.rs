@@ -607,14 +607,16 @@ fn main() {
 
     // Run the conversion.
     use wkhtmltopdf_core::Converter;
-    if matches!(
+    let shows_warnings = matches!(
         converter.global().log_level,
         wkhtmltopdf_settings::LogLevel::Warn | wkhtmltopdf_settings::LogLevel::Info
-    ) {
-        for warning in converter.warnings() {
+    );
+    let show = |warnings: Vec<String>| {
+        for warning in warnings.iter().filter(|_| shows_warnings) {
             eprintln!("Warning: {warning}");
         }
-    }
+    };
+    show(converter.warnings());
     let pdf_bytes = match converter.convert() {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -622,6 +624,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    show(converter.page_warnings());
 
     // Write output file.
     if let Err(e) = wkhtmltopdf_core::io::write_document(&output, &pdf_bytes) {

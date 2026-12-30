@@ -227,9 +227,11 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
 static const CGFloat kPxPerPt = 1.25;
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
-                  unsigned char **out_data, size_t *out_len) {
+                  unsigned char **out_data, size_t *out_len,
+                  char **out_unread) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        *out_unread = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
         if (@available(macOS 11.0, *)) {

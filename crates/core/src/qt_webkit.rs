@@ -51,12 +51,24 @@ mod ffi {
         margin_left_mm: f64,
     }
 
+    struct QtPrintedPage {
+        pdf: Vec<u8>,
+        /// The URLs of what may still apply its print styles.
+        unread: Vec<String>,
+    }
+
     unsafe extern "C++" {
         include!("wkhtmltopdf/webkit_renderer.h");
 
         fn render_png(request: &QtPageRequest, geometry: &QtImageGeometry) -> Result<Vec<u8>>;
 
-        fn render_pdf(request: &QtPageRequest, geometry: &QtPdfGeometry) -> Result<Vec<u8>>;
+        /// `screen_styles` is the script that makes the page print with its
+        /// screen styles, or empty to print it with its print styles.
+        fn render_pdf(
+            request: &QtPageRequest,
+            geometry: &QtPdfGeometry,
+            screen_styles: &str,
+        ) -> Result<QtPrintedPage>;
     }
 }
 
