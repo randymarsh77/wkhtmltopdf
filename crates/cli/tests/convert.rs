@@ -641,6 +641,22 @@ fn what_may_still_use_its_print_styles_is_reported() {
 }
 
 #[test]
+fn a_page_is_laid_out_for_the_width_of_the_paper() {
+    let body = "<style>p { display: none }\
+                @media (max-width: 599px) { #narrow { display: block } }\
+                @media (min-width: 600px) and (max-width: 799px) { #a4 { display: block } }\
+                @media (min-width: 800px) { #wide { display: block } }</style>\
+                <p id=narrow>Narrow</p><p id=a4>A4</p><p id=wide>Wide</p>";
+    for backend in backends() {
+        assert_eq!(text(&page_pdf(&backend, &[], body), 1), "A4");
+        let doc = page_pdf(&backend, &["--orientation", "Landscape"], body);
+        assert_eq!(text(&doc, 1), "Wide");
+        let doc = page_pdf(&backend, &["--page-size", "A6"], body);
+        assert_eq!(text(&doc, 1), "Narrow");
+    }
+}
+
+#[test]
 fn dialogs_do_not_stop_the_conversion() {
     let body = "<p id=p>Before</p><script>alert('Hello'); p.textContent = 'After'</script>";
     for backend in backends() {

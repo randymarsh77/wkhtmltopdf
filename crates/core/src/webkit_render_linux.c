@@ -127,8 +127,7 @@ static void on_resource_load_started(WebKitWebView *wv,
                         g_object_ref(resource));
 }
 
-/* A picture needs a view with a size, which it gets from an off-screen
- * window.  Printing does not: pass 0 for both.
+/* The view gets its size from an off-screen window.
  * css is a style sheet to add to the page, or NULL.
  * resources gets the WebKitWebResources of the page by URL, or is NULL. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
@@ -164,12 +163,10 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
                          G_CALLBACK(on_resource_load_started), resources);
     }
 
-    if (width > 0 && height > 0) {
-        GtkWidget *window = gtk_offscreen_window_new();
-        gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
-        gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
-        gtk_widget_show_all(window);
-    }
+    GtkWidget *window = gtk_offscreen_window_new();
+    gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
+    gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
+    gtk_widget_show_all(window);
 
     LoadCtx ctx = { .loop = loop, .done = FALSE, .failed = FALSE };
     ctx.msg[0] = '\0';
@@ -371,12 +368,21 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     wk_err_buf[0] = '\0';
     *out_unread = NULL;
 
+    /* On screen the page is as wide as it will be on paper.  Its scripts and
+     * media queries look at that, the latter also when it prints. */
+    const double mm2px = 96.0 / 25.4;
+    int width  = (int)((opts->page_width_mm - opts->margin_left_mm -
+                        opts->margin_right_mm) * mm2px);
+    int height = (int)((opts->page_height_mm - opts->margin_top_mm -
+                        opts->margin_bottom_mm) * mm2px);
+
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     GHashTable    *resources =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
-    int rc = load_page(url, 0, 0, opts->js_delay_ms, opts->enable_javascript,
-                       opts->css, resources, &wv, &loop);
+    int rc = load_page(url, MAX(width, 1), MAX(height, 1), opts->js_delay_ms,
+                       opts->enable_javascript, opts->css, resources, &wv,
+                       &loop);
     char *unread = NULL;
     if (rc == WK_OK && !opts->print_media_type) {
         unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
