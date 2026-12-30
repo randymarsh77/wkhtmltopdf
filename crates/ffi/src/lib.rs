@@ -16,12 +16,21 @@
 //! 5. Add objects with [`wkhtmltopdf_add_object`].
 //! 6. Optionally register callbacks.
 //! 7. Call [`wkhtmltopdf_convert`].
-//! 8. Retrieve output bytes with [`wkhtmltopdf_get_output`].
+//! 8. Unless the global setting `out` names a file, retrieve output bytes with
+//!    [`wkhtmltopdf_get_output`].
 //! 9. Destroy the converter and settings, then call [`wkhtmltopdf_deinit`].
 //!
 //! # Image API
 //!
 //! The image conversion workflow is analogous using `wkhtmltoimage_*` symbols.
+//!
+//! # The rendering engine
+//!
+//! The global setting `backend` chooses the engine, as `--backend` does for the
+//! binaries: `webkit`, `chrome`, `qt` or `printpdf`.  The original does not have
+//! this setting.  The default is `qt` in builds with the `qt-webkit` feature,
+//! and `printpdf` in others, which knows little CSS, runs no scripts and takes
+//! no pictures.  On macOS, `webkit` works on the main thread only.
 
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)]
@@ -30,12 +39,13 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uchar};
 use std::ptr;
 
-use wkhtmltopdf_core::Converter;
+use wkhtmltopdf_core::io::{temporary_page, write_document};
+use wkhtmltopdf_core::{ConvertError, Converter};
 use wkhtmltopdf_image::ImageConverter;
 use wkhtmltopdf_pdf::PdfConverter;
 use wkhtmltopdf_settings::{
-    ColorMode, ImageGlobal, LoadErrorHandling, Orientation, PageSize, PdfGlobal, PdfObject, Unit,
-    UnitReal,
+    ColorMode, ImageGlobal, LoadErrorHandling, Orientation, PageSize, PdfGlobal, PdfObject,
+    RenderBackend, Unit, UnitReal,
 };
 
 // ---------------------------------------------------------------------------
@@ -51,6 +61,7 @@ const VERSION: &[u8] = b"0.12.6\0";
 /// Opaque global settings for the PDF converter.
 pub struct wkhtmltopdf_global_settings {
     inner: PdfGlobal,
+    backend: RenderBackend,
 }
 
 /// Opaque per-page object settings for the PDF converter.
@@ -61,6 +72,7 @@ pub struct wkhtmltopdf_object_settings {
 /// Opaque PDF converter state.
 pub struct wkhtmltopdf_converter {
     global: PdfGlobal,
+    backend: RenderBackend,
     /// Collected (object_settings, optional_inline_html) pairs.
     objects: Vec<(PdfObject, Option<String>)>,
     /// Raw PDF bytes after a successful [`wkhtmltopdf_convert`] call.
@@ -88,11 +100,13 @@ pub struct wkhtmltopdf_converter {
 /// Opaque global settings for the image converter.
 pub struct wkhtmltoimage_global_settings {
     inner: ImageGlobal,
+    backend: RenderBackend,
 }
 
 /// Opaque image converter state.
 pub struct wkhtmltoimage_converter {
     settings: ImageGlobal,
+    backend: RenderBackend,
     /// Inline HTML data supplied at converter-creation time (if any).
     inline_data: Option<String>,
     /// Raw image bytes after a successful [`wkhtmltoimage_convert`] call.
@@ -141,6 +155,65 @@ unsafe fn write_setting_str(value: &str, out: *mut c_char, vs: c_int) -> c_int {
     ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out, bytes.len());
     *out.add(bytes.len()) = 0;
     1
+}
+
+// ---------------------------------------------------------------------------
+// The rendering engine
+// ---------------------------------------------------------------------------
+
+/// The global setting that chooses the engine, as `--backend` does for the
+/// binaries.  The original has one engine and no such setting.
+const BACKEND: &str = "backend";
+
+/// Returns 1 if there is a backend of that name, 0 otherwise.
+fn set_backend(backend: &mut RenderBackend, name: &str) -> c_int {
+    match RenderBackend::from_name(name) {
+        Some(named) => {
+            *backend = named;
+            1
+        }
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion, the same for PDF and images
+// ---------------------------------------------------------------------------
+
+/// The HTML a caller gave as `data`.  Empty is the same as none, as in the
+/// original.
+unsafe fn html_from_data(data: *const c_char) -> Option<String> {
+    if data.is_null() {
+        return None;
+    }
+    let html = CStr::from_ptr(data).to_string_lossy();
+    (!html.is_empty()).then(|| html.into_owned())
+}
+
+/// Put `html` in a temporary file, because the engines load URLs and files
+/// only, and make that file the page.  It is deleted with the result.
+fn load_from_file(html: &str, page: &mut Option<String>) -> Result<impl Drop, ConvertError> {
+    let file = temporary_page(&mut html.as_bytes())?;
+    let path = file.to_str().ok_or_else(|| {
+        ConvertError::Render("the path of the temporary directory is not UTF-8".into())
+    })?;
+    *page = Some(path.to_owned());
+    Ok(file)
+}
+
+/// Convert, and write the document to `out` if there is one.  Without, it is
+/// returned, for `wkhtmlto*_get_output`.
+fn convert_to(
+    converter: &impl Converter,
+    out: Option<&str>,
+) -> Result<Option<Vec<u8>>, ConvertError> {
+    let document = converter.convert()?;
+    let Some(out) = out else {
+        return Ok(Some(document));
+    };
+    write_document(out, &document)
+        .map_err(|e| ConvertError::Render(format!("cannot write to '{out}': {e}")))?;
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -861,6 +934,7 @@ pub unsafe extern "C" fn wkhtmltopdf_version() -> *const c_char {
 pub unsafe extern "C" fn wkhtmltopdf_create_global_settings() -> *mut wkhtmltopdf_global_settings {
     Box::into_raw(Box::new(wkhtmltopdf_global_settings {
         inner: PdfGlobal::default(),
+        backend: RenderBackend::default(),
     }))
 }
 
@@ -907,7 +981,9 @@ pub unsafe extern "C" fn wkhtmltopdf_set_global_setting(
     }
     let name = cstr_to_str(name);
     let value = cstr_to_str(value);
-    if pdf_global_set(&mut (*settings).inner, name, value) {
+    if name == BACKEND {
+        set_backend(&mut (*settings).backend, value)
+    } else if pdf_global_set(&mut (*settings).inner, name, value) {
         1
     } else {
         0
@@ -930,6 +1006,9 @@ pub unsafe extern "C" fn wkhtmltopdf_get_global_setting(
         return 0;
     }
     let name = cstr_to_str(name);
+    if name == BACKEND {
+        return write_setting_str((*settings).backend.name(), value, vs);
+    }
     match pdf_global_get(&(*settings).inner, name) {
         Some(v) => write_setting_str(&v, value, vs),
         None => 0,
@@ -1000,6 +1079,7 @@ pub unsafe extern "C" fn wkhtmltopdf_create_converter(
     ];
     Box::into_raw(Box::new(wkhtmltopdf_converter {
         global: gs_box.inner,
+        backend: gs_box.backend,
         objects: Vec::new(),
         output: None,
         current_phase: 0,
@@ -1037,16 +1117,7 @@ pub unsafe extern "C" fn wkhtmltopdf_add_object(
         return;
     }
     let obj_box = Box::from_raw(settings);
-    let inline_data = if data.is_null() {
-        None
-    } else {
-        let s = cstr_to_str(data);
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_owned())
-        }
-    };
+    let inline_data = html_from_data(data);
     (*converter).objects.push((obj_box.inner, inline_data));
 }
 
@@ -1140,33 +1211,16 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
     }
     let conv = &mut *converter;
 
-    // Build the Rust PdfConverter.
-    let mut pdf = PdfConverter::new(conv.global.clone());
-    for (mut obj, inline) in conv.objects.iter().cloned() {
-        // If inline HTML was supplied, override the page URL.
-        if let Some(html) = inline {
-            obj.page = Some(html);
-        }
-        pdf.add_object(obj);
-    }
-
+    conv.output = None;
     conv.current_phase = 0;
     fire_phase_changed(conv);
 
-    if let Some(cb) = conv.warning_cb {
-        for warning in pdf.warnings() {
-            if let Ok(msg) = CString::new(warning) {
-                cb(converter, msg.as_ptr());
-            }
-        }
-    }
-
-    match pdf.convert() {
-        Ok(bytes) => {
+    match convert_pdf(conv) {
+        Ok(output) => {
             conv.current_phase = 5;
             fire_phase_changed(conv);
             conv.progress_str = CString::new("Done").unwrap();
-            conv.output = Some(bytes);
+            conv.output = output;
             fire_finished(conv, 1);
             1
         }
@@ -1246,8 +1300,8 @@ pub unsafe extern "C" fn wkhtmltopdf_http_error_code(
 /// Write a pointer to the raw PDF bytes into `*data` and return the byte
 /// count.
 ///
-/// Returns 0 if no output is available (conversion has not been run yet or
-/// failed).  The pointer written into `*data` is valid for the lifetime of
+/// Returns 0 if no output is available: the conversion has not been run yet or
+/// failed, or the setting `out` sent the document elsewhere.  The pointer written into `*data` is valid for the lifetime of
 /// the converter.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltopdf_get_output(
@@ -1272,6 +1326,26 @@ pub unsafe extern "C" fn wkhtmltopdf_get_output(
 // ---------------------------------------------------------------------------
 // PDF internal helpers
 // ---------------------------------------------------------------------------
+
+/// Convert all objects.  The document is returned if there is no `out`.
+unsafe fn convert_pdf(conv: &mut wkhtmltopdf_converter) -> Result<Option<Vec<u8>>, ConvertError> {
+    let mut pdf = PdfConverter::with_backend(conv.global.clone(), conv.backend);
+    let mut files = Vec::new();
+    for (mut object, html) in conv.objects.iter().cloned() {
+        if let Some(html) = html {
+            files.push(load_from_file(&html, &mut object.page)?);
+        }
+        pdf.add_object(object);
+    }
+    if let Some(cb) = conv.warning_cb {
+        for warning in pdf.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(conv, msg.as_ptr());
+            }
+        }
+    }
+    convert_to(&pdf, conv.global.output.as_deref())
+}
 
 unsafe fn fire_phase_changed(conv: &mut wkhtmltopdf_converter) {
     let raw: *mut wkhtmltopdf_converter = conv;
@@ -1323,6 +1397,7 @@ pub unsafe extern "C" fn wkhtmltoimage_create_global_settings() -> *mut wkhtmlto
 {
     Box::into_raw(Box::new(wkhtmltoimage_global_settings {
         inner: ImageGlobal::default(),
+        backend: RenderBackend::default(),
     }))
 }
 
@@ -1340,7 +1415,9 @@ pub unsafe extern "C" fn wkhtmltoimage_set_global_setting(
     }
     let name = cstr_to_str(name);
     let value = cstr_to_str(value);
-    if image_global_set(&mut (*settings).inner, name, value) {
+    if name == BACKEND {
+        set_backend(&mut (*settings).backend, value)
+    } else if image_global_set(&mut (*settings).inner, name, value) {
         1
     } else {
         0
@@ -1361,6 +1438,9 @@ pub unsafe extern "C" fn wkhtmltoimage_get_global_setting(
         return 0;
     }
     let name = cstr_to_str(name);
+    if name == BACKEND {
+        return write_setting_str((*settings).backend.name(), value, vs);
+    }
     match image_global_get(&(*settings).inner, name) {
         Some(v) => write_setting_str(&v, value, vs),
         None => 0,
@@ -1380,16 +1460,7 @@ pub unsafe extern "C" fn wkhtmltoimage_create_converter(
         return ptr::null_mut();
     }
     let gs_box = Box::from_raw(settings);
-    let inline_data = if data.is_null() {
-        None
-    } else {
-        let s = cstr_to_str(data);
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_owned())
-        }
-    };
+    let inline_data = html_from_data(data);
     let phase_descriptions = vec![
         CString::new("Loading page").unwrap(),
         CString::new("Rendering").unwrap(),
@@ -1397,6 +1468,7 @@ pub unsafe extern "C" fn wkhtmltoimage_create_converter(
     ];
     Box::into_raw(Box::new(wkhtmltoimage_converter {
         settings: gs_box.inner,
+        backend: gs_box.backend,
         inline_data,
         output: None,
         current_phase: 0,
@@ -1506,29 +1578,16 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
     }
     let conv = &mut *converter;
 
-    let mut settings = conv.settings.clone();
-    // Inline HTML overrides the page URL.
-    if let Some(ref html) = conv.inline_data {
-        settings.page = Some(html.clone());
-    }
-
+    conv.output = None;
     conv.current_phase = 0;
     fire_image_phase_changed(conv);
 
-    let img_conv = ImageConverter::new(settings);
-    if let Some(cb) = conv.warning_cb {
-        for warning in img_conv.warnings() {
-            if let Ok(msg) = CString::new(warning) {
-                cb(converter, msg.as_ptr());
-            }
-        }
-    }
-    match img_conv.convert() {
-        Ok(bytes) => {
+    match convert_image(conv) {
+        Ok(output) => {
             conv.current_phase = 2;
             fire_image_phase_changed(conv);
             conv.progress_str = CString::new("Done").unwrap();
-            conv.output = Some(bytes);
+            conv.output = output;
             fire_image_finished(conv, 1);
             1
         }
@@ -1606,7 +1665,7 @@ pub unsafe extern "C" fn wkhtmltoimage_http_error_code(
 }
 
 /// Write a pointer to the raw image bytes into `*data` and return the byte
-/// count.
+/// count.  See [`wkhtmltopdf_get_output`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltoimage_get_output(
     converter: *mut wkhtmltoimage_converter,
@@ -1630,6 +1689,26 @@ pub unsafe extern "C" fn wkhtmltoimage_get_output(
 // ---------------------------------------------------------------------------
 // Image internal helpers
 // ---------------------------------------------------------------------------
+
+/// Convert the page.  The picture is returned if there is no `out`.
+unsafe fn convert_image(
+    conv: &mut wkhtmltoimage_converter,
+) -> Result<Option<Vec<u8>>, ConvertError> {
+    let mut settings = conv.settings.clone();
+    let _file = match &conv.inline_data {
+        Some(html) => Some(load_from_file(html, &mut settings.page)?),
+        None => None,
+    };
+    let image = ImageConverter::with_backend(settings, conv.backend);
+    if let Some(cb) = conv.warning_cb {
+        for warning in image.warnings() {
+            if let Ok(msg) = CString::new(warning) {
+                cb(conv, msg.as_ptr());
+            }
+        }
+    }
+    convert_to(&image, conv.settings.output.as_deref())
+}
 
 unsafe fn fire_image_phase_changed(conv: &mut wkhtmltoimage_converter) {
     let raw: *mut wkhtmltoimage_converter = conv;
@@ -1878,6 +1957,63 @@ mod tests {
             let mut p: *const c_uchar = ptr::null();
             assert_eq!(wkhtmltopdf_get_output(ptr::null_mut(), &mut p), 0);
         }
+    }
+
+    // --- the engine ---
+
+    #[test]
+    fn the_backend_can_be_chosen() {
+        unsafe {
+            let name = cstr("backend");
+            let mut buf = [0 as c_char; 16];
+            let gs = wkhtmltopdf_create_global_settings();
+            let set = |value| wkhtmltopdf_set_global_setting(gs, name.as_ptr(), value);
+            assert_eq!(set(cstr("chrome").as_ptr()), 1);
+            assert_eq!(set(cstr("netscape").as_ptr()), 0);
+            wkhtmltopdf_get_global_setting(gs, name.as_ptr(), buf.as_mut_ptr(), 16);
+            assert_eq!(CStr::from_ptr(buf.as_ptr()), c"chrome");
+            wkhtmltopdf_destroy_global_settings(gs);
+        }
+    }
+
+    /// Tests do not run on the main thread.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn webkit_on_another_thread_is_an_error() {
+        use std::sync::Mutex;
+
+        static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn pdf_error(_: *mut wkhtmltopdf_converter, msg: *const c_char) {
+            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into());
+        }
+        unsafe extern "C" fn image_error(_: *mut wkhtmltoimage_converter, msg: *const c_char) {
+            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into());
+        }
+
+        unsafe {
+            let (name, value, html) = (cstr("backend"), cstr("webkit"), cstr("<p>Hello"));
+            let gs = wkhtmltopdf_create_global_settings();
+            wkhtmltopdf_set_global_setting(gs, name.as_ptr(), value.as_ptr());
+            let conv = wkhtmltopdf_create_converter(gs);
+            wkhtmltopdf_set_error_callback(conv, Some(pdf_error));
+            wkhtmltopdf_add_object(conv, wkhtmltopdf_create_object_settings(), html.as_ptr());
+            assert_eq!(wkhtmltopdf_convert(conv), 0);
+            wkhtmltopdf_destroy_converter(conv);
+
+            let gs = wkhtmltoimage_create_global_settings();
+            wkhtmltoimage_set_global_setting(gs, name.as_ptr(), value.as_ptr());
+            let conv = wkhtmltoimage_create_converter(gs, html.as_ptr());
+            wkhtmltoimage_set_error_callback(conv, Some(image_error));
+            assert_eq!(wkhtmltoimage_convert(conv), 0);
+            wkhtmltoimage_destroy_converter(conv);
+        }
+        let messages = MESSAGES.lock().unwrap();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().all(|msg| msg.contains("main thread")),
+            "{messages:?}"
+        );
     }
 
     // --- PDF callbacks ---

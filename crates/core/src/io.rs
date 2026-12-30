@@ -34,12 +34,7 @@ impl PageSource {
     }
 
     fn copy_of(page: &mut impl io::Read) -> io::Result<Self> {
-        let mut file = tempfile::Builder::new()
-            .prefix("wktemp-")
-            .suffix(".html")
-            .tempfile()?;
-        io::copy(page, &mut file)?;
-        let path = file.into_temp_path();
+        let path = temporary_page(page)?;
         Ok(Self {
             input: HtmlInput::File(path.to_path_buf()),
             _from_stdin: Some(path),
@@ -50,6 +45,16 @@ impl PageSource {
     pub fn input(&self) -> &HtmlInput {
         &self.input
     }
+}
+
+/// Put a page in a temporary file, which is deleted when the result is dropped.
+pub fn temporary_page(page: &mut impl io::Read) -> io::Result<TempPath> {
+    let mut file = tempfile::Builder::new()
+        .prefix("wktemp-")
+        .suffix(".html")
+        .tempfile()?;
+    io::copy(page, &mut file)?;
+    Ok(file.into_temp_path())
 }
 
 /// Write a document to a file, or to stdout when `output` is `-`.

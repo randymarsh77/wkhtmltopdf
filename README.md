@@ -127,6 +127,16 @@ cargo build --release -p wkhtmltox
 # Produces target/release/libwkhtmltox.so (Linux) / .dylib (macOS) / .dll (Windows)
 ```
 
+It works with the original headers in `src/lib`.  Choose the engine with the
+global setting `backend`, which takes the names in the table above:
+
+```c
+wkhtmltopdf_set_global_setting(settings, "backend", "webkit");
+```
+
+Without it the library uses `qt` in builds with the `qt-webkit` feature, and
+`printpdf` in others, which takes no pictures.
+
 ---
 
 ## Usage

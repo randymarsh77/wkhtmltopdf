@@ -270,12 +270,7 @@ fn main() {
         settings.load_page.ssl_verify_host = false;
     }
 
-    let backend = match cli.backend.as_str() {
-        "qt" => RenderBackend::Qt,
-        "chrome" => RenderBackend::Chrome,
-        "printpdf" => RenderBackend::Printpdf,
-        _ => RenderBackend::Webkit,
-    };
+    let backend = RenderBackend::from_name(&cli.backend).expect("clap knows the names");
 
     let converter = ImageConverter::with_backend(settings, backend);
     if matches!(
