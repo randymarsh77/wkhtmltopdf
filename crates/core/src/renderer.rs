@@ -11,7 +11,9 @@
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use std::path::PathBuf;
 use thiserror::Error;
-use wkhtmltopdf_settings::{LoadErrorHandling, LoadPage, ProxyType, Web};
+use wkhtmltopdf_settings::{LoadPage, RenderBackend, Web};
+
+use crate::options::refuse_lost_protection;
 
 // ---------------------------------------------------------------------------
 // Input / output types
@@ -231,17 +233,11 @@ impl HeadlessRenderer {
 
     /// Create a `HeadlessRenderer` that follows a page's settings.
     ///
-    /// Settings it has no support for are listed by
-    /// [`HeadlessRenderer::ignored_options`].  It is an error when ignoring one
-    /// would expose what the user wants protected.
+    /// The options it follows are listed by
+    /// [`crate::options::followed_page_options`].  It is an error when ignoring
+    /// one would expose what the user wants protected.
     pub fn from_settings(web: &Web, load: &LoadPage) -> Result<Self, RenderError> {
-        if load.block_local_file_access {
-            return Err(RenderError::RenderFailed(
-                "the Qt backend cannot block access to local files yet \
-                 (--disable-local-file-access)"
-                    .into(),
-            ));
-        }
+        refuse_lost_protection(RenderBackend::Qt, web, load)?;
         Ok(Self {
             enable_javascript: web.enable_javascript,
             js_delay: load.js_delay,
@@ -255,52 +251,6 @@ impl HeadlessRenderer {
             default_encoding: web.default_encoding.clone(),
             ..Self::new()
         })
-    }
-
-    /// The command line options behind the settings that differ from their
-    /// default and that this renderer does not support.
-    pub fn ignored_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
-        let ssl_client = load.client_ssl_key_path.is_some()
-            || load.client_ssl_key_password.is_some()
-            || load.client_ssl_crt_path.is_some();
-        [
-            ("--allow", !load.allowed.is_empty()),
-            (
-                "--bypass-proxy-for",
-                !load.bypass_proxy_for_hosts.is_empty(),
-            ),
-            ("--cache-dir", load.cache_dir.is_some()),
-            ("--cookie", !load.cookies.is_empty()),
-            ("--custom-header", !load.custom_headers.is_empty()),
-            (
-                "--disable-smart-shrinking",
-                !web.enable_intelligent_shrinking,
-            ),
-            (
-                "--load-error-handling",
-                load.load_error_handling != LoadErrorHandling::Abort,
-            ),
-            (
-                "--load-media-error-handling",
-                load.media_load_error_handling != LoadErrorHandling::Ignore,
-            ),
-            ("--no-ssl-verify-host", !load.ssl_verify_host),
-            ("--no-ssl-verify-peer", !load.ssl_verify_peer),
-            ("--no-stop-slow-scripts", !load.stop_slow_scripts),
-            ("--post", !load.post.is_empty()),
-            ("--proxy", load.proxy.proxy_type != ProxyType::None),
-            ("--proxy-hostname-lookup", load.proxy_hostname_lookup),
-            ("--ssl-crt-path, --ssl-key-path", ssl_client),
-            ("--user-style-sheet", web.user_style_sheet.is_some()),
-            (
-                "--username, --password",
-                load.username.is_some() || load.password.is_some(),
-            ),
-            ("--zoom", load.zoom != 1.0),
-        ]
-        .into_iter()
-        .filter_map(|(option, given)| given.then_some(option))
-        .collect()
     }
 
     /// Render the given HTML input to a PDF document.

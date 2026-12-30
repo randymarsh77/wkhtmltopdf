@@ -636,7 +636,7 @@ fn main() {
 /// Build [`wkhtmltopdf_settings::PdfGlobal`] from the parsed CLI arguments.
 fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     use wkhtmltopdf_settings::{
-        ColorMode, LogLevel, Margin, Orientation, PdfGlobal, Unit, UnitReal,
+        ColorMode, LogLevel, Margin, Orientation, PdfGlobal, PrintResolution, Unit, UnitReal,
     };
 
     let mut g = PdfGlobal::default();
@@ -664,6 +664,12 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     // Color mode
     if cli.grayscale {
         g.color_mode = ColorMode::Grayscale;
+    }
+    if cli.lowquality {
+        g.resolution = PrintResolution::ScreenResolution;
+    }
+    if cli.use_xserver {
+        g.use_graphics = true;
     }
 
     // DPI
@@ -745,6 +751,11 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
         g.dump_outline = Some(f.clone());
     }
 
+    // Links
+    if cli.no_resolve_relative_links {
+        g.resolve_relative_links = false;
+    }
+
     // Page offset
     if let Some(o) = cli.page_offset {
         g.page_offset = o;
@@ -771,7 +782,7 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
 /// Build a [`wkhtmltopdf_settings::PdfObject`] for one input URL/file, applying all per-page CLI
 /// options (including header/footer).
 fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
-    use wkhtmltopdf_settings::{LoadErrorHandling, PdfObject};
+    use wkhtmltopdf_settings::{LoadErrorHandling, PdfObject, PostItem};
 
     let mut obj = PdfObject {
         page: Some(input.to_string()),
@@ -868,8 +879,8 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
     if cli.disable_local_file_access {
         obj.load.block_local_file_access = true;
     }
-    if cli.stop_slow_scripts {
-        obj.load.stop_slow_scripts = true;
+    if cli.no_stop_slow_scripts {
+        obj.load.stop_slow_scripts = false;
     }
     if let Some(ref c) = cli.cache_dir {
         obj.load.cache_dir = Some(c.clone());
@@ -905,6 +916,18 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
     obj.load
         .cookies
         .extend(collect_pairs(&cli.cookie, "--cookie"));
+    // Form fields and files to post (pairs)
+    for (items, flag, file) in [
+        (&cli.post, "--post", false),
+        (&cli.post_file, "--post-file", true),
+    ] {
+        let pairs = collect_pairs(items, flag);
+        obj.load.post.extend(
+            pairs
+                .into_iter()
+                .map(|(name, value)| PostItem { name, value, file }),
+        );
+    }
     // Run scripts
     obj.load.run_script.extend(cli.run_script.iter().cloned());
     // Allow paths
@@ -1102,14 +1125,15 @@ fn parse_unit_real(s: &str) -> wkhtmltopdf_settings::UnitReal {
 /// `"socks5://host:1080"`) into a [`wkhtmltopdf_settings::Proxy`] settings struct.
 fn parse_proxy_url(url: &str) -> wkhtmltopdf_settings::Proxy {
     use wkhtmltopdf_settings::{Proxy, ProxyType};
+    if url == "none" {
+        return Proxy::default();
+    }
     let (proxy_type, rest) = if let Some(r) = url.strip_prefix("socks5://") {
         (ProxyType::Socks5, r)
     } else if let Some(r) = url.strip_prefix("https://") {
         (ProxyType::Http, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (ProxyType::Http, r)
     } else {
-        return Proxy::default();
+        (ProxyType::Http, url.strip_prefix("http://").unwrap_or(url))
     };
 
     // Split optional "user:pass@" auth part from "host:port".
@@ -1592,9 +1616,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_proxy_url_no_scheme_returns_default() {
+    fn parse_proxy_url_no_scheme_is_http() {
         use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("notaproxy");
+        let proxy = parse_proxy_url("proxy:3128");
+        assert!(matches!(proxy.proxy_type, ProxyType::Http));
+        assert_eq!(proxy.host.as_deref(), Some("proxy"));
+        assert_eq!(proxy.port, Some(3128));
+        let proxy = parse_proxy_url("none");
         assert!(matches!(proxy.proxy_type, ProxyType::None));
     }
 

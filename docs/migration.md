@@ -116,6 +116,9 @@ Applications that currently `dlopen` or dynamically link `libwkhtmltox.so`
 
 ### Supported (and working)
 
+Not every backend follows every option in this table.  An option that the chosen
+backend does not follow is reported on stderr.
+
 | Feature | Notes |
 |---|---|
 | URL / local file input | Fully supported |
@@ -138,7 +141,7 @@ Applications that currently `dlopen` or dynamically link `libwkhtmltox.so`
 | Feature | Change |
 |---|---|
 | **Rendering engine** | Qt WebKit → headless Chromium.  Visual output may differ for some pages. |
-| **JavaScript** | Always executed (Chromium); `--disable-javascript` is accepted but has no effect. |
+| **JavaScript** | `--disable-javascript` is followed by the `webkit` and `qt` backends; `chrome` refuses it. |
 | **`--window-status`** | Accepted for compatibility; Chromium uses `--javascript-delay` instead. |
 | **DPI** | Default DPI is inherited from Chromium (96); use `--dpi` to override for image capture. |
 | **Font rendering** | System fonts are used directly; Qt's bundled fonts are no longer included. |

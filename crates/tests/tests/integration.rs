@@ -463,11 +463,11 @@ fn load_page_ssl_verify_roundtrips_via_json() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn print_resolution_default_is_screen() {
+fn print_resolution_default_is_high() {
     let settings = PdfGlobal::default();
     assert!(matches!(
         settings.resolution,
-        PrintResolution::ScreenResolution
+        PrintResolution::HighResolution
     ));
 }
 

@@ -19,12 +19,14 @@ use printpdf::{
     GeneratePdfOptions, PdfDocument,
 };
 use thiserror::Error;
-use wkhtmltopdf_core::{
-    ignored_option_warnings, ConvertError, Converter, HeadlessRenderer, HtmlInput, PageGeometry,
+use wkhtmltopdf_core::options::{
+    followed_page_options, given_options, given_page_options, ignored_option_warnings,
+    refuse_lost_protection,
 };
+use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, PageGeometry};
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
-    PdfObject, ProxyType, TableOfContent, Unit, UnitReal,
+    PdfObject, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
 };
 
 // ---------------------------------------------------------------------------
@@ -97,7 +99,7 @@ impl PdfConverter {
         // Convert mm → inches for Chrome (1 inch = 25.4 mm).
         let mm_to_in = |mm: f32| mm as f64 / 25.4;
 
-        let opts = ChromePdfOptions {
+        let mut opts = ChromePdfOptions {
             page_width_inches: mm_to_in(page_w_mm),
             page_height_inches: mm_to_in(page_h_mm),
             margin_top_inches: mm_to_in(margin_top_mm),
@@ -106,9 +108,9 @@ impl PdfConverter {
             margin_right_inches: mm_to_in(margin_right_mm),
             print_background: true,
             landscape: matches!(self.global.orientation, Orientation::Landscape),
-            js_delay: self.objects.first().map(|o| o.load.js_delay).unwrap_or(200),
             no_sandbox: false,
             generate_tagged_pdf: false,
+            ..Default::default()
         };
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
@@ -130,6 +132,7 @@ impl PdfConverter {
                 HtmlInput::File(page_src.into())
             };
 
+            opts.js_delay = object.load.js_delay;
             let pdf_bytes = chrome_print_to_pdf(&input, &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
@@ -142,7 +145,7 @@ impl PdfConverter {
             ));
         }
 
-        merge_pdfs(pdf_parts)
+        set_metadata(merge_pdfs(pdf_parts)?, &self.global)
     }
 }
 
@@ -161,7 +164,7 @@ impl PdfConverter {
         let margin_left_mm = unit_real_to_mm(&self.global.margin.left);
         let margin_right_mm = unit_real_to_mm(&self.global.margin.right);
 
-        let opts = WebkitPdfOptions {
+        let mut opts = WebkitPdfOptions {
             page_width_mm: page_w_mm as f64,
             page_height_mm: page_h_mm as f64,
             margin_top_mm: margin_top_mm as f64,
@@ -169,7 +172,7 @@ impl PdfConverter {
             margin_left_mm: margin_left_mm as f64,
             margin_right_mm: margin_right_mm as f64,
             print_backgrounds: true,
-            js_delay_ms: self.objects.first().map(|o| o.load.js_delay).unwrap_or(200),
+            ..Default::default()
         };
 
         let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
@@ -190,6 +193,8 @@ impl PdfConverter {
                 HtmlInput::File(page_src.into())
             };
 
+            opts.js_delay_ms = object.load.js_delay;
+            opts.enable_javascript = object.web.enable_javascript;
             let pdf_bytes = webkit_print_to_pdf(&input, &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
@@ -202,7 +207,7 @@ impl PdfConverter {
             ));
         }
 
-        merge_pdfs(pdf_parts)
+        set_metadata(merge_pdfs(pdf_parts)?, &self.global)
     }
 }
 
@@ -244,12 +249,68 @@ impl PdfConverter {
         }
         set_metadata(merge_pdfs(parts)?, &self.global)
     }
+}
 
-    /// The options that were given and have no effect with the Qt backend.
-    fn qt_ignored_options(&self) -> Vec<&'static str> {
+// ---------------------------------------------------------------------------
+// Options the backends follow
+// ---------------------------------------------------------------------------
+
+const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
+
+/// The options of [`PdfConverter::given_options`] that a backend follows,
+/// besides those of [`followed_page_options`].
+fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
+    match backend {
+        RenderBackend::Chrome => &["--print-media-type"],
+        RenderBackend::Qt => &[
+            "--margin-*",
+            "--orientation",
+            PAPER_SIZE,
+            "--print-media-type",
+        ],
+        // WebKit.framework exports what the screen shows.
+        RenderBackend::Webkit if cfg!(target_os = "macos") => {
+            &["--margin-*", "--orientation", PAPER_SIZE]
+        }
+        RenderBackend::Webkit => &[
+            "--margin-*",
+            "--orientation",
+            PAPER_SIZE,
+            "--print-media-type",
+        ],
+        RenderBackend::Printpdf => &[
+            "--dump-outline",
+            "--footer-*",
+            "--header-*",
+            "--margin-*",
+            "--no-pdf-compression",
+            "--orientation",
+            "--outline-depth",
+            PAPER_SIZE,
+            "--toc",
+            "pdf_a_conformance",
+        ],
+    }
+}
+
+impl PdfConverter {
+    /// The options that were given and that some backend does not follow.
+    ///
+    /// Those that leave something out are missing when all backends leave it
+    /// out anyway: the browser engines write no outline, so `--no-outline` and
+    /// `--exclude-from-outline` get what they ask for.
+    fn given_options(&self) -> Vec<&'static str> {
         let g = &self.global;
         let defaults = PdfGlobal::default();
-        let mut ignored: Vec<&str> = [
+        // The binaries' default, and what Chrome leaves whatever is asked for.
+        let is_default = |margin: &UnitReal| (unit_real_to_mm(margin) - 10.0).abs() < 0.01;
+        let margins = [
+            &g.margin.top,
+            &g.margin.right,
+            &g.margin.bottom,
+            &g.margin.left,
+        ];
+        let mut given = given_options([
             ("--cookie-jar", g.load.cookie_jar.is_some()),
             ("--copies", g.copies != 1),
             ("--dpi", g.dpi.is_some()),
@@ -257,14 +318,27 @@ impl PdfConverter {
             ("--grayscale", g.color_mode == ColorMode::Grayscale),
             ("--image-dpi", g.image_dpi != defaults.image_dpi),
             ("--image-quality", g.image_quality != defaults.image_quality),
+            ("--lowquality", g.resolution != defaults.resolution),
+            ("--margin-*", !margins.into_iter().all(is_default)),
+            ("--no-collate", !g.collate && g.copies > 1),
             ("--no-pdf-compression", !g.use_compression),
+            ("--no-resolve-relative-links", !g.resolve_relative_links),
+            ("--orientation", g.orientation != defaults.orientation),
             ("--outline-depth", g.outline_depth != defaults.outline_depth),
             ("--page-offset", g.page_offset != 0),
+            (
+                PAPER_SIZE,
+                g.size.page_size != defaults.size.page_size
+                    || g.size.width.is_some()
+                    || g.size.height.is_some(),
+            ),
+            ("--use-xserver", g.use_graphics),
             ("--viewport-size", g.viewport_size.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(option, given)| given.then_some(option))
-        .collect();
+            (
+                "pdf_a_conformance",
+                g.pdf_a_conformance != PdfAConformance::None,
+            ),
+        ]);
 
         let has_band = |band: &HeaderFooter| {
             band.left.is_some()
@@ -275,19 +349,21 @@ impl PdfConverter {
         };
         for o in &self.objects {
             if o.is_table_of_content {
-                ignored.push("--toc");
+                given.push("--toc");
+                given.extend(o.toc_xsl.is_some().then_some("--xsl-style-sheet"));
                 continue;
             }
-            ignored.extend(HeadlessRenderer::ignored_options(&o.web, &o.load));
-            ignored.extend(has_band(&o.header).then_some("--header-*"));
-            ignored.extend(has_band(&o.footer).then_some("--footer-*"));
-            ignored.extend((!o.use_external_links).then_some("--disable-external-links"));
-            ignored.extend((!o.use_local_links).then_some("--disable-internal-links"));
-            ignored.extend(o.produce_forms.then_some("--enable-forms"));
+            given.extend(given_page_options(&o.web, &o.load));
+            given.extend(given_options([
+                ("--disable-external-links", !o.use_external_links),
+                ("--disable-internal-links", !o.use_local_links),
+                ("--enable-forms", o.produce_forms),
+                ("--footer-*", has_band(&o.footer)),
+                ("--header-*", has_band(&o.header)),
+                ("--replace", !o.replacements.is_empty()),
+            ]));
         }
-        ignored.sort_unstable();
-        ignored.dedup();
-        ignored
+        given
     }
 }
 
@@ -420,12 +496,11 @@ fn resolve_named_destinations(doc: &mut Document) -> Result<(), lopdf::Error> {
 
 impl Converter for PdfConverter {
     fn warnings(&self) -> Vec<String> {
-        match self.backend {
-            wkhtmltopdf_settings::RenderBackend::Qt => {
-                ignored_option_warnings(self.qt_ignored_options())
-            }
-            _ => Vec::new(),
-        }
+        let followed = [
+            followed_page_options(self.backend),
+            followed_pdf_options(self.backend),
+        ];
+        ignored_option_warnings(self.given_options(), &followed)
     }
 
     /// Render all added page objects to a PDF and return the raw PDF bytes.
@@ -437,6 +512,11 @@ impl Converter for PdfConverter {
     /// The resulting pages are assembled into a single document with the
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
+        for object in &self.objects {
+            refuse_lost_protection(self.backend, &object.web, &object.load)
+                .map_err(|e| ConvertError::Render(e.to_string()))?;
+        }
+
         // -----------------------------------------------------------------------
         // Browser-based backends: delegate PDF generation to an external engine.
         // -----------------------------------------------------------------------

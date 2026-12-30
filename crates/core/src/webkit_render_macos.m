@@ -90,6 +90,19 @@ static NSURL *url_from_c_string(const char *url) {
     return [NSURL fileURLWithPath:str];
 }
 
+/* ── Web view configuration ──────────────────────────────────────────────── */
+
+static WKWebViewConfiguration *new_configuration(int enable_javascript) {
+    WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    if (@available(macOS 11.0, *)) {
+        config.defaultWebpagePreferences.allowsContentJavaScript =
+            enable_javascript != 0;
+    } else {
+        config.preferences.javaScriptEnabled = enable_javascript != 0;
+    }
+    return config;
+}
+
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
 
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
@@ -176,7 +189,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         if (contentH < 72) contentH = 72;
 
         WKWebViewConfiguration *config =
-            [[WKWebViewConfiguration alloc] init];
+            new_configuration(opts->enable_javascript);
         WKWebView *webView =
             [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, contentW, contentH)
                                configuration:config];
@@ -255,6 +268,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
                   int js_delay_ms,
+                  int enable_javascript,
                   unsigned char **out_data, size_t *out_len) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
@@ -268,7 +282,7 @@ int wk_render_png(const char *url,
         CGFloat h = viewport_height > 0 ? viewport_height : 960;
 
         WKWebViewConfiguration *config =
-            [[WKWebViewConfiguration alloc] init];
+            new_configuration(enable_javascript);
         WKWebView *webView =
             [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h)
                                configuration:config];

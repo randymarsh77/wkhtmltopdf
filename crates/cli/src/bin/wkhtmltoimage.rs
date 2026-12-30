@@ -304,14 +304,15 @@ fn main() {
 /// `"socks5://host:1080"`) into a [`wkhtmltopdf_settings::Proxy`] settings struct.
 fn parse_proxy_url(url: &str) -> wkhtmltopdf_settings::Proxy {
     use wkhtmltopdf_settings::{Proxy, ProxyType};
+    if url == "none" {
+        return Proxy::default();
+    }
     let (proxy_type, rest) = if let Some(r) = url.strip_prefix("socks5://") {
         (ProxyType::Socks5, r)
     } else if let Some(r) = url.strip_prefix("https://") {
         (ProxyType::Http, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (ProxyType::Http, r)
     } else {
-        return Proxy::default();
+        (ProxyType::Http, url.strip_prefix("http://").unwrap_or(url))
     };
 
     let (auth_str, host_str) = if let Some(at_pos) = rest.rfind('@') {
@@ -684,9 +685,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_proxy_url_no_scheme_returns_default() {
+    fn parse_proxy_url_no_scheme_is_http() {
         use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("notaproxy");
+        let proxy = parse_proxy_url("proxy:3128");
+        assert!(matches!(proxy.proxy_type, ProxyType::Http));
+        assert_eq!(proxy.host.as_deref(), Some("proxy"));
+        assert_eq!(proxy.port, Some(3128));
+        let proxy = parse_proxy_url("none");
         assert!(matches!(proxy.proxy_type, ProxyType::None));
     }
 }

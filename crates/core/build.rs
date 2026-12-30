@@ -12,6 +12,14 @@ fn main() {
     // Sets the `has_webkit` cfg flag so Rust code can conditionally include
     // the webkit module.
 
+    for source in [
+        "include/webkit_render.h",
+        "src/webkit_render_linux.c",
+        "src/webkit_render_macos.m",
+    ] {
+        println!("cargo:rerun-if-changed={source}");
+    }
+
     #[cfg(target_os = "macos")]
     {
         cc::Build::new()
