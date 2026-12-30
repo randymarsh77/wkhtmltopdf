@@ -141,6 +141,68 @@ jobs:
           . "$HOME/.cargo/env"
           cargo clippy --workspace --all-targets -- -D warnings
 
+  # Builds and runs the action the way a workflow that uses it does.
+  docker-action:
+    name: Docker action
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: checkout source
+        uses: actions/checkout@v4
+      - name: install PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: write a page
+        run: |
+          mkdir converted
+          cat > converted/page.html <<'EOF'
+          <!DOCTYPE html><meta charset=utf-8>
+          <body style="margin:0;font-family:Arial">
+          <div style="height:100px;background:#f00"></div>
+          <p id=p>Before</p><p>日本語</p>
+          <script>p.textContent = 'After'</script>
+          EOF
+      - name: convert to PDF
+        uses: ./action
+        with:
+          input: converted/page.html
+          output: converted/page.pdf
+          args: >-
+            --orientation Landscape --title "Two words"
+      - name: check the PDF
+        run: |
+          pdftotext converted/page.pdf converted/text
+          pdfinfo converted/page.pdf | tee converted/info
+          pdffonts converted/page.pdf | tee converted/fonts
+          grep -x After converted/text
+          grep 日本語 converted/text
+          grep -E '^Title: +Two words$' converted/info
+          grep -E '^Page size: +84[12][0-9.]* x 59[45]' converted/info
+          # The fonts are in the image: without them the text would be boxes.
+          grep LiberationSans converted/fonts
+          grep CJK converted/fonts
+      - name: convert to an image
+        uses: ./action
+        with:
+          input: converted/page.html
+          output: converted/page.jpg
+          args: --width 300
+      - name: check the image
+        run: file converted/page.jpg | tee /dev/stderr | grep 'JPEG image data.*, 300x'
+      - name: convert a page that does not exist
+        id: missing
+        continue-on-error: true
+        uses: ./action
+        with:
+          input: converted/missing.html
+          output: converted/missing.pdf
+      - name: check that it failed
+        run: |
+          test '${{ steps.missing.outcome }}' = failure
+          test ! -e converted/missing.pdf
+
   # Neither depends on the platform, so once is enough.
   source:
     name: Formatting and audit
