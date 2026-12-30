@@ -573,6 +573,15 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         QWebEngineProfile profile; // off the record
         Page page(&profile, request.debug_javascript);
         apply_settings(*page.settings(), request);
+
+        // On screen the page is as wide as it will be on paper.  Its scripts
+        // look at that, and with older versions of Qt so do its media queries
+        // when it prints.
+        QWebEngineView view;
+        view.setPage(&page);
+        view.setAttribute(Qt::WA_DontShowOnScreen);
+        view.resize((layout.paintRect(QPageLayout::Inch).size() * 96).toSize());
+        view.show();
         page.load_and_wait(request);
 
         if (!screen_styles.empty()) {

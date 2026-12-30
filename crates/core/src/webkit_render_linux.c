@@ -127,6 +127,9 @@ static void on_resource_load_started(WebKitWebView *wv,
                         g_object_ref(resource));
 }
 
+/* Where scripts of ours run, so that the page cannot see them. */
+static const char *const kWorld = "wkhtmltopdf";
+
 /* The view gets its size from an off-screen window.
  * css is a style sheet to add to the page, or NULL.
  * resources gets the WebKitWebResources of the page by URL, or is NULL. */
@@ -142,9 +145,12 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     WebKitUserContentManager *content = webkit_user_content_manager_new();
     if (css) {
-        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+        /* In our world, which then lasts as long as the view.  Since
+         * WebKitGTK 2.52 one that nothing belongs to is gone after a script,
+         * with all that the script has left in it. */
+        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new_for_world(
             css, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-            WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+            WEBKIT_USER_STYLE_LEVEL_USER, kWorld, NULL, NULL);
         webkit_user_content_manager_add_style_sheet(content, sheet);
         webkit_user_style_sheet_unref(sheet);
     }
@@ -237,12 +243,12 @@ static void on_answer(GObject *src, GAsyncResult *res, gpointer data) {
     g_main_loop_quit(ctx->loop);
 }
 
-/* Evaluate a script in a world of its own, where the page cannot see it.  Gives
- * the string it returns, to be freed, or NULL if it returns something else. */
+/* Evaluate a script in our world.  Gives the string it returns, to be freed, or
+ * NULL if it returns something else. */
 static char *evaluate(WebKitWebView *wv, GMainLoop *loop, const char *script) {
     AnswerCtx ctx = { .loop = loop, .answer = NULL };
-    webkit_web_view_evaluate_javascript(wv, script, -1, "wkhtmltopdf", NULL,
-                                        NULL, on_answer, &ctx);
+    webkit_web_view_evaluate_javascript(wv, script, -1, kWorld, NULL, NULL,
+                                        on_answer, &ctx);
     g_main_loop_run(loop);
     return ctx.answer;
 }
