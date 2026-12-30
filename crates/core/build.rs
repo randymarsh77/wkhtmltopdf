@@ -104,4 +104,5 @@ fn build_qt_backend() {
     println!("cargo:rerun-if-changed=src/qt_webkit.rs");
     println!("cargo:rerun-if-changed=src/webkit_renderer.cpp");
     println!("cargo:rerun-if-changed=include/wkhtmltopdf/webkit_renderer.h");
+    println!("cargo:rerun-if-changed=include/webkit_render.h");
 }

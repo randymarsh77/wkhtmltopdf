@@ -125,11 +125,29 @@ static int run_script(WKWebView *webView, NSString *script) {
     spin_runloop_until(&done, 60.0);
     if (!done || failure) {
         snprintf(wk_err_buf, sizeof(wk_err_buf),
-                 "could not prepare the page for printing: %s",
+                 "could not prepare the page: %s",
                  failure.localizedDescription.UTF8String ?: "timed out");
         return WK_ERR_RENDER;
     }
     return WK_OK;
+}
+
+/* ── Add a style sheet of ours to the page ───────────────────────────────── */
+
+/* It has no quotes and no newlines. */
+static int add_style(WKWebView *webView, NSString *css) {
+    if (@available(macOS 13.3, *)) {
+        /* Not an element, which the page's content security policy could
+         * forbid. */
+        return run_script(webView, [NSString stringWithFormat:
+            @"{ const sheet = new CSSStyleSheet(); sheet.replaceSync('%@');"
+             " document.adoptedStyleSheets ="
+             " [...document.adoptedStyleSheets, sheet] }", css]);
+    }
+    return run_script(webView, [NSString stringWithFormat:
+        @"{ const style = document.createElement('style');"
+         " style.textContent = '%@';"
+         " document.documentElement.appendChild(style) }", css]);
 }
 
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
@@ -285,23 +303,12 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         /* What the page's own rules may not change. */
         NSString *css = [NSString stringWithUTF8String:opts->css];
         if (@available(macOS 13.3, *)) {
-            /* Not an element, which the page's content security policy could
-             * forbid. */
-            rc = run_script(webView, [NSString stringWithFormat:
-                @"{ const sheet = new CSSStyleSheet(); sheet.replaceSync('%@');"
-                 " document.adoptedStyleSheets ="
-                 " [...document.adoptedStyleSheets, sheet] }", css]);
-        } else {
-            /* There is no shouldPrintBackgrounds either. */
-            if (opts->print_backgrounds) {
-                css = [css stringByAppendingString:
-                    @" :root { -webkit-print-color-adjust: exact }"];
-            }
-            rc = run_script(webView, [NSString stringWithFormat:
-                @"{ const style = document.createElement('style');"
-                 " style.textContent = '%@';"
-                 " document.documentElement.appendChild(style) }", css]);
+            /* See shouldPrintBackgrounds above. */
+        } else if (opts->print_backgrounds) {
+            css = [css stringByAppendingString:
+                @" :root { -webkit-print-color-adjust: exact }"];
         }
+        rc = add_style(webView, css);
         if (rc != WK_OK) return rc;
 
         /* ── Print to a file ─────────────────────────────────────────── */
@@ -361,8 +368,117 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
  * wk_render_png — HTML → PNG via WKWebView + takeSnapshot
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* Pictures have one pixel for each CSS pixel, whatever the screen has. */
+@interface WKPictureWindow : NSWindow
+@end
+
+@implementation WKPictureWindow
+- (CGFloat)backingScaleFactor {
+    return 1.0;
+}
+@end
+
+/* A long page is drawn in parts of this height: WebKit has limits for one. */
+static const int kStripHeight = 4096;
+
+/* Width and height of all of the page, which is at least as large as the view.
+ * It is laid out first when the view has changed. */
+static int content_size(WKWebView *webView, int *width, int *height) {
+    __block BOOL done = NO;
+    __block NSArray *size = nil;
+    [webView evaluateJavaScript:@WK_PAGE_SIZE_SCRIPT
+              completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSArray.class]) size = result;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    if (size.count != 2) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "WebKit did not say how large the page is");
+        return WK_ERR_RENDER;
+    }
+    *width  = [size[0] intValue];
+    *height = [size[1] intValue];
+    return WK_OK;
+}
+
+/* Take a picture of a part of the view, and draw it into `target`. */
+static int draw_snapshot(WKWebView *webView, NSRect part,
+                         CGContextRef context, CGRect target) {
+    __block NSImage *snapshot = nil;
+    __block NSError *failure  = nil;
+    __block BOOL     done     = NO;
+
+    WKSnapshotConfiguration *config = [[WKSnapshotConfiguration alloc] init];
+    config.rect = part;
+    [webView takeSnapshotWithConfiguration:config
+                         completionHandler:^(NSImage *image, NSError *error) {
+        snapshot = image;
+        failure  = error;
+        done     = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+
+    CGImageRef image = [snapshot CGImageForProposedRect:NULL
+                                                context:nil
+                                                  hints:nil];
+    if (!image) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "snapshot failed: %s",
+                 failure.localizedDescription.UTF8String ?: "timed out");
+        return WK_ERR_RENDER;
+    }
+    CGContextDrawImage(context, target, image);
+    return WK_OK;
+}
+
+/* Draw a part of the page into `target`, whatever the view shows of it.
+ *
+ * Snapshots are blank outside of the view, and this export is not.  It is made
+ * of shapes and not of pixels, so effects can look different: that is why it is
+ * not used for every page. */
+static int draw_export(WKWebView *webView, NSRect part,
+                       CGContextRef context, CGRect target) {
+    __block NSData  *data    = nil;
+    __block NSError *failure = nil;
+    __block BOOL     done    = NO;
+
+    if (@available(macOS 11.0, *)) {
+        WKPDFConfiguration *config = [[WKPDFConfiguration alloc] init];
+        config.rect = part;
+        [webView createPDFWithConfiguration:config
+                          completionHandler:^(NSData *pdf, NSError *error) {
+            data    = pdf;
+            failure = error;
+            done    = YES;
+        }];
+        spin_runloop_until(&done, 60.0);
+    }
+
+    CGPDFDocumentRef document = NULL;
+    if (data) {
+        CGDataProviderRef provider =
+            CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        document = CGPDFDocumentCreateWithProvider(provider);
+        CGDataProviderRelease(provider);
+    }
+    if (!document) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "could not draw the page: %s",
+                 failure.localizedDescription.UTF8String ?: "timed out");
+        return WK_ERR_RENDER;
+    }
+    CGContextSaveGState(context);
+    CGContextClipToRect(context, target);
+    CGContextTranslateCTM(context, target.origin.x, target.origin.y);
+    CGContextDrawPDFPage(context, CGPDFDocumentGetPage(document, 1));
+    CGContextRestoreGState(context);
+    CGPDFDocumentRelease(document);
+    return WK_OK;
+}
+
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
+                  int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
                   unsigned char **out_data, size_t *out_len) {
@@ -375,22 +491,23 @@ int wk_render_png(const char *url,
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         }
 
-        CGFloat w = viewport_width  > 0 ? viewport_width  : 1280;
-        CGFloat h = viewport_height > 0 ? viewport_height : 960;
+        /* Low at first, as the original does it: a page is not lower than its
+         * view. */
+        int width  = viewport_width;
+        int height = viewport_height > 0 ? viewport_height : 10;
+        NSRect frame = NSMakeRect(0, 0, width, height);
 
         WKWebViewConfiguration *config =
             new_configuration(enable_javascript);
-        WKWebView *webView =
-            [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, w, h)
-                               configuration:config];
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
+                                                configuration:config];
 
-        NSWindow *window = [[NSWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, w, h)
+        NSWindow *window = [[WKPictureWindow alloc]
+            initWithContentRect:frame
                       styleMask:NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
                           defer:NO];
         [window.contentView addSubview:webView];
-        webView.frame = window.contentView.bounds;
 
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
@@ -398,46 +515,69 @@ int wk_render_png(const char *url,
         int rc = load_url(webView, delegate, url, js_delay_ms);
         if (rc != WK_OK) return rc;
 
-        /* Take a snapshot. */
-        __block NSImage *snapshot  = nil;
-        __block NSError *snapError = nil;
-        __block BOOL     snapDone  = NO;
+        /* They would take room from the page. */
+        rc = add_style(webView, @WK_HIDE_SCROLL_BARS);
+        if (rc != WK_OK) return rc;
 
-        WKSnapshotConfiguration *snapCfg =
-            [[WKSnapshotConfiguration alloc] init];
-        snapCfg.rect = webView.bounds;
+        int page_width, page_height;
+        rc = content_size(webView, &page_width, &page_height);
+        if (rc != WK_OK) return rc;
+        if (smart_width && page_width > width) {
+            width = page_width;
+            [webView setFrameSize:NSMakeSize(width, height)];
+            rc = content_size(webView, &page_width, &page_height);
+            if (rc != WK_OK) return rc;
+        }
+        /* As high as the page, unless that makes the page higher: something in
+         * it is as high as the view then, and would push the rest out. */
+        BOOL fits_view = YES;
+        if (viewport_height <= 0) {
+            height = page_height;
+            [webView setFrameSize:NSMakeSize(width, height)];
+            rc = content_size(webView, &page_width, &page_height);
+            if (rc != WK_OK) return rc;
+            fits_view = page_height <= height;
+        }
+        if (!fits_view) {
+            [webView setFrameSize:NSMakeSize(width, WK_SCREEN_HEIGHT)];
+            rc = content_size(webView, &page_width, &height);
+            if (rc != WK_OK) return rc;
+        }
 
-        [webView takeSnapshotWithConfiguration:snapCfg
-                             completionHandler:^(NSImage *image,
-                                                 NSError *error) {
-            snapshot  = image;
-            snapError = error;
-            snapDone  = YES;
-        }];
-
-        spin_runloop_until(&snapDone, 30.0);
-
-        if (!snapDone) {
+        CGColorSpaceRef colours = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(
+            NULL, width, height, 8, 0, colours,
+            (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGColorSpaceRelease(colours);
+        if (!context) {
             snprintf(wk_err_buf, sizeof(wk_err_buf),
-                     "snapshot timed out after 30 s");
+                     "no room for a picture of %d x %d pixels", width, height);
             return WK_ERR_RENDER;
         }
-        if (snapError || !snapshot) {
-            snprintf(wk_err_buf, sizeof(wk_err_buf), "snapshot failed: %s",
-                     snapError.localizedDescription.UTF8String
-                         ?: "unknown error");
-            return WK_ERR_RENDER;
+        CGContextSetGrayFillColor(context, 1, 1);
+        CGContextFillRect(context, CGRectMake(0, 0, width, height));
+        for (int top = 0; rc == WK_OK && top < height; top += kStripHeight) {
+            int strip = MIN(kStripHeight, height - top);
+            NSRect part = NSMakeRect(0, top, width, strip);
+            /* The page counts from the top, the picture from the bottom. */
+            CGRect target = CGRectMake(0, height - top - strip, width, strip);
+            rc = fits_view ? draw_snapshot(webView, part, context, target)
+                           : draw_export(webView, part, context, target);
         }
+        CGImageRef picture =
+            rc == WK_OK ? CGBitmapContextCreateImage(context) : NULL;
+        CGContextRelease(context);
+        if (rc != WK_OK) return rc;
 
-        /* Convert NSImage → PNG data. */
-        NSData *tiff = [snapshot TIFFRepresentation];
-        NSBitmapImageRep *rep =
-            [NSBitmapImageRep imageRepWithData:tiff];
-        NSData *pngData =
-            [rep representationUsingType:NSBitmapImageFileTypePNG
-                              properties:@{}];
-
-        if (!pngData || pngData.length == 0) {
+        NSData *pngData = nil;
+        if (picture) {
+            NSBitmapImageRep *rep =
+                [[NSBitmapImageRep alloc] initWithCGImage:picture];
+            pngData = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                        properties:@{}];
+            CGImageRelease(picture);
+        }
+        if (pngData.length == 0) {
             snprintf(wk_err_buf, sizeof(wk_err_buf),
                      "failed to encode snapshot as PNG");
             return WK_ERR_RENDER;

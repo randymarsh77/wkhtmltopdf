@@ -19,12 +19,27 @@ use serde_json::{json, Value};
 
 use crate::renderer::RenderError;
 
-/// How long Chrome may take for a step that does not load or print.
+/// How long Chrome may take for a step that does not load, print or
+/// take a picture.
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long Chrome may take to end when asked to.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Gives the width and height of all of the page.  A page that cannot be
+/// scrolled sideways is as wide as its view, whatever sticks out of it.
+/// The same as `WK_PAGE_SIZE_SCRIPT` in webkit_render.h.
+const PAGE_SIZE_SCRIPT: &str = "(() => {
+    const root = document.documentElement;
+    const page = document.scrollingElement || root;
+    const styles = [root, document.body].filter(Boolean)
+        .map(element => getComputedStyle(element).overflowX);
+    const overflow = styles.find(value => value !== 'visible');
+    const isFixed = overflow === 'hidden' || overflow === 'clip';
+    return [isFixed ? page.clientWidth : page.scrollWidth, page.scrollHeight];
+})()";
 
 fn failed(message: impl Into<String>) -> RenderError {
     RenderError::RenderFailed(message.into())
@@ -150,6 +165,48 @@ impl ChromePage {
             None => Ok(()),
             Some(error) => Err(failed(format!("could not style the page: {error}"))),
         }
+    }
+
+    /// Lay the page out for a view of this size in CSS pixels, with as many
+    /// pixels in a picture, whatever the screen has.
+    pub(crate) fn set_view(&mut self, width: i32, height: i32) -> Result<(), RenderError> {
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }),
+        )?;
+        Ok(())
+    }
+
+    /// Width and height of all of the page, which is at least as large as the
+    /// view.
+    pub(crate) fn size(&mut self) -> Result<(i32, i32), RenderError> {
+        let result = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": PAGE_SIZE_SCRIPT, "returnByValue": true }),
+        )?;
+        let size = &result["result"]["value"];
+        match (size[0].as_i64(), size[1].as_i64()) {
+            (Some(width), Some(height)) => Ok((width as i32, height as i32)),
+            _ => Err(failed("Chrome did not say how large the page is")),
+        }
+    }
+
+    /// Take a picture of the page from its top left corner on, as PNG.  It may
+    /// be larger than the view.
+    pub(crate) fn take_picture(&mut self, width: i32, height: i32) -> Result<Vec<u8>, RenderError> {
+        let result = self.call_with_timeout(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": true,
+                "clip": { "x": 0, "y": 0, "width": width, "height": height, "scale": 1 },
+            }),
+            PICTURE_TIMEOUT,
+        )?;
+        let data = result["data"].as_str().unwrap_or_default();
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| failed(format!("Chrome sent a broken picture: {e}")))
     }
 
     /// Print the page, with the parameters of `Page.printToPDF`.

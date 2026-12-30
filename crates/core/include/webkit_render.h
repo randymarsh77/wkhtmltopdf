@@ -26,6 +26,30 @@ extern "C" {
 #define WK_ERR_RENDER   -3   /* PDF / screenshot creation failed           */
 #define WK_ERR_IO       -4   /* I/O error (temp file, memory allocation)   */
 
+/* The view of a page that is higher the higher its view is, in CSS pixels.
+ * The same as SCREEN_HEIGHT in renderer.rs. */
+#define WK_SCREEN_HEIGHT 768
+
+/* Gives the width and height of all of the page.  A page that cannot be
+ * scrolled sideways is as wide as its view, whatever sticks out of it.
+ * The same as PAGE_SIZE_SCRIPT in devtools.rs. */
+#define WK_PAGE_SIZE_SCRIPT                                                 \
+    "(() => {"                                                              \
+    "  const root = document.documentElement;"                              \
+    "  const page = document.scrollingElement || root;"                     \
+    "  const styles = [root, document.body].filter(Boolean)"                \
+    "    .map(element => getComputedStyle(element).overflowX);"             \
+    "  const overflow = styles.find(value => value !== 'visible');"         \
+    "  const isFixed = overflow === 'hidden' || overflow === 'clip';"       \
+    "  return [isFixed ? page.clientWidth : page.scrollWidth,"              \
+    "          page.scrollHeight];"                                         \
+    "})()"
+
+/* Style sheet that hides the scroll bars of the page, but not those in it. */
+#define WK_HIDE_SCROLL_BARS                                                 \
+    ":root::-webkit-scrollbar, body::-webkit-scrollbar"                     \
+    " { display: none !important }"
+
 /* ── PDF rendering options ───────────────────────────────────────────────── */
 
 typedef struct {
@@ -65,11 +89,13 @@ int wk_render_pdf(const char *url,
                   size_t *out_len);
 
 /**
- * Render an HTML page to a PNG screenshot via WebKit.
+ * Take a PNG picture of an HTML page via WebKit.
  *
  * @param url              URL string (same formats as wk_render_pdf).
- * @param viewport_width   Viewport width in pixels (0 = default 1280).
- * @param viewport_height  Viewport height in pixels (0 = default 960).
+ * @param viewport_width   Width of the picture in CSS pixels, above 0.
+ * @param viewport_height  Height of the picture in CSS pixels; 0 takes the
+ *                         whole page.
+ * @param smart_width      Widen the picture when the page does not fit.
  * @param js_delay_ms      Milliseconds to wait after page load.
  * @param enable_javascript  0 keeps the page from running scripts.
  * @param out_data         On success, receives malloc'd PNG bytes.
@@ -79,6 +105,7 @@ int wk_render_pdf(const char *url,
 int wk_render_png(const char *url,
                   int viewport_width,
                   int viewport_height,
+                  int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
                   unsigned char **out_data,

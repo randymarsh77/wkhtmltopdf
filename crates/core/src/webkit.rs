@@ -49,6 +49,7 @@ mod ffi {
             url: *const c_char,
             viewport_width: c_int,
             viewport_height: c_int,
+            smart_width: c_int,
             js_delay_ms: c_int,
             enable_javascript: c_int,
             out_data: *mut *mut c_uchar,
@@ -201,12 +202,14 @@ pub fn webkit_print_to_pdf(
 // WebkitRenderer — Renderer trait implementation (screenshots → PNG)
 // ---------------------------------------------------------------------------
 
-/// A [`Renderer`] that produces PNG screenshots via the native WebKit engine.
+/// A [`Renderer`] that takes PNG pictures with the native WebKit engine.
 pub struct WebkitRenderer {
-    /// Viewport width in pixels (0 = default 1280).
+    /// Width of a picture in CSS pixels.
     pub viewport_width: i32,
-    /// Viewport height in pixels (0 = default 960).
+    /// Height of a picture in CSS pixels; 0 takes the whole page.
     pub viewport_height: i32,
+    /// Widen a picture when the page does not fit in `viewport_width`.
+    pub smart_width: bool,
     /// Milliseconds to wait after page load for JavaScript to settle.
     pub js_delay: u32,
     /// Whether the page may run JavaScript.
@@ -216,8 +219,9 @@ pub struct WebkitRenderer {
 impl WebkitRenderer {
     pub fn new() -> Self {
         Self {
-            viewport_width: 1280,
-            viewport_height: 960,
+            viewport_width: 1024,
+            viewport_height: 0,
+            smart_width: true,
             js_delay: 200,
             enable_javascript: true,
         }
@@ -250,6 +254,7 @@ impl Renderer for WebkitRenderer {
                 c_url.as_ptr(),
                 self.viewport_width as c_int,
                 self.viewport_height as c_int,
+                self.smart_width as c_int,
                 self.js_delay as c_int,
                 self.enable_javascript as c_int,
                 &mut data,

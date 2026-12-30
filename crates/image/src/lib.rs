@@ -6,9 +6,8 @@
 //!
 //! HTML content is fetched from the [`ImageGlobal`]'s `page` field and
 //! rendered to an image via the headless browser backend.  The raw PNG output
-//! is then optionally cropped, resized to `screen_width`, and re-encoded to
-//! the requested format (PNG, JPG/JPEG, BMP, or SVG) with the configured
-//! quality.
+//! is then optionally cropped, and re-encoded to the requested format (PNG,
+//! JPG/JPEG, BMP, or SVG) with the configured quality.
 
 use std::io::Cursor;
 
@@ -81,10 +80,10 @@ impl Converter for ImageConverter {
     /// Render the HTML page and return the raw image bytes.
     ///
     /// The pipeline is:
-    /// 1. Render the page to a PNG via the headless browser backend.
+    /// 1. Lay the page out at `screen_width` and take a PNG picture of all of
+    ///    it, or of `screen_height`, via the headless browser backend.
     /// 2. Decode the PNG and apply crop settings (if any).
-    /// 3. Resize to `screen_width` if specified.
-    /// 4. Encode to the requested format (PNG, JPEG, BMP, or SVG) with quality.
+    /// 3. Encode to the requested format (PNG, JPEG, BMP, or SVG) with quality.
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
         let page_src = self.settings.page.as_deref().ok_or_else(|| {
             ConvertError::Render(
@@ -97,10 +96,17 @@ impl Converter for ImageConverter {
         refuse_lost_protection(self.engine(), &self.settings.web, &self.settings.load_page)
             .map_err(|e| ConvertError::Render(e.to_string()))?;
         let page = PageSource::open(page_src)?;
+        // The original's defaults: this width, and as high as the page is.
+        let given = |side: Option<i32>| side.filter(|side| *side > 0);
+        let width = given(self.settings.screen_width).unwrap_or(1024);
+        let height = given(self.settings.screen_height).unwrap_or(0);
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
+                renderer.smart_width = self.settings.smart_width;
                 renderer
                     .render(page.input())
                     .map_err(|e| ConvertError::Render(e.to_string()))?
@@ -109,12 +115,9 @@ impl Converter for ImageConverter {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
                 renderer.enable_javascript = self.settings.web.enable_javascript;
-                if let Some(w) = self.settings.screen_width {
-                    renderer.viewport_width = w;
-                }
-                if let Some(h) = self.settings.screen_height {
-                    renderer.viewport_height = h;
-                }
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
+                renderer.smart_width = self.settings.smart_width;
                 renderer
                     .render(page.input())
                     .map_err(|e| ConvertError::Render(e.to_string()))?
@@ -123,10 +126,8 @@ impl Converter for ImageConverter {
                 let mut renderer =
                     HeadlessRenderer::from_settings(&self.settings.web, &self.settings.load_page)
                         .map_err(|e| ConvertError::Render(e.to_string()))?;
-                if let Some(w) = self.settings.screen_width.filter(|w| *w > 0) {
-                    renderer.viewport_width = w;
-                }
-                renderer.viewport_height = self.settings.screen_height.unwrap_or(0);
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
                 renderer.smart_width = self.settings.smart_width;
                 renderer
                     .render(page.input())
@@ -140,14 +141,6 @@ impl Converter for ImageConverter {
         // Apply crop settings when any crop dimension is non-zero.
         let img = apply_crop(img, &self.settings)?;
 
-        // Resize to screen_width if requested, preserving aspect ratio.  The Qt
-        // backend already laid the page out at that width: a picture that is
-        // wider or narrower is so because of smart width or a crop.
-        let img = match self.engine() {
-            RenderBackend::Qt | RenderBackend::Printpdf => img,
-            _ => apply_resize(img, &self.settings),
-        };
-
         // Encode to the target format.
         encode_image(img, &self.settings)
     }
@@ -155,20 +148,13 @@ impl Converter for ImageConverter {
     fn warnings(&self) -> Vec<String> {
         let s = &self.settings;
         let mut given = given_page_options(&s.web, &s.load_page);
-        // Without --disable-smart-width: only Qt widens pictures, and follows it.
         given.extend(given_options([
             ("--cookie-jar", s.load_global.cookie_jar.is_some()),
             ("--dpi", s.dpi.is_some()),
-            ("--height", s.screen_height.is_some_and(|height| height > 0)),
             ("--transparent", s.transparent),
             ("--use-xserver", s.use_graphics),
         ]));
-        let engine = self.engine();
-        let followed: &[&str] = match engine {
-            RenderBackend::Chrome => &[],
-            _ => &["--height"],
-        };
-        ignored_option_warnings(given, &[followed_page_options(engine), followed])
+        ignored_option_warnings(given, &[followed_page_options(self.engine())])
     }
 }
 
@@ -218,19 +204,6 @@ fn apply_crop(img: DynamicImage, settings: &ImageGlobal) -> Result<DynamicImage,
     }
 
     Ok(img.crop_imm(x, y, w, h))
-}
-
-/// Resize the image to `screen_width` (preserving aspect ratio) when set.
-fn apply_resize(img: DynamicImage, settings: &ImageGlobal) -> DynamicImage {
-    if let Some(sw) = settings.screen_width {
-        if sw > 0 {
-            let target_w = sw as u32;
-            if img.width() != target_w {
-                return img.resize(target_w, u32::MAX, image::imageops::FilterType::Lanczos3);
-            }
-        }
-    }
-    img
 }
 
 /// Encode the image to the target format and return the raw bytes.
@@ -373,25 +346,6 @@ mod tests {
         let result = apply_crop(img, &settings).unwrap();
         assert_eq!(result.width(), 90); // 100 - 10
         assert_eq!(result.height(), 100);
-    }
-
-    #[test]
-    fn apply_resize_no_screen_width() {
-        let img = DynamicImage::new_rgb8(100, 200);
-        let settings = ImageGlobal::default();
-        let result = apply_resize(img, &settings);
-        assert_eq!(result.width(), 100);
-    }
-
-    #[test]
-    fn apply_resize_to_screen_width() {
-        let img = DynamicImage::new_rgb8(200, 100);
-        let settings = ImageGlobal {
-            screen_width: Some(100),
-            ..Default::default()
-        };
-        let result = apply_resize(img, &settings);
-        assert_eq!(result.width(), 100);
     }
 
     #[test]

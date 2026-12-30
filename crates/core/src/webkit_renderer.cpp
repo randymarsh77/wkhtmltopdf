@@ -5,6 +5,7 @@
 // either print it to PDF or take a picture of it.
 
 #include "wkhtmltopdf/webkit_renderer.h"
+#include "webkit_render.h" // WK_PAGE_SIZE_SCRIPT
 #include "wkhtmltopdf-core/src/qt_webkit.rs.h"
 
 #include <QApplication>
@@ -24,6 +25,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
+#include <QVariantList>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
@@ -454,9 +456,15 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 
         QSize size = view.size();
         const auto content = [&page] {
-            const QSizeF contents = page.contentsSize();
-            return QSize(static_cast<int>(std::ceil(contents.width())),
-                         static_cast<int>(std::ceil(contents.height())));
+            const QVariantList size =
+                page.evaluate(QStringLiteral(WK_PAGE_SIZE_SCRIPT),
+                              QWebEngineScript::ApplicationWorld)
+                    .toList();
+            if (size.size() != 2) {
+                throw std::runtime_error(
+                    "Qt WebEngine: did not say how large the page is");
+            }
+            return QSize(size[0].toInt(), size[1].toInt());
         };
         resize(view, page, size);
         if (geometry.smart_width && content().width() > size.width()) {
