@@ -135,7 +135,7 @@ backend does not follow is reported on stderr.
 | `--grayscale` | Fully supported |
 | `--copies` | Fully supported |
 | `--page-offset` | Fully supported |
-| Image formats (PNG/JPEG/BMP) | Fully supported |
+| Image formats (PNG/JPEG/BMP) | Fully supported via `--format` or the extension of the output file; JPEG for stdout |
 | SVG output (`wkhtmltoimage`) | Fully supported |
 | Crop / resize (`wkhtmltoimage`) | Fully supported via `--crop-*` flags |
 

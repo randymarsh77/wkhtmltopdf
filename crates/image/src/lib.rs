@@ -6,10 +6,11 @@
 //!
 //! HTML content is fetched from the [`ImageGlobal`]'s `page` field and
 //! rendered to an image via the headless browser backend.  The raw PNG output
-//! is then optionally cropped, and re-encoded to the requested format (PNG,
-//! JPG/JPEG, BMP, or SVG) with the configured quality.
+//! is then optionally cropped, and re-encoded as PNG, JPEG, BMP or SVG: the
+//! requested format, or the one the name of the output file asks for.
 
 use std::io::Cursor;
+use std::path::Path;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
@@ -83,7 +84,7 @@ impl Converter for ImageConverter {
     /// 1. Lay the page out at `screen_width` and take a PNG picture of all of
     ///    it, or of `screen_height`, via the headless browser backend.
     /// 2. Decode the PNG and apply crop settings (if any).
-    /// 3. Encode to the requested format (PNG, JPEG, BMP, or SVG) with quality.
+    /// 3. Encode to the format of the output file.
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
         let page_src = self.settings.page.as_deref().ok_or_else(|| {
             ConvertError::Render(
@@ -95,6 +96,7 @@ impl Converter for ImageConverter {
         // passing through the JavaScript settings from the global config.
         refuse_lost_protection(self.engine(), &self.settings.web, &self.settings.load_page)
             .map_err(|e| ConvertError::Render(e.to_string()))?;
+        let format = OutputFormat::of(&self.settings)?;
         let page = PageSource::open(page_src)?;
         // The original's defaults: this width, and as high as the page is.
         let given = |side: Option<i32>| side.filter(|side| *side > 0);
@@ -141,8 +143,7 @@ impl Converter for ImageConverter {
         // Apply crop settings when any crop dimension is non-zero.
         let img = apply_crop(img, &self.settings)?;
 
-        // Encode to the target format.
-        encode_image(img, &self.settings)
+        encode_image(img, format, self.settings.quality)
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -155,6 +156,61 @@ impl Converter for ImageConverter {
             ("--use-xserver", s.use_graphics),
         ]));
         ignored_option_warnings(given, &[followed_page_options(self.engine())])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output format
+// ---------------------------------------------------------------------------
+
+/// The formats a picture can be written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Png,
+    Jpeg,
+    Bmp,
+    Svg,
+}
+
+impl OutputFormat {
+    fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "bmp" => Some(Self::Bmp),
+            "svg" => Some(Self::Svg),
+            _ => None,
+        }
+    }
+
+    /// The format asked for, or as in the original the one the extension of the
+    /// output file names, and JPEG for stdout.
+    fn of(settings: &ImageGlobal) -> Result<Self, ConvertError> {
+        const KNOWN: &str = "png, jpg, jpeg, bmp or svg";
+        let given = |setting: &Option<String>| setting.clone().filter(|s| !s.is_empty());
+        if let Some(name) = given(&settings.format) {
+            return Self::from_name(&name).ok_or_else(|| {
+                ConvertError::Render(format!("unknown image format '{name}': use {KNOWN}"))
+            });
+        }
+        let Some(output) = given(&settings.output) else {
+            // Callers of the library that want the bytes.  The original has no
+            // format for them and fails.
+            return Ok(Self::Png);
+        };
+        if output == "-" {
+            return Ok(Self::Jpeg);
+        }
+        // Not Path::extension, which finds none in ".png".
+        let name = Path::new(&output).file_name().and_then(|n| n.to_str());
+        name.and_then(|name| name.rsplit_once('.'))
+            .and_then(|(_, extension)| Self::from_name(extension))
+            .ok_or_else(|| {
+                ConvertError::Render(format!(
+                    "no image format for '{output}': end the name with .png, .jpg, .jpeg, \
+                     .bmp or .svg, or give the format"
+                ))
+            })
     }
 }
 
@@ -207,30 +263,30 @@ fn apply_crop(img: DynamicImage, settings: &ImageGlobal) -> Result<DynamicImage,
 }
 
 /// Encode the image to the target format and return the raw bytes.
-fn encode_image(img: DynamicImage, settings: &ImageGlobal) -> Result<Vec<u8>, ConvertError> {
-    let fmt_str = settings
-        .format
-        .as_deref()
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-
+fn encode_image(
+    img: DynamicImage,
+    format: OutputFormat,
+    quality: i32,
+) -> Result<Vec<u8>, ConvertError> {
     let mut buf = Vec::new();
 
-    match fmt_str.as_str() {
-        "jpg" | "jpeg" => {
+    match format {
+        OutputFormat::Jpeg => {
             // Clamp quality to the valid JPEG range (1–100).
-            let quality = settings.quality.clamp(1, 100) as u8;
+            let quality = quality.clamp(1, 100) as u8;
             let mut encoder =
                 image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut buf), quality);
             encoder
                 .encode_image(&img)
                 .map_err(|e| ConvertError::Render(format!("JPEG encoding failed: {e}")))?;
         }
-        "bmp" => {
-            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Bmp)
+        OutputFormat::Bmp => {
+            // Not every reader knows a BMP with an alpha channel.
+            DynamicImage::from(img.into_rgb8())
+                .write_to(&mut Cursor::new(&mut buf), ImageFormat::Bmp)
                 .map_err(|e| ConvertError::Render(format!("BMP encoding failed: {e}")))?;
         }
-        "svg" => {
+        OutputFormat::Svg => {
             // Embed the raster image as a Base64-encoded PNG inside an SVG
             // wrapper so callers that expect an SVG container receive valid XML.
             let png_bytes = encode_png(&img)?;
@@ -241,10 +297,7 @@ fn encode_image(img: DynamicImage, settings: &ImageGlobal) -> Result<Vec<u8>, Co
             );
             buf = svg.into_bytes();
         }
-        // Default: PNG
-        _ => {
-            buf = encode_png(&img)?;
-        }
+        OutputFormat::Png => buf = encode_png(&img)?,
     }
 
     Ok(buf)
@@ -348,50 +401,57 @@ mod tests {
         assert_eq!(result.height(), 100);
     }
 
-    #[test]
-    fn encode_image_png_default() {
-        let img = DynamicImage::new_rgb8(4, 4);
-        let settings = ImageGlobal::default(); // format = None → png
-        let bytes = encode_image(img, &settings).unwrap();
-        // PNG files start with the PNG magic bytes.
-        assert!(bytes.starts_with(b"\x89PNG"));
+    fn format_of(format: Option<&str>, output: Option<&str>) -> Result<OutputFormat, String> {
+        let settings = ImageGlobal {
+            format: format.map(Into::into),
+            output: output.map(Into::into),
+            ..Default::default()
+        };
+        OutputFormat::of(&settings).map_err(|e| e.to_string())
     }
 
     #[test]
-    fn encode_image_jpeg() {
-        let img = DynamicImage::new_rgb8(4, 4);
-        let settings = ImageGlobal {
-            format: Some("jpg".into()),
-            ..Default::default()
-        };
-        let bytes = encode_image(img, &settings).unwrap();
-        // JPEG files start with 0xFF 0xD8.
-        assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+    fn the_output_file_names_the_format() {
+        for (output, format) in [
+            ("a.png", OutputFormat::Png),
+            ("a.jpg", OutputFormat::Jpeg),
+            ("a.b/c.png.JPEG", OutputFormat::Jpeg),
+            ("a.bmp", OutputFormat::Bmp),
+            ("a.svg", OutputFormat::Svg),
+            (".svg", OutputFormat::Svg),
+            ("-", OutputFormat::Jpeg),
+        ] {
+            assert_eq!(format_of(None, Some(output)), Ok(format), "{output}");
+            assert_eq!(format_of(Some(""), Some(output)), Ok(format), "{output}");
+        }
+        for output in ["a", "a.", "a.gif", "a.png/b", "png"] {
+            let error = format_of(None, Some(output)).unwrap_err();
+            assert!(error.contains(&format!("'{output}'")), "{error}");
+        }
+        assert_eq!(format_of(None, None), Ok(OutputFormat::Png));
     }
 
     #[test]
-    fn encode_image_bmp() {
-        let img = DynamicImage::new_rgb8(4, 4);
-        let settings = ImageGlobal {
-            format: Some("bmp".into()),
-            ..Default::default()
-        };
-        let bytes = encode_image(img, &settings).unwrap();
-        // BMP files start with 'BM'.
-        assert_eq!(&bytes[..2], b"BM");
+    fn the_format_asked_for_wins_over_the_name() {
+        for output in [None, Some("-"), Some("a"), Some("a.png")] {
+            assert_eq!(format_of(Some("BMP"), output), Ok(OutputFormat::Bmp));
+            let error = format_of(Some("gif"), output).unwrap_err();
+            assert!(error.contains("'gif'"), "{error}");
+        }
     }
 
     #[test]
-    fn encode_image_svg_contains_xml() {
-        let img = DynamicImage::new_rgb8(4, 4);
-        let settings = ImageGlobal {
-            format: Some("svg".into()),
-            ..Default::default()
-        };
-        let bytes = encode_image(img, &settings).unwrap();
-        let s = String::from_utf8(bytes).unwrap();
-        assert!(s.contains("<svg"));
-        assert!(s.contains("data:image/png;base64,"));
+    fn pictures_are_encoded() {
+        // As WebKitGTK gives them: with an alpha channel.
+        let encode = |format| encode_image(DynamicImage::new_rgba8(4, 4), format, 94).unwrap();
+        assert!(encode(OutputFormat::Png).starts_with(b"\x89PNG"));
+        assert!(encode(OutputFormat::Jpeg).starts_with(b"\xff\xd8"));
+        let bmp = encode(OutputFormat::Bmp);
+        assert!(bmp.starts_with(b"BM"));
+        assert_eq!(bmp[28], 24, "bits per pixel");
+        let svg = String::from_utf8(encode(OutputFormat::Svg)).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("data:image/png;base64,"));
     }
 
     #[test]

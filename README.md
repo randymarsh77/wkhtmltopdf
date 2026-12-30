@@ -170,8 +170,12 @@ wkhtmltopdf --toc --toc-depth 3 page.html output.pdf
 # Capture a page as PNG
 wkhtmltoimage https://example.com screenshot.png
 
-# Specify format and dimensions
-wkhtmltoimage --format jpg --width 1280 page.html screenshot.jpg
+# Capture a page as JPEG, laid out for a width of 1280 px.  The extension of the
+# output file names the format: .png, .jpg, .jpeg, .bmp or .svg.
+wkhtmltoimage --width 1280 page.html screenshot.jpg
+
+# Name the format, for example to write a PNG to stdout, which gets a JPEG otherwise
+wkhtmltoimage --format png page.html - > screenshot.png
 
 # Crop a region
 wkhtmltoimage --crop-x 10 --crop-y 10 --crop-w 800 --crop-h 600 page.html out.png

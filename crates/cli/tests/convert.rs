@@ -901,6 +901,75 @@ fn a_picture_goes_from_stdin_to_stdout() {
 }
 
 #[test]
+fn the_output_file_names_the_format_of_a_picture() {
+    use image::ImageFormat::{Bmp, Jpeg, Png};
+    let binary = env!("CARGO_BIN_EXE_wkhtmltoimage");
+    // The bottom has no colour of its own, which is white in every format.
+    let body = "<div style='height:200px;background:#f00'></div><div style='height:200px'></div>";
+    let check = |picture: &[u8], format, what: &str| {
+        assert_eq!(image::guess_format(picture).ok(), Some(format), "{what}");
+        let picture = image::load_from_memory(picture).expect("an image");
+        let picture = picture.to_rgb8();
+        for (y, expected) in [(100, [255, 0, 0]), (300, [255, 255, 255])] {
+            let colour = picture.get_pixel(100, y);
+            assert!(is_near(colour, expected), "{what}: {colour:?}");
+        }
+    };
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", body);
+        let args = ["--backend", &backend];
+        for (name, format) in [
+            ("out.png", Png),
+            ("out.jpg", Jpeg),
+            ("OUT.JPEG", Jpeg),
+            ("out.bmp", Bmp),
+        ] {
+            let out = pages.output(name);
+            succeed(binary, &args, &[&page, &out]);
+            let picture = std::fs::read(&out).expect("read it");
+            check(&picture, format, &format!("{backend} {name}"));
+        }
+
+        let out = pages.output("out.svg");
+        succeed(binary, &args, &[&page, &out]);
+        let svg = std::fs::read_to_string(&out).expect("text");
+        assert!(svg.contains("<svg "), "{backend}");
+
+        // The option wins over the name.
+        let out = pages.output("named.png");
+        succeed(
+            binary,
+            &[&args[..], &["-f", "jpg"]].concat(),
+            &[&page, &out],
+        );
+        let picture = std::fs::read(&out).expect("read it");
+        check(&picture, Jpeg, &backend);
+
+        let (output, picture) = pipe(binary, &[&args[..], &["-", "-"]].concat(), body);
+        assert!(output.status.success(), "{backend}");
+        check(&picture, Jpeg, &format!("{backend} stdout"));
+    }
+}
+
+#[test]
+fn an_unknown_format_of_a_picture_is_an_error() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello</p>");
+        for name in ["out", "out.gif"] {
+            let out = pages.output(name);
+            let binary = env!("CARGO_BIN_EXE_wkhtmltoimage");
+            let output = run(binary, &["--backend", &backend], &[&page, &out]);
+            assert_eq!(output.status.code(), Some(1), "{backend} {name}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("image format"), "{backend}: {stderr}");
+            assert!(!out.exists(), "{backend} {name}");
+        }
+    }
+}
+
+#[test]
 fn nothing_is_on_stdout_after_an_error() {
     let missing = "missing-directory/missing.html";
     let mut backends = backends();
