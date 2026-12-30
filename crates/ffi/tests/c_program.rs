@@ -218,7 +218,10 @@ fn html_given_as_data_is_converted() {
         let files = Files::new();
         let (page, output) = (files.path("page.html"), files.path("output"));
         // As in the original, the data wins over the page.
-        let settings = [("backend", backend.as_str()), ("page", "missing.html")];
+        let settings = [
+            ("backend", backend.as_str()),
+            ("object.page", "missing.html"),
+        ];
         assert_converted(&run("pdf", &page, &output, &settings), &backend);
         assert_is_the_page_as_pdf(&files.read("output"), &backend);
     }
@@ -237,7 +240,11 @@ fn the_document_is_written_to_out() {
     for backend in backends() {
         let files = Files::new();
         let (page, out) = (files.name("page.html"), files.name("out.pdf"));
-        let settings = [("backend", &*backend), ("page", &*page), ("out", &*out)];
+        let settings = [
+            ("backend", &*backend),
+            ("object.page", &*page),
+            ("out", &*out),
+        ];
         let output = run("pdf", none, &files.path("output"), &settings);
         assert_converted(&output, &backend);
         assert_is_the_page_as_pdf(&files.read("out.pdf"), &backend);
@@ -321,5 +328,112 @@ fn a_file_that_cannot_be_written_is_an_error() {
         assert!(stderr.contains("Error: "), "{backend}: {stderr}");
         assert!(stderr.contains(&out), "{backend}: {stderr}");
         assert!(files.read("output").is_empty(), "{backend}");
+    }
+}
+
+/// A page of `body` as the program converts it.
+fn pdf_of(backend: &str, body: &str, settings: &[(&str, &str)]) -> Document {
+    let files = Files::new();
+    let page = files.path("body.html");
+    let html = format!("<html><head></head><body style=\"margin:0\">{body}</body></html>");
+    std::fs::write(&page, html).expect("write page");
+    let settings = [&[("backend", backend)], settings].concat();
+    let output = run("pdf", &page, &files.path("output"), &settings);
+    assert_converted(&output, backend);
+    Document::load_mem(&files.read("output")).expect("a PDF")
+}
+
+fn title(document: &Document) -> String {
+    let info = document.trailer.get(b"Info").expect("Info");
+    let info = document.dereference(info).expect("Info").1;
+    let title = info.as_dict().and_then(|info| info.get(b"Title"));
+    title.and_then(lopdf::decode_text_string).expect("Title")
+}
+
+#[test]
+fn names_of_the_original_are_followed() {
+    for backend in backends() {
+        let settings = [
+            ("documentTitle", "Prüfung"),
+            ("orientation", "landscape"),
+            ("resolution", "high"),
+        ];
+        let document = pdf_of(&backend, "<p>Hello</p>", &settings);
+        assert_eq!(title(&document), "Prüfung", "{backend}");
+    }
+    for backend in browsers() {
+        let body = "<style>@media print { #s { display: none } }\
+                    @media screen { #p { display: none } }</style>\
+                    <p id=\"s\">Screen</p><p id=\"p\">Print</p>";
+        for (settings, expected) in [
+            (&[][..], "Screen"),
+            (&[("object.web.printMediaType", "true")], "Print"),
+        ] {
+            let document = pdf_of(&backend, body, settings);
+            let text = document.extract_text(&[1]).expect("page text");
+            assert_eq!(text.trim(), expected, "{backend}");
+        }
+    }
+}
+
+#[test]
+fn margins_are_those_of_the_original_by_default() {
+    // This fits on A4 without margins, and not between those of 10 mm.
+    let body = "<div style=\"height:270mm\">Hello</div><div style=\"height:15mm\">End</div>";
+    for backend in browsers() {
+        let pages = |settings: &[_]| pdf_of(&backend, body, settings).get_pages().len();
+        assert_eq!(pages(&[]), 2, "{backend}");
+        let tight = [("margin.top", "0"), ("margin.bottom", "0mm")];
+        // webkit on macOS prints too large for this: see #105.
+        if !(backend == "webkit" && cfg!(target_os = "macos")) {
+            assert_eq!(pages(&tight), 1, "{backend}");
+        }
+    }
+}
+
+#[test]
+fn settings_without_effect_are_warnings() {
+    let mut runs = Vec::new();
+    for backend in backends() {
+        runs.push(("pdf", "load.cookieJar", "object.load.cacheDir", backend));
+    }
+    for backend in browsers() {
+        runs.push((
+            "image",
+            "loadGlobal.cookieJar",
+            "loadPage.cacheDir",
+            backend,
+        ));
+    }
+    for (kind, cookie_jar, cache_dir, backend) in runs {
+        let files = Files::new();
+        let warnings = |settings: &[(&str, &str)]| {
+            let common = [
+                ("backend", &*backend),
+                (cookie_jar, "jar"),
+                (cache_dir, "dir"),
+            ];
+            let settings = [&common, settings].concat();
+            let page = files.path("page.html");
+            let output = run(kind, &page, &files.path("output"), &settings);
+            assert_converted(&output, &backend);
+            let stderr = String::from_utf8(output.stderr).expect("UTF-8");
+            let warnings = stderr.lines().filter(|line| line.starts_with("Warning: "));
+            warnings.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let expected = ["--cache-dir", "--cookie-jar"]
+            .map(|option| format!("Warning: {option} has no effect with this backend"));
+        assert_eq!(warnings(&[]), expected, "{kind} {backend}");
+        assert_eq!(
+            warnings(&[("logLevel", "warn")]),
+            expected,
+            "{kind} {backend}"
+        );
+        for silent in [("quiet", "true"), ("logLevel", "error")] {
+            assert!(
+                warnings(&[silent]).is_empty(),
+                "{kind} {backend} {silent:?}"
+            );
+        }
     }
 }

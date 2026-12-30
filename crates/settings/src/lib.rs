@@ -6,18 +6,21 @@
 
 use serde::{Deserialize, Serialize};
 
+mod text;
+
 // ---------------------------------------------------------------------------
 // Enumerations
 // ---------------------------------------------------------------------------
 
-/// Logging verbosity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Logging verbosity level, from quiet to verbose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub enum LogLevel {
+    None,
+    Error,
     #[default]
     Warn,
     Info,
-    Error,
-    None,
+    Debug,
 }
 
 /// Rendering backend selection.
@@ -36,25 +39,6 @@ pub enum RenderBackend {
     Chrome,
     /// Use the native WebKit engine (JavaScriptCore + WebKit).
     Webkit,
-}
-
-impl RenderBackend {
-    /// The name that chooses this backend, as in `--backend chrome`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Printpdf => "printpdf",
-            Self::Qt => "qt",
-            Self::Chrome => "chrome",
-            Self::Webkit => "webkit",
-        }
-    }
-
-    /// The backend that has this name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Printpdf, Self::Qt, Self::Chrome, Self::Webkit]
-            .into_iter()
-            .find(|backend| backend.name() == name)
-    }
 }
 
 /// Page orientation.
@@ -77,6 +61,7 @@ pub enum ColorMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PrintResolution {
     ScreenResolution,
+    PrinterResolution,
     #[default]
     HighResolution,
 }
@@ -120,9 +105,16 @@ pub enum PageSize {
     B8,
     B9,
     B10,
+    /// An envelope of 163 × 229 mm.
+    C5E,
+    /// The US envelope number 10.
+    Comm10E,
+    /// An envelope of 110 × 220 mm.
+    DLE,
     Letter,
     Legal,
     Executive,
+    Folio,
     Tabloid,
     Ledger,
     Custom,
@@ -294,6 +286,14 @@ pub struct LoadPage {
     pub print_media_type: bool,
     /// Local directory to use as a browser disk cache.
     pub cache_dir: Option<String>,
+    /// SVG file to draw unchecked checkboxes with.
+    pub checkbox_svg: Option<String>,
+    /// SVG file to draw checked checkboxes with.
+    pub checkbox_checked_svg: Option<String>,
+    /// SVG file to draw unchecked radio buttons with.
+    pub radiobutton_svg: Option<String>,
+    /// SVG file to draw checked radio buttons with.
+    pub radiobutton_checked_svg: Option<String>,
     /// Verify the server's SSL certificate chain.
     pub ssl_verify_peer: bool,
     /// Verify that the server's SSL certificate matches its hostname.
@@ -327,6 +327,10 @@ impl Default for LoadPage {
             proxy_hostname_lookup: false,
             print_media_type: false,
             cache_dir: None,
+            checkbox_svg: None,
+            checkbox_checked_svg: None,
+            radiobutton_svg: None,
+            radiobutton_checked_svg: None,
             ssl_verify_peer: true,
             ssl_verify_host: true,
         }
@@ -344,6 +348,22 @@ pub struct Margin {
     pub right: UnitReal,
     pub bottom: UnitReal,
     pub left: UnitReal,
+}
+
+impl Margin {
+    /// The same margin on all sides, in millimetres.
+    pub fn all(value: f64) -> Self {
+        let side = UnitReal {
+            value,
+            unit: Unit::Millimeter,
+        };
+        Self {
+            top: side.clone(),
+            right: side.clone(),
+            bottom: side.clone(),
+            left: side,
+        }
+    }
 }
 
 /// Page size settings.
@@ -504,7 +524,7 @@ impl Default for PdfGlobal {
             subject: None,
             pdf_a_conformance: PdfAConformance::default(),
             use_compression: true,
-            margin: Margin::default(),
+            margin: Margin::all(10.0),
             viewport_size: None,
             image_dpi: 600,
             image_quality: 94,

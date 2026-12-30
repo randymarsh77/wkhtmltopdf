@@ -5,8 +5,8 @@
  *
  * HTML is a file whose content is given as data, or "" for none.  What
  * wkhtmlto*_get_output has goes to the file OUTPUT.  The other arguments are
- * settings; "page" is one of the object, the others are global.  The program
- * ends with 0 when the conversion returns 1.
+ * settings; those that begin with "object." are of the object, the others are
+ * global.  The program ends with 0 when the conversion returns 1.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,9 +26,19 @@ static void image_error(wkhtmltoimage_converter *c, const char *message) {
 	fprintf(stderr, "Error: %s\n", message);
 }
 
+static void pdf_warning(wkhtmltopdf_converter *c, const char *message) {
+	(void)c;
+	fprintf(stderr, "Warning: %s\n", message);
+}
+
 static void pdf_finished(wkhtmltopdf_converter *c, const int ok) {
 	(void)c;
 	finished = ok;
+}
+
+static void image_warning(wkhtmltoimage_converter *c, const char *message) {
+	(void)c;
+	fprintf(stderr, "Warning: %s\n", message);
 }
 
 static void image_finished(wkhtmltoimage_converter *c, const int ok) {
@@ -80,13 +90,14 @@ static int convert_pdf(const char *html, const char *output, char **settings) {
 	object = wkhtmltopdf_create_object_settings();
 	for (; *settings; ++settings) {
 		char *value = split(*settings);
-		if (strcmp(*settings, "page") == 0)
-			check(wkhtmltopdf_set_object_setting(object, *settings, value), *settings);
+		if (strncmp(*settings, "object.", 7) == 0)
+			check(wkhtmltopdf_set_object_setting(object, *settings + 7, value), *settings);
 		else
 			check(wkhtmltopdf_set_global_setting(global, *settings, value), *settings);
 	}
 	c = wkhtmltopdf_create_converter(global);
 	wkhtmltopdf_set_error_callback(c, pdf_error);
+	wkhtmltopdf_set_warning_callback(c, pdf_warning);
 	wkhtmltopdf_set_finished_callback(c, pdf_finished);
 	wkhtmltopdf_add_object(c, object, html);
 	ok = wkhtmltopdf_convert(c);
@@ -112,6 +123,7 @@ static int convert_image(const char *html, const char *output, char **settings) 
 	}
 	c = wkhtmltoimage_create_converter(global, html);
 	wkhtmltoimage_set_error_callback(c, image_error);
+	wkhtmltoimage_set_warning_callback(c, image_warning);
 	wkhtmltoimage_set_finished_callback(c, image_finished);
 	ok = wkhtmltoimage_convert(c);
 	size = wkhtmltoimage_get_output(c, &data);

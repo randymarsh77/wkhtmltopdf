@@ -372,9 +372,34 @@ fn paper_options_are_followed() {
         let print = |args: &[&str]| page_pdf(&backend, args, "<p>Hello</p>");
         assert_page_size(&print(&[]), A4);
         assert_page_size(&print(&["--orientation", "Landscape"]), (A4.1, A4.0));
+        // In any case, as the original takes it.
+        assert_page_size(&print(&["-O", "landscape"]), (A4.1, A4.0));
         assert_page_size(&print(&["--page-size", "Letter"]), (612.0, 792.0));
+        assert_page_size(&print(&["--page-size", "folio"]), (595.3, 935.4));
+        assert_page_size(&print(&["--page-size", "Ledger"]), (1224.0, 792.0));
         let custom = ["--page-width", "100mm", "--page-height", "50mm"];
         assert_page_size(&print(&custom), (283.5, 141.7));
+    }
+}
+
+#[test]
+fn values_that_cannot_be_read_are_errors() {
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Hello</p>");
+    let out = pages.output("out.pdf");
+    for (option, value) in [
+        ("--page-size", "A44"),
+        ("--page-width", "wide"),
+        ("--margin-top", "10 parsecs"),
+        ("--orientation", "sideways"),
+        ("--proxy", "proxy:port"),
+    ] {
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let output = run(binary, &[option, value], &[&page, &out]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{option} {value}");
+        assert!(stderr.contains(option), "{stderr}");
+        assert!(!out.exists(), "{option} {value}");
     }
 }
 

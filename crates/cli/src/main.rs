@@ -1,4 +1,5 @@
 use clap::Parser;
+use wkhtmltopdf_settings::{LogLevel, Orientation, PageSize, Proxy, UnitReal};
 
 /// Builds with Qt WebEngine use it unless told otherwise.
 const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
@@ -63,9 +64,9 @@ pub struct Cli {
     #[arg(long, value_name = "integer")]
     pub image_quality: Option<i32>,
 
-    /// Set log level to: none, error, warn, or info [default: warn].
-    #[arg(long, value_name = "level", value_parser = ["none", "error", "warn", "info"])]
-    pub log_level: Option<String>,
+    /// Set log level to: none, error, warn, info or debug [default: warn].
+    #[arg(long, value_name = "level")]
+    pub log_level: Option<LogLevel>,
 
     /// Generates lower quality pdf/ps. Useful to shrink the result document space.
     #[arg(long, short = 'l')]
@@ -73,35 +74,35 @@ pub struct Cli {
 
     /// Set the bottom page margin [default: 10mm].
     #[arg(long, short = 'B', value_name = "unitreal")]
-    pub margin_bottom: Option<String>,
+    pub margin_bottom: Option<UnitReal>,
 
     /// Set the left page margin [default: 10mm].
     #[arg(long, short = 'L', value_name = "unitreal")]
-    pub margin_left: Option<String>,
+    pub margin_left: Option<UnitReal>,
 
     /// Set the right page margin [default: 10mm].
     #[arg(long, short = 'R', value_name = "unitreal")]
-    pub margin_right: Option<String>,
+    pub margin_right: Option<UnitReal>,
 
     /// Set the top page margin [default: 10mm].
     #[arg(long, short = 'T', value_name = "unitreal")]
-    pub margin_top: Option<String>,
+    pub margin_top: Option<UnitReal>,
 
     /// Set orientation to Landscape or Portrait (default Portrait).
-    #[arg(long, short = 'O', value_name = "orientation", value_parser = ["Landscape", "Portrait"])]
-    pub orientation: Option<String>,
+    #[arg(long, short = 'O', value_name = "orientation")]
+    pub orientation: Option<Orientation>,
 
     /// Page height.
     #[arg(long, value_name = "unitreal")]
-    pub page_height: Option<String>,
+    pub page_height: Option<UnitReal>,
 
     /// Set paper size to: A4, Letter, etc. [default: A4].
     #[arg(long, short = 's', value_name = "size")]
-    pub page_size: Option<String>,
+    pub page_size: Option<PageSize>,
 
     /// Page width.
     #[arg(long, value_name = "unitreal")]
-    pub page_width: Option<String>,
+    pub page_width: Option<UnitReal>,
 
     /// Do not use lossless compression on pdf objects.
     #[arg(long = "no-pdf-compression")]
@@ -332,7 +333,7 @@ pub struct Cli {
 
     /// Use a proxy.
     #[arg(long, value_name = "proxy")]
-    pub proxy: Option<String>,
+    pub proxy: Option<Proxy>,
 
     /// Do lookups for hostnames through the proxy.
     #[arg(long, overrides_with = "no_proxy_hostname_lookup")]
@@ -607,10 +608,7 @@ fn main() {
 
     // Run the conversion.
     use wkhtmltopdf_core::Converter;
-    let shows_warnings = matches!(
-        converter.global().log_level,
-        wkhtmltopdf_settings::LogLevel::Warn | wkhtmltopdf_settings::LogLevel::Info
-    );
+    let shows_warnings = converter.global().log_level >= LogLevel::Warn;
     let show = |warnings: Vec<String>| {
         for warning in warnings.iter().filter(|_| shows_warnings) {
             eprintln!("Warning: {warning}");
@@ -635,30 +633,20 @@ fn main() {
 
 /// Build [`wkhtmltopdf_settings::PdfGlobal`] from the parsed CLI arguments.
 fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
-    use wkhtmltopdf_settings::{
-        ColorMode, LogLevel, Margin, Orientation, PdfGlobal, PrintResolution, Unit, UnitReal,
-    };
+    use wkhtmltopdf_settings::{ColorMode, PdfGlobal, PrintResolution};
 
     let mut g = PdfGlobal::default();
 
     // Paper size / dimensions
-    if let Some(ref s) = cli.page_size {
-        g.size.page_size = parse_page_size(s);
+    if let Some(size) = cli.page_size {
+        g.size.page_size = size;
     }
-    if let Some(ref w) = cli.page_width {
-        g.size.width = Some(parse_unit_real(w));
-    }
-    if let Some(ref h) = cli.page_height {
-        g.size.height = Some(parse_unit_real(h));
-    }
+    g.size.width = cli.page_width.clone();
+    g.size.height = cli.page_height.clone();
 
     // Orientation
-    if let Some(ref o) = cli.orientation {
-        g.orientation = if o.eq_ignore_ascii_case("landscape") {
-            Orientation::Landscape
-        } else {
-            Orientation::Portrait
-        };
+    if let Some(orientation) = cli.orientation {
+        g.orientation = orientation;
     }
 
     // Color mode
@@ -696,42 +684,21 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     // Log level
     if cli.quiet {
         g.log_level = LogLevel::None;
-    } else if let Some(ref l) = cli.log_level {
-        g.log_level = match l.as_str() {
-            "none" => LogLevel::None,
-            "error" => LogLevel::Error,
-            "info" => LogLevel::Info,
-            _ => LogLevel::Warn,
-        };
+    } else if let Some(level) = cli.log_level {
+        g.log_level = level;
     }
 
-    // Margins  (default 10 mm each side)
-    let default_margin = || UnitReal {
-        value: 10.0,
-        unit: Unit::Millimeter,
-    };
-    g.margin = Margin {
-        top: cli
-            .margin_top
-            .as_deref()
-            .map(parse_unit_real)
-            .unwrap_or_else(default_margin),
-        bottom: cli
-            .margin_bottom
-            .as_deref()
-            .map(parse_unit_real)
-            .unwrap_or_else(default_margin),
-        left: cli
-            .margin_left
-            .as_deref()
-            .map(parse_unit_real)
-            .unwrap_or_else(default_margin),
-        right: cli
-            .margin_right
-            .as_deref()
-            .map(parse_unit_real)
-            .unwrap_or_else(default_margin),
-    };
+    // Margins
+    for (side, given) in [
+        (&mut g.margin.top, &cli.margin_top),
+        (&mut g.margin.right, &cli.margin_right),
+        (&mut g.margin.bottom, &cli.margin_bottom),
+        (&mut g.margin.left, &cli.margin_left),
+    ] {
+        if let Some(given) = given {
+            *side = given.clone();
+        }
+    }
 
     // Compression
     if cli.no_pdf_compression {
@@ -898,8 +865,8 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
         obj.load.repeat_custom_headers = true;
     }
     // Proxy
-    if let Some(ref proxy_str) = cli.proxy {
-        obj.load.proxy = parse_proxy_url(proxy_str);
+    if let Some(proxy) = &cli.proxy {
+        obj.load.proxy = proxy.clone();
     }
     // SSL verification
     if cli.no_ssl_verify_peer {
@@ -1090,135 +1057,6 @@ fn collect_pairs(items: &[String], flag: &str) -> Vec<(String, String)> {
     pairs
 }
 
-/// Parse a `unitreal` string such as `"10mm"`, `"1.5in"`, `"72pt"` into a
-/// [`wkhtmltopdf_settings::UnitReal`].  Falls back to millimetres when no unit suffix is recognised.
-fn parse_unit_real(s: &str) -> wkhtmltopdf_settings::UnitReal {
-    use wkhtmltopdf_settings::{Unit, UnitReal};
-    let s = s.trim();
-    let suffixes: &[(&str, Unit)] = &[
-        ("mm", Unit::Millimeter),
-        ("cm", Unit::Centimeter),
-        ("in", Unit::Inch),
-        ("pt", Unit::Point),
-        ("pc", Unit::Pica),
-        ("px", Unit::Pixel),
-    ];
-    for (suffix, unit) in suffixes {
-        if let Some(num) = s.strip_suffix(suffix) {
-            if let Ok(v) = num.trim().parse::<f64>() {
-                return UnitReal {
-                    value: v,
-                    unit: *unit,
-                };
-            }
-        }
-    }
-    // No unit suffix — try plain number (assume mm).
-    let v = s.parse::<f64>().unwrap_or(0.0);
-    UnitReal {
-        value: v,
-        unit: Unit::Millimeter,
-    }
-}
-
-/// Parse a proxy URL string (e.g., `"http://user:pass@host:8080"` or
-/// `"socks5://host:1080"`) into a [`wkhtmltopdf_settings::Proxy`] settings struct.
-fn parse_proxy_url(url: &str) -> wkhtmltopdf_settings::Proxy {
-    use wkhtmltopdf_settings::{Proxy, ProxyType};
-    if url == "none" {
-        return Proxy::default();
-    }
-    let (proxy_type, rest) = if let Some(r) = url.strip_prefix("socks5://") {
-        (ProxyType::Socks5, r)
-    } else if let Some(r) = url.strip_prefix("https://") {
-        (ProxyType::Http, r)
-    } else {
-        (ProxyType::Http, url.strip_prefix("http://").unwrap_or(url))
-    };
-
-    // Split optional "user:pass@" auth part from "host:port".
-    let (auth_str, host_str) = if let Some(at_pos) = rest.rfind('@') {
-        (&rest[..at_pos], &rest[at_pos + 1..])
-    } else {
-        ("", rest)
-    };
-
-    let (username, password) = if !auth_str.is_empty() {
-        if let Some(colon) = auth_str.find(':') {
-            (
-                Some(auth_str[..colon].to_string()),
-                Some(auth_str[colon + 1..].to_string()),
-            )
-        } else {
-            (Some(auth_str.to_string()), None)
-        }
-    } else {
-        (None, None)
-    };
-
-    // Split host and port.  IPv6 addresses are enclosed in brackets
-    // (e.g., "[::1]:8080"), so we strip the brackets first.
-    let (host, port) = if host_str.starts_with('[') {
-        // IPv6 — find the closing bracket.
-        if let Some(close) = host_str.find(']') {
-            let ipv6_host = &host_str[1..close];
-            let port = host_str[close + 1..]
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok());
-            (Some(ipv6_host.to_string()), port)
-        } else {
-            (Some(host_str.to_string()), None)
-        }
-    } else if let Some(colon) = host_str.rfind(':') {
-        let port = host_str[colon + 1..].parse::<u16>().ok();
-        (Some(host_str[..colon].to_string()), port)
-    } else {
-        (Some(host_str.to_string()), None)
-    };
-
-    Proxy {
-        proxy_type,
-        host,
-        port,
-        username,
-        password,
-    }
-}
-
-/// Map a page-size string (case-insensitive) to [`wkhtmltopdf_settings::PageSize`].
-fn parse_page_size(s: &str) -> wkhtmltopdf_settings::PageSize {
-    use wkhtmltopdf_settings::PageSize;
-    match s.to_ascii_uppercase().as_str() {
-        "A0" => PageSize::A0,
-        "A1" => PageSize::A1,
-        "A2" => PageSize::A2,
-        "A3" => PageSize::A3,
-        "A4" => PageSize::A4,
-        "A5" => PageSize::A5,
-        "A6" => PageSize::A6,
-        "A7" => PageSize::A7,
-        "A8" => PageSize::A8,
-        "A9" => PageSize::A9,
-        "B0" => PageSize::B0,
-        "B1" => PageSize::B1,
-        "B2" => PageSize::B2,
-        "B3" => PageSize::B3,
-        "B4" => PageSize::B4,
-        "B5" => PageSize::B5,
-        "B6" => PageSize::B6,
-        "B7" => PageSize::B7,
-        "B8" => PageSize::B8,
-        "B9" => PageSize::B9,
-        "B10" => PageSize::B10,
-        "LETTER" => PageSize::Letter,
-        "LEGAL" => PageSize::Legal,
-        "EXECUTIVE" => PageSize::Executive,
-        "TABLOID" => PageSize::Tabloid,
-        "LEDGER" => PageSize::Ledger,
-        _ => PageSize::Custom,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1262,19 +1100,19 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(cli.orientation.as_deref(), Some("Landscape"));
+        assert_eq!(cli.orientation, Some(Orientation::Landscape));
     }
 
     #[test]
     fn page_size_letter() {
         let cli = parse(&["wkhtmltopdf", "-s", "Letter", "in.html", "out.pdf"]);
-        assert_eq!(cli.page_size.as_deref(), Some("Letter"));
+        assert_eq!(cli.page_size, Some(PageSize::Letter));
     }
 
     #[test]
     fn log_level_none() {
         let cli = parse(&["wkhtmltopdf", "--log-level", "none", "in.html", "out.pdf"]);
-        assert_eq!(cli.log_level.as_deref(), Some("none"));
+        assert_eq!(cli.log_level, Some(LogLevel::None));
     }
 
     #[test]
@@ -1304,10 +1142,10 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(cli.margin_top.as_deref(), Some("20mm"));
-        assert_eq!(cli.margin_bottom.as_deref(), Some("20mm"));
-        assert_eq!(cli.margin_left.as_deref(), Some("15mm"));
-        assert_eq!(cli.margin_right.as_deref(), Some("15mm"));
+        assert_eq!(cli.margin_top.unwrap().to_string(), "20mm");
+        assert_eq!(cli.margin_bottom.unwrap().to_string(), "20mm");
+        assert_eq!(cli.margin_left.unwrap().to_string(), "15mm");
+        assert_eq!(cli.margin_right.unwrap().to_string(), "15mm");
     }
 
     #[test]
@@ -1592,10 +1430,6 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(
-            cli.proxy.as_deref(),
-            Some("http://user:pass@proxy.example.com:8080")
-        );
         let obj = build_object(&cli, "in.html");
         use wkhtmltopdf_settings::ProxyType;
         assert!(matches!(obj.load.proxy.proxy_type, ProxyType::Http));
@@ -1603,148 +1437,6 @@ mod tests {
         assert_eq!(obj.load.proxy.port, Some(8080));
         assert_eq!(obj.load.proxy.username.as_deref(), Some("user"));
         assert_eq!(obj.load.proxy.password.as_deref(), Some("pass"));
-    }
-
-    #[test]
-    fn parse_proxy_url_socks5() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("socks5://myproxy:1080");
-        assert!(matches!(proxy.proxy_type, ProxyType::Socks5));
-        assert_eq!(proxy.host.as_deref(), Some("myproxy"));
-        assert_eq!(proxy.port, Some(1080));
-        assert!(proxy.username.is_none());
-    }
-
-    #[test]
-    fn parse_proxy_url_no_scheme_is_http() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("proxy:3128");
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("proxy"));
-        assert_eq!(proxy.port, Some(3128));
-        let proxy = parse_proxy_url("none");
-        assert!(matches!(proxy.proxy_type, ProxyType::None));
-    }
-
-    #[test]
-    fn parse_proxy_url_ipv6() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("http://[::1]:8080");
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("::1"));
-        assert_eq!(proxy.port, Some(8080));
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_unit_real helper
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_unit_real_millimeter() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("10mm");
-        assert!((ur.value - 10.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_centimeter() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("2.5cm");
-        assert!((ur.value - 2.5).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Centimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_inch() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("1in");
-        assert!((ur.value - 1.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Inch));
-    }
-
-    #[test]
-    fn parse_unit_real_point() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("72pt");
-        assert!((ur.value - 72.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Point));
-    }
-
-    #[test]
-    fn parse_unit_real_pica() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("6pc");
-        assert!((ur.value - 6.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Pica));
-    }
-
-    #[test]
-    fn parse_unit_real_pixel() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("100px");
-        assert!((ur.value - 100.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Pixel));
-    }
-
-    #[test]
-    fn parse_unit_real_no_unit_defaults_to_mm() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("15");
-        assert!((ur.value - 15.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_whitespace_is_trimmed() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("  20mm  ");
-        assert!((ur.value - 20.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_invalid_returns_zero_mm() {
-        use wkhtmltopdf_settings::Unit;
-        let ur = parse_unit_real("notanumber");
-        assert!((ur.value - 0.0).abs() < f64::EPSILON);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_page_size helper
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_page_size_a4_case_insensitive() {
-        use wkhtmltopdf_settings::PageSize;
-        assert!(matches!(parse_page_size("A4"), PageSize::A4));
-        assert!(matches!(parse_page_size("a4"), PageSize::A4));
-    }
-
-    #[test]
-    fn parse_page_size_all_iso_a_series() {
-        use wkhtmltopdf_settings::PageSize;
-        assert!(matches!(parse_page_size("A0"), PageSize::A0));
-        assert!(matches!(parse_page_size("A3"), PageSize::A3));
-        assert!(matches!(parse_page_size("A5"), PageSize::A5));
-    }
-
-    #[test]
-    fn parse_page_size_letter_and_legal() {
-        use wkhtmltopdf_settings::PageSize;
-        assert!(matches!(parse_page_size("Letter"), PageSize::Letter));
-        assert!(matches!(parse_page_size("Legal"), PageSize::Legal));
-        assert!(matches!(parse_page_size("Tabloid"), PageSize::Tabloid));
-        assert!(matches!(parse_page_size("Ledger"), PageSize::Ledger));
-        assert!(matches!(parse_page_size("Executive"), PageSize::Executive));
-    }
-
-    #[test]
-    fn parse_page_size_unknown_returns_custom() {
-        use wkhtmltopdf_settings::PageSize;
-        assert!(matches!(parse_page_size("Folio"), PageSize::Custom));
-        assert!(matches!(parse_page_size(""), PageSize::Custom));
     }
 
     // -----------------------------------------------------------------------
@@ -1790,7 +1482,6 @@ mod tests {
 
     #[test]
     fn build_global_quiet_sets_log_level_none() {
-        use wkhtmltopdf_settings::LogLevel;
         let cli = parse(&["wkhtmltopdf", "-q", "in.html", "out.pdf"]);
         let g = build_global(&cli);
         assert!(matches!(g.log_level, LogLevel::None));
@@ -1798,7 +1489,6 @@ mod tests {
 
     #[test]
     fn build_global_log_level_info() {
-        use wkhtmltopdf_settings::LogLevel;
         let cli = parse(&["wkhtmltopdf", "--log-level", "info", "in.html", "out.pdf"]);
         let g = build_global(&cli);
         assert!(matches!(g.log_level, LogLevel::Info));
@@ -1806,7 +1496,6 @@ mod tests {
 
     #[test]
     fn build_global_log_level_error() {
-        use wkhtmltopdf_settings::LogLevel;
         let cli = parse(&["wkhtmltopdf", "--log-level", "error", "in.html", "out.pdf"]);
         let g = build_global(&cli);
         assert!(matches!(g.log_level, LogLevel::Error));
@@ -1814,7 +1503,6 @@ mod tests {
 
     #[test]
     fn build_global_orientation_landscape() {
-        use wkhtmltopdf_settings::Orientation;
         let cli = parse(&[
             "wkhtmltopdf",
             "--orientation",
@@ -1828,7 +1516,6 @@ mod tests {
 
     #[test]
     fn build_global_orientation_portrait() {
-        use wkhtmltopdf_settings::Orientation;
         let cli = parse(&[
             "wkhtmltopdf",
             "--orientation",
@@ -1993,7 +1680,6 @@ mod tests {
 
     #[test]
     fn build_global_page_size_letter() {
-        use wkhtmltopdf_settings::PageSize;
         let cli = parse(&["wkhtmltopdf", "--page-size", "Letter", "in.html", "out.pdf"]);
         let g = build_global(&cli);
         assert!(matches!(g.size.page_size, PageSize::Letter));

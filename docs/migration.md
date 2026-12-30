@@ -93,7 +93,8 @@ C ABI** as v0.12.x.  All public symbols are preserved:
 * `wkhtmltopdf_current_phase` / `wkhtmltopdf_phase_count` / `wkhtmltopdf_phase_description`
 * `wkhtmltopdf_progress_string` / `wkhtmltopdf_http_error_code`
 * `wkhtmltopdf_version`
-* All corresponding `wkhtmltoimage_*` variants
+* All corresponding `wkhtmltoimage_*` variants, and
+  `wkhtmltoimage_destroy_global_settings`
 
 ### What changed in the shared library
 
@@ -102,6 +103,12 @@ C ABI** as v0.12.x.  All public symbols are preserved:
   **Set it**, unless the library was built with the `qt-webkit` feature: the
   default is then `printpdf`, which knows little CSS, runs no scripts and takes
   no pictures.
+* All setting names of the original work, lists such as `load.cookies[0]`
+  included.  As in the original, setting a value that cannot be read returns 0
+  and changes nothing: a boolean is `true` or `false`, not `1` or `True`.
+* A setting that the engine does not follow is reported through the warning
+  callback, unless `quiet` or `logLevel` turns warnings off.  The debug and info
+  callbacks are never called.
 * On macOS, `webkit` converts on the main thread only, and is an error on
   others.
 * The `use_graphics` parameter passed to `wkhtmltopdf_init` / `wkhtmltoimage_init`
