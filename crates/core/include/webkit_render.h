@@ -37,6 +37,7 @@ typedef struct {
     double margin_right_mm;
     int    print_backgrounds;
     int    js_delay_ms;
+    int    enable_javascript;
 } WkPdfOptions;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
@@ -65,6 +66,7 @@ int wk_render_pdf(const char *url,
  * @param viewport_width   Viewport width in pixels (0 = default 1280).
  * @param viewport_height  Viewport height in pixels (0 = default 960).
  * @param js_delay_ms      Milliseconds to wait after page load.
+ * @param enable_javascript  0 keeps the page from running scripts.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
  * @return                 WK_OK on success; negative WK_ERR_* on failure.
@@ -73,6 +75,7 @@ int wk_render_png(const char *url,
                   int viewport_width,
                   int viewport_height,
                   int js_delay_ms,
+                  int enable_javascript,
                   unsigned char **out_data,
                   size_t *out_len);
 

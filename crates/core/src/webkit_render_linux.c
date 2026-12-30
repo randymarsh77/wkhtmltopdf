@@ -104,7 +104,8 @@ static void close_page(WebKitWebView *wv, GMainLoop *loop) {
 /* A picture needs a view with a size, which it gets from an off-screen
  * window.  Printing does not: pass 0 for both. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
-                     WebKitWebView **out_wv, GMainLoop **out_loop) {
+                     int enable_javascript, WebKitWebView **out_wv,
+                     GMainLoop **out_loop) {
     int rc = ensure_gtk();
     if (rc != WK_OK) return rc;
 
@@ -112,6 +113,8 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     WebKitWebView *wv = WEBKIT_WEB_VIEW(webkit_web_view_new());
     g_object_ref_sink(wv);
+    webkit_settings_set_enable_javascript(webkit_web_view_get_settings(wv),
+                                          enable_javascript != 0);
 
     if (width > 0 && height > 0) {
         GtkWidget *window = gtk_offscreen_window_new();
@@ -211,7 +214,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url, 0, 0, opts->js_delay_ms, &wv, &loop);
+    int rc = load_page(url, 0, 0, opts->js_delay_ms,
+                       opts->enable_javascript, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Create temp file path for the PDF output. */
@@ -372,6 +376,7 @@ static cairo_status_t png_write_cb(void *closure, const unsigned char *data,
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
                   int js_delay_ms,
+                  int enable_javascript,
                   unsigned char **out_data, size_t *out_len) {
     wk_err_buf[0] = '\0';
 
@@ -380,7 +385,7 @@ int wk_render_png(const char *url,
     int rc = load_page(url,
                        viewport_width  > 0 ? viewport_width  : 1280,
                        viewport_height > 0 ? viewport_height : 960,
-                       js_delay_ms, &wv, &loop);
+                       js_delay_ms, enable_javascript, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Take a snapshot. */

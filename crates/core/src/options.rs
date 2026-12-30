@@ -1,0 +1,237 @@
+//! Which command line options each rendering engine follows.
+//!
+//! An option the user gave and the engine does not follow is reported, never
+//! dropped silently.  So the engines list what they follow, not what they do
+//! not: whatever is missing from a list is reported.
+//!
+//! Options are given when the setting behind them differs from its default, so
+//! that this works for the C library too.  It cannot tell an option that asks
+//! for the default from one that was not given.
+
+use wkhtmltopdf_settings::{LoadErrorHandling, LoadPage, ProxyType, RenderBackend, Web};
+
+use crate::renderer::RenderError;
+
+/// The names of the options that are given.
+pub fn given_options<const N: usize>(options: [(&'static str, bool); N]) -> Vec<&'static str> {
+    options
+        .into_iter()
+        .filter_map(|(option, given)| given.then_some(option))
+        .collect()
+}
+
+/// The given options for loading and showing a page.
+///
+/// `--disable-local-file-access` and `--disable-javascript` are not among them:
+/// see [`refuse_lost_protection`].
+pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
+    given_options([
+        ("--allow", !load.allowed.is_empty()),
+        (
+            "--bypass-proxy-for",
+            !load.bypass_proxy_for_hosts.is_empty(),
+        ),
+        ("--cache-dir", load.cache_dir.is_some()),
+        ("--cookie", !load.cookies.is_empty()),
+        ("--custom-header", !load.custom_headers.is_empty()),
+        ("--custom-header-propagation", load.repeat_custom_headers),
+        ("--debug-javascript", load.debug_javascript),
+        (
+            "--disable-smart-shrinking",
+            !web.enable_intelligent_shrinking,
+        ),
+        ("--enable-plugins", web.enable_plugins),
+        ("--encoding", web.default_encoding.is_some()),
+        (
+            "--javascript-delay",
+            load.js_delay != LoadPage::default().js_delay,
+        ),
+        (
+            "--load-error-handling",
+            load.load_error_handling != LoadErrorHandling::Abort,
+        ),
+        (
+            "--load-media-error-handling",
+            load.media_load_error_handling != LoadErrorHandling::Ignore,
+        ),
+        ("--minimum-font-size", web.minimum_font_size.is_some()),
+        ("--no-background", !web.background),
+        ("--no-images", !web.load_images),
+        ("--no-ssl-verify-host", !load.ssl_verify_host),
+        ("--no-ssl-verify-peer", !load.ssl_verify_peer),
+        ("--no-stop-slow-scripts", !load.stop_slow_scripts),
+        ("--post", load.post.iter().any(|item| !item.file)),
+        ("--post-file", load.post.iter().any(|item| item.file)),
+        ("--print-media-type", load.print_media_type),
+        ("--proxy", load.proxy.proxy_type != ProxyType::None),
+        ("--proxy-hostname-lookup", load.proxy_hostname_lookup),
+        ("--run-script", !load.run_script.is_empty()),
+        (
+            "--ssl-crt-path, --ssl-key-path",
+            load.client_ssl_key_path.is_some()
+                || load.client_ssl_key_password.is_some()
+                || load.client_ssl_crt_path.is_some(),
+        ),
+        ("--user-style-sheet", web.user_style_sheet.is_some()),
+        (
+            "--username, --password",
+            load.username.is_some() || load.password.is_some(),
+        ),
+        ("--window-status", load.window_status.is_some()),
+        ("--zoom", load.zoom != 1.0),
+    ])
+}
+
+/// The options of [`given_page_options`] that an engine follows, whether it
+/// makes a PDF or a picture.
+pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] {
+    match backend {
+        RenderBackend::Chrome | RenderBackend::Webkit => &["--javascript-delay"],
+        // What `HeadlessRenderer::from_settings` takes over.
+        RenderBackend::Qt => &[
+            "--debug-javascript",
+            "--enable-plugins",
+            "--encoding",
+            "--javascript-delay",
+            "--minimum-font-size",
+            "--no-background",
+            "--no-images",
+            "--run-script",
+            "--window-status",
+        ],
+        // It loads the page itself.
+        RenderBackend::Printpdf => &[
+            "--cookie",
+            "--custom-header",
+            "--no-ssl-verify-host",
+            "--no-ssl-verify-peer",
+            "--proxy",
+            "--username, --password",
+        ],
+    }
+}
+
+/// A message for each given option that is not followed.
+pub fn ignored_option_warnings(mut given: Vec<&str>, followed: &[&[&str]]) -> Vec<String> {
+    given.retain(|option| !followed.iter().any(|list| list.contains(option)));
+    given.sort_unstable();
+    given.dedup();
+    given
+        .iter()
+        .map(|option| format!("{option} has no effect with this backend"))
+        .collect()
+}
+
+/// Options that protect are an error where the engine cannot follow them:
+/// a warning would come with the damage done.
+pub fn refuse_lost_protection(
+    backend: RenderBackend,
+    web: &Web,
+    load: &LoadPage,
+) -> Result<(), RenderError> {
+    let lost = match backend {
+        // It reads no file but the page, and runs no script.
+        RenderBackend::Printpdf => None,
+        _ if load.block_local_file_access => Some("--disable-local-file-access"),
+        // Chrome's own flag for this also stops the script that prints.
+        RenderBackend::Chrome if !web.enable_javascript => Some("--disable-javascript"),
+        _ => None,
+    };
+    match lost {
+        None => Ok(()),
+        Some(option) => Err(RenderError::RenderFailed(format!(
+            "this backend cannot follow {option} yet, and ignoring it is not safe"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKENDS: [RenderBackend; 4] = [
+        RenderBackend::Chrome,
+        RenderBackend::Printpdf,
+        RenderBackend::Qt,
+        RenderBackend::Webkit,
+    ];
+
+    #[test]
+    fn defaults_are_not_given() {
+        let given = given_page_options(&Web::default(), &LoadPage::default());
+        assert!(given.is_empty(), "{given:?}");
+    }
+
+    #[test]
+    fn engines_follow_options_that_exist() {
+        let web = Web {
+            background: false,
+            load_images: false,
+            minimum_font_size: Some(9),
+            default_encoding: Some("utf-8".into()),
+            enable_plugins: true,
+            ..Web::default()
+        };
+        let load = LoadPage {
+            username: Some("me".into()),
+            js_delay: 0,
+            window_status: Some("ready".into()),
+            custom_headers: vec![("a".into(), "b".into())],
+            cookies: vec![("a".into(), "b".into())],
+            debug_javascript: true,
+            proxy: wkhtmltopdf_settings::Proxy {
+                proxy_type: ProxyType::Http,
+                ..Default::default()
+            },
+            run_script: vec!["1".into()],
+            ssl_verify_peer: false,
+            ssl_verify_host: false,
+            ..LoadPage::default()
+        };
+        let given = given_page_options(&web, &load);
+        for backend in BACKENDS {
+            for option in followed_page_options(backend) {
+                assert!(given.contains(option), "{backend:?}: {option}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_followed_is_reported_once() {
+        let given = vec!["--zoom", "--post", "--zoom", "--proxy"];
+        assert_eq!(
+            ignored_option_warnings(given, &[&["--proxy"], &[]]),
+            [
+                "--post has no effect with this backend",
+                "--zoom has no effect with this backend"
+            ]
+        );
+    }
+
+    #[test]
+    fn protection_is_kept_or_refused() {
+        let (web, load) = (Web::default(), LoadPage::default());
+        let no_scripts = Web {
+            enable_javascript: false,
+            ..Web::default()
+        };
+        let no_files = LoadPage {
+            block_local_file_access: true,
+            ..LoadPage::default()
+        };
+        for backend in BACKENDS {
+            let is_kept = |web, load| refuse_lost_protection(backend, web, load).is_ok();
+            assert!(is_kept(&web, &load), "{backend:?}");
+            assert_eq!(
+                is_kept(&no_scripts, &load),
+                backend != RenderBackend::Chrome,
+                "{backend:?}"
+            );
+            assert_eq!(
+                is_kept(&web, &no_files),
+                backend == RenderBackend::Printpdf,
+                "{backend:?}"
+            );
+        }
+    }
+}

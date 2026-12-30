@@ -57,8 +57,8 @@ pub enum ColorMode {
 /// Printer resolution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PrintResolution {
-    #[default]
     ScreenResolution,
+    #[default]
     HighResolution,
 }
 
@@ -650,11 +650,8 @@ mod tests {
     }
 
     #[test]
-    fn print_resolution_default_is_screen() {
-        assert_eq!(
-            PrintResolution::default(),
-            PrintResolution::ScreenResolution
-        );
+    fn print_resolution_default_is_high() {
+        assert_eq!(PrintResolution::default(), PrintResolution::HighResolution);
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod ffi {
         pub margin_right_mm: f64,
         pub print_backgrounds: c_int,
         pub js_delay_ms: c_int,
+        pub enable_javascript: c_int,
     }
 
     extern "C" {
@@ -47,6 +48,7 @@ mod ffi {
             viewport_width: c_int,
             viewport_height: c_int,
             js_delay_ms: c_int,
+            enable_javascript: c_int,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
         ) -> c_int;
@@ -90,6 +92,7 @@ pub struct WebkitPdfOptions {
     pub margin_right_mm: f64,
     pub print_backgrounds: bool,
     pub js_delay_ms: u32,
+    pub enable_javascript: bool,
 }
 
 impl Default for WebkitPdfOptions {
@@ -104,6 +107,7 @@ impl Default for WebkitPdfOptions {
             margin_right_mm: 10.0,
             print_backgrounds: true,
             js_delay_ms: 200,
+            enable_javascript: true,
         }
     }
 }
@@ -135,6 +139,7 @@ pub fn webkit_print_to_pdf(
         margin_right_mm: opts.margin_right_mm,
         print_backgrounds: opts.print_backgrounds as c_int,
         js_delay_ms: opts.js_delay_ms as c_int,
+        enable_javascript: opts.enable_javascript as c_int,
     };
 
     let mut data: *mut u8 = ptr::null_mut();
@@ -184,6 +189,8 @@ pub struct WebkitRenderer {
     pub viewport_height: i32,
     /// Milliseconds to wait after page load for JavaScript to settle.
     pub js_delay: u32,
+    /// Whether the page may run JavaScript.
+    pub enable_javascript: bool,
 }
 
 impl WebkitRenderer {
@@ -192,6 +199,7 @@ impl WebkitRenderer {
             viewport_width: 1280,
             viewport_height: 960,
             js_delay: 200,
+            enable_javascript: true,
         }
     }
 }
@@ -223,6 +231,7 @@ impl Renderer for WebkitRenderer {
                 self.viewport_width as c_int,
                 self.viewport_height as c_int,
                 self.js_delay as c_int,
+                self.enable_javascript as c_int,
                 &mut data,
                 &mut len,
             )

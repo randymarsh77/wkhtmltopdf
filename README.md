@@ -47,8 +47,10 @@ The workspace is organised into focused crates under the `crates/` directory:
 | `chrome` | An installed Chrome or Chromium | Everywhere; set `CHROME_PATH` if it is not found. |
 | `printpdf` | None, pure Rust | Everywhere, PDF only. |
 
-The `qt` backend reports options it does not support, on stderr.  The others
-ignore them silently for now.
+No backend follows every option yet.  Each reports the ones it was given and
+does not follow, on stderr (`--quiet` turns that off).  It stops with an error
+for those that protect: `--disable-local-file-access`, and with `chrome` also
+`--disable-javascript`.
 
 Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust

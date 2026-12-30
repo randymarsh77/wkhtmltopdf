@@ -156,6 +156,229 @@ fn a_picture_shows_the_page() {
 }
 
 #[test]
+fn scripts_can_be_disabled() {
+    // Chrome refuses: see protection_a_backend_cannot_give_is_refused.
+    for backend in backends().iter().filter(|name| *name != "chrome") {
+        let pages = Pages::new();
+        let page = pages.add(
+            "page.html",
+            "<p id=p>Before</p><div id=d style='height:200px;background:#f00'></div>\
+             <script>p.textContent = 'After'; d.style.background = '#00f'</script>",
+        );
+        let args = ["--backend", backend, "--disable-javascript"];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        assert_eq!(text(&doc, 1), "Before", "{backend}");
+        let picture = png(&args, &[&page, &pages.output("out.png")]);
+        let colour = picture.get_pixel(100, 150);
+        assert!(is_near(colour, [255, 0, 0]), "{backend}: {colour:?}");
+    }
+}
+
+#[test]
+fn the_title_option_is_followed() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello</p>");
+        let args = ["--backend", &backend, "--title", "Prüfung"];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        let info = doc.trailer.get(b"Info").expect("Info");
+        let info = doc.dereference(info).expect("Info").1;
+        let title = info.as_dict().and_then(|info| info.get(b"Title"));
+        let title = title.and_then(lopdf::decode_text_string);
+        assert_eq!(title.expect("Title"), "Prüfung", "{backend}");
+        assert_eq!(text(&doc, 1), "Hello", "{backend}");
+    }
+}
+
+/// The options a run said it does not follow.
+fn reported(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Warning: "))
+        .filter_map(|line| line.strip_suffix(" has no effect with this backend"))
+        .map(String::from)
+        .collect()
+}
+
+/// Give all `options`, and expect a report of those not in `followed`.
+/// Each option is its arguments and the name it is reported by.
+fn assert_reported(
+    binary: &str,
+    backend: &str,
+    files: &[&Path],
+    options: &[(&[&str], &str)],
+    followed: &[&str],
+) {
+    let mut args = vec!["--backend", backend];
+    args.extend(options.iter().flat_map(|(args, _)| args.iter()));
+    let mut expected: Vec<&str> = options
+        .iter()
+        .map(|(_, name)| *name)
+        .filter(|name| !followed.contains(name))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        reported(&succeed(binary, &args, files)),
+        expected,
+        "{backend}"
+    );
+
+    args.push("--quiet");
+    let output = succeed(binary, &args, files);
+    assert!(reported(&output).is_empty(), "{backend} --quiet");
+
+    let output = succeed(binary, &["--backend", backend], files);
+    assert!(reported(&output).is_empty(), "{backend} without options");
+}
+
+#[test]
+fn pdf_options_without_effect_are_reported() {
+    const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
+    let options: &[(&[&str], &str)] = &[
+        (&["--cookie", "a", "b"], "--cookie"),
+        (&["--copies", "2"], "--copies"),
+        (&["--custom-header", "a", "b"], "--custom-header"),
+        (&["--footer-right", "[page]"], "--footer-*"),
+        (&["--grayscale"], "--grayscale"),
+        (&["--header-left", "[title]"], "--header-*"),
+        (&["--javascript-delay", "300"], "--javascript-delay"),
+        (&["--lowquality"], "--lowquality"),
+        (&["--margin-top", "20mm"], "--margin-*"),
+        (&["--no-background"], "--no-background"),
+        (&["--no-collate"], "--no-collate"),
+        (&["--no-images"], "--no-images"),
+        (
+            &["--no-resolve-relative-links"],
+            "--no-resolve-relative-links",
+        ),
+        (&["--no-stop-slow-scripts"], "--no-stop-slow-scripts"),
+        (&["--orientation", "Landscape"], "--orientation"),
+        (&["--page-size", "A5"], PAPER_SIZE),
+        (&["--post", "a", "b"], "--post"),
+        (&["--post-file", "a", "b"], "--post-file"),
+        (&["--print-media-type"], "--print-media-type"),
+        (&["--proxy", "127.0.0.1:9"], "--proxy"),
+        (&["--run-script", "1"], "--run-script"),
+        (&["--toc"], "--toc"),
+        (&["--use-xserver"], "--use-xserver"),
+        (&["--zoom", "2"], "--zoom"),
+    ];
+    // printpdf is in every build.
+    let mut backends = backends();
+    backends.push("printpdf".into());
+    for backend in backends {
+        let followed: &[&str] = match backend.as_str() {
+            "chrome" => &["--javascript-delay", "--print-media-type"],
+            "webkit" if cfg!(target_os = "macos") => &[
+                "--javascript-delay",
+                "--margin-*",
+                "--orientation",
+                PAPER_SIZE,
+            ],
+            "webkit" => &[
+                "--javascript-delay",
+                "--margin-*",
+                "--orientation",
+                PAPER_SIZE,
+                "--print-media-type",
+            ],
+            "qt" => &[
+                "--javascript-delay",
+                "--margin-*",
+                "--no-background",
+                "--no-images",
+                "--orientation",
+                PAPER_SIZE,
+                "--print-media-type",
+                "--run-script",
+            ],
+            "printpdf" => &[
+                "--cookie",
+                "--custom-header",
+                "--footer-*",
+                "--header-*",
+                "--margin-*",
+                "--orientation",
+                PAPER_SIZE,
+                "--proxy",
+                "--toc",
+            ],
+            other => panic!("what does {other} follow?"),
+        };
+        let pages = Pages::new();
+        // printpdf takes well-formed pages only.
+        let page = pages.output("page.html");
+        std::fs::write(&page, "<html><body><p>Hello</p></body></html>").expect("write page");
+        assert_reported(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &backend,
+            &[&page, &pages.output("out.pdf")],
+            options,
+            followed,
+        );
+    }
+}
+
+#[test]
+fn image_options_without_effect_are_reported() {
+    let options: &[(&[&str], &str)] = &[
+        (&["--cookie", "a", "b"], "--cookie"),
+        (&["--custom-header", "a", "b"], "--custom-header"),
+        (&["--disable-smart-width"], "--disable-smart-width"),
+        (&["--dpi", "200"], "--dpi"),
+        (&["--height", "300"], "--height"),
+        (&["--javascript-delay", "300"], "--javascript-delay"),
+        (&["--proxy", "127.0.0.1:9"], "--proxy"),
+        (&["--quality", "50"], "--quality"),
+        (&["--transparent"], "--transparent"),
+        (&["--width", "400"], "--width"),
+    ];
+    for backend in backends() {
+        let mut followed = vec![
+            "--disable-smart-width",
+            "--javascript-delay",
+            "--quality",
+            "--width",
+        ];
+        if backend != "chrome" {
+            followed.push("--height");
+        }
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello</p>");
+        assert_reported(
+            env!("CARGO_BIN_EXE_wkhtmltoimage"),
+            &backend,
+            &[&page, &pages.output("out.png")],
+            options,
+            &followed,
+        );
+    }
+}
+
+#[test]
+fn protection_a_backend_cannot_give_is_refused() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello</p>");
+        let out = pages.output("out");
+        let to_pdf = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let to_image = env!("CARGO_BIN_EXE_wkhtmltoimage");
+        let mut refused = vec![(to_pdf, "--disable-local-file-access")];
+        if backend == "chrome" {
+            refused.push((to_pdf, "--disable-javascript"));
+            refused.push((to_image, "--disable-javascript"));
+        }
+        for (binary, option) in refused {
+            let output = run(binary, &["--backend", &backend, option], &[&page, &out]);
+            assert_eq!(output.status.code(), Some(1), "{backend} {option}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(option), "{backend}: {stderr}");
+            assert!(!out.exists(), "{backend} {option}");
+        }
+    }
+}
+
+#[test]
 fn a_missing_page_is_an_error() {
     for backend in backends() {
         let pages = Pages::new();
@@ -235,16 +458,6 @@ mod qt {
     }
 
     #[test]
-    fn the_title_option_is_followed() {
-        let doc = qt_pdf(&["--title", "Prüfung"], "<p>Hello</p>");
-        let info = doc.trailer.get(b"Info").expect("Info");
-        let info = doc.dereference(info).expect("Info").1;
-        let title = info.as_dict().and_then(|info| info.get(b"Title"));
-        let title = title.and_then(lopdf::decode_text_string);
-        assert_eq!(title.expect("Title"), "Prüfung");
-    }
-
-    #[test]
     fn paper_options_are_followed() {
         let doc = qt_pdf(&["--orientation", "Landscape"], "<p>Hello</p>");
         assert_page_size(&doc, 1, (A4.1, A4.0));
@@ -267,10 +480,6 @@ mod qt {
 
     #[test]
     fn javascript_options_are_followed() {
-        let body = "<p id=p>Before</p><script>p.textContent = 'After'</script>";
-        let doc = qt_pdf(&["--disable-javascript"], body);
-        assert_eq!(text(&doc, 1), "Before");
-
         let body = "<p id=p>Before</p>\
                     <script>setTimeout(() => p.textContent = 'After', 1000)</script>";
         let doc = qt_pdf(&["--javascript-delay", "0"], body);
@@ -335,39 +544,5 @@ mod qt {
         assert_eq!(picture.dimensions(), (400, 100));
         let picture = qt_png(&["--width", "400", "--height", "250"], "<p>Hello</p>");
         assert_eq!(picture.dimensions(), (400, 250));
-    }
-
-    #[test]
-    fn options_without_effect_are_reported() {
-        let pages = Pages::new();
-        let page = pages.add("page.html", "<p>Hello</p>");
-        let out = pages.output("out.pdf");
-        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
-        let args = ["--toc", "--footer-right", "[page]", "--grayscale"];
-
-        let output = succeed(binary, &args, &[&page, &out]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        for option in ["--toc", "--footer-*", "--grayscale"] {
-            let warning = format!("Warning: {option} has no effect");
-            assert!(stderr.contains(&warning), "no {warning:?} in {stderr:?}");
-        }
-
-        let output = succeed(binary, &["--margin-top", "20mm"], &[&page, &out]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("Warning:"), "{stderr:?}");
-    }
-
-    #[test]
-    fn protection_it_cannot_give_is_refused() {
-        let pages = Pages::new();
-        let page = pages.add("page.html", "<p>Hello</p>");
-        let out = pages.output("out.pdf");
-        let output = run(
-            env!("CARGO_BIN_EXE_wkhtmltopdf"),
-            &["--disable-local-file-access"],
-            &[&page, &out],
-        );
-        assert_eq!(output.status.code(), Some(1));
-        assert!(!out.exists());
     }
 }

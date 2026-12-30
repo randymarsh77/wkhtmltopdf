@@ -14,10 +14,12 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
-use wkhtmltopdf_core::ChromeRenderer;
-use wkhtmltopdf_core::{
-    ignored_option_warnings, ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer,
+use wkhtmltopdf_core::options::{
+    followed_page_options, given_options, given_page_options, ignored_option_warnings,
+    refuse_lost_protection,
 };
+use wkhtmltopdf_core::ChromeRenderer;
+use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer};
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
 // ---------------------------------------------------------------------------
@@ -55,6 +57,15 @@ impl ImageConverter {
         Self { settings, backend }
     }
 
+    /// The engine that takes the picture.  printpdf has none to offer: Qt does
+    /// it instead.
+    fn engine(&self) -> RenderBackend {
+        match self.backend {
+            RenderBackend::Printpdf => RenderBackend::Qt,
+            backend => backend,
+        }
+    }
+
     /// Return the image settings.
     pub fn settings(&self) -> &ImageGlobal {
         &self.settings
@@ -83,7 +94,9 @@ impl Converter for ImageConverter {
         // Render the HTML to a PNG screenshot via the headless browser,
         // passing through the JavaScript settings from the global config.
         let input = parse_input(page_src);
-        let rendered = match self.backend {
+        refuse_lost_protection(self.engine(), &self.settings.web, &self.settings.load_page)
+            .map_err(|e| ConvertError::Render(e.to_string()))?;
+        let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
@@ -94,6 +107,7 @@ impl Converter for ImageConverter {
             RenderBackend::Webkit => {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
+                renderer.enable_javascript = self.settings.web.enable_javascript;
                 if let Some(w) = self.settings.screen_width {
                     renderer.viewport_width = w;
                 }
@@ -104,7 +118,6 @@ impl Converter for ImageConverter {
                     .render(&input)
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
-            // printpdf has no picture of its own to offer; it always came here.
             RenderBackend::Qt | RenderBackend::Printpdf => {
                 let mut renderer =
                     HeadlessRenderer::from_settings(&self.settings.web, &self.settings.load_page)
@@ -129,7 +142,7 @@ impl Converter for ImageConverter {
         // Resize to screen_width if requested, preserving aspect ratio.  The Qt
         // backend already laid the page out at that width: a picture that is
         // wider or narrower is so because of smart width or a crop.
-        let img = match self.backend {
+        let img = match self.engine() {
             RenderBackend::Qt | RenderBackend::Printpdf => img,
             _ => apply_resize(img, &self.settings),
         };
@@ -139,15 +152,22 @@ impl Converter for ImageConverter {
     }
 
     fn warnings(&self) -> Vec<String> {
-        if !matches!(self.backend, RenderBackend::Qt | RenderBackend::Printpdf) {
-            return Vec::new();
-        }
         let s = &self.settings;
-        let mut ignored = HeadlessRenderer::ignored_options(&s.web, &s.load_page);
-        ignored.extend(s.dpi.is_some().then_some("--dpi"));
-        ignored.extend(s.transparent.then_some("--transparent"));
-        ignored.extend(s.load_global.cookie_jar.is_some().then_some("--cookie-jar"));
-        ignored_option_warnings(ignored)
+        let mut given = given_page_options(&s.web, &s.load_page);
+        // Without --disable-smart-width: only Qt widens pictures, and follows it.
+        given.extend(given_options([
+            ("--cookie-jar", s.load_global.cookie_jar.is_some()),
+            ("--dpi", s.dpi.is_some()),
+            ("--height", s.screen_height.is_some_and(|height| height > 0)),
+            ("--transparent", s.transparent),
+            ("--use-xserver", s.use_graphics),
+        ]));
+        let engine = self.engine();
+        let followed: &[&str] = match engine {
+            RenderBackend::Chrome => &[],
+            _ => &["--height"],
+        };
+        ignored_option_warnings(given, &[followed_page_options(engine), followed])
     }
 }
 
