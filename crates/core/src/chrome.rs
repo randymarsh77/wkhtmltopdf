@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::devtools::ChromePage;
-use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
+use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer, SCREEN_HEIGHT};
 
 /// Locate the Chrome / Chromium binary.
 ///
@@ -83,16 +83,21 @@ fn find_chrome() -> Result<PathBuf, RenderError> {
 }
 
 // ---------------------------------------------------------------------------
-// ChromeRenderer – screenshots (PNG) via headless Chrome
+// ChromeRenderer – pictures (PNG) via the DevTools protocol
 // ---------------------------------------------------------------------------
 
-/// A [`Renderer`] implementation that produces PNG screenshots using headless
-/// Chrome's `--screenshot` flag.
+/// A [`Renderer`] implementation that takes PNG pictures with headless Chrome.
 pub struct ChromeRenderer {
-    /// Milliseconds to wait after page load via a virtual-time-budget.
+    /// Milliseconds to wait after the page has loaded.
     pub js_delay: u32,
     /// Whether to disable the GPU sandbox (needed in some container envs).
     pub no_sandbox: bool,
+    /// Width of a picture in CSS pixels.
+    pub viewport_width: i32,
+    /// Height of a picture in CSS pixels; 0 takes the whole page.
+    pub viewport_height: i32,
+    /// Widen a picture when the page does not fit in `viewport_width`.
+    pub smart_width: bool,
 }
 
 impl ChromeRenderer {
@@ -100,6 +105,9 @@ impl ChromeRenderer {
         Self {
             js_delay: 200,
             no_sandbox: false,
+            viewport_width: 1024,
+            viewport_height: 0,
+            smart_width: true,
         }
     }
 }
@@ -112,46 +120,37 @@ impl Default for ChromeRenderer {
 
 impl Renderer for ChromeRenderer {
     fn render(&self, input: &HtmlInput) -> Result<RenderedPage, RenderError> {
-        let chrome = find_chrome()?;
-        let url = input.to_url_string();
-
-        let tmp_dir = tempfile::tempdir()
-            .map_err(|e| RenderError::Io(std::io::Error::other(format!("tmpdir: {e}"))))?;
-        let screenshot_path = tmp_dir.path().join("screenshot.png");
-
-        let mut cmd = Command::new(&chrome);
-        cmd.arg("--headless=new")
-            .arg("--disable-gpu")
-            .arg(format!("--screenshot={}", screenshot_path.display()))
-            .arg("--window-size=1280,960")
-            .arg(format!("--virtual-time-budget={}", self.js_delay))
-            .arg("--hide-scrollbars");
-
-        if self.no_sandbox {
-            cmd.arg("--no-sandbox");
+        let mut width = self.viewport_width.max(1);
+        let mut height = self.viewport_height;
+        let is_whole_page = height <= 0;
+        if is_whole_page {
+            // Low at first, as the original does it: a page is not lower than
+            // its view.
+            height = 10;
         }
-
-        cmd.arg(&url);
-
-        let output = cmd.output().map_err(|e| {
-            RenderError::BackendUnavailable(format!(
-                "failed to run Chrome at '{}': {e}",
-                chrome.display()
-            ))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(RenderError::RenderFailed(format!(
-                "Chrome exited with {}: {stderr}",
-                output.status
-            )));
+        let mut page = ChromePage::open(&find_chrome()?, self.no_sandbox)?;
+        page.set_view(width, height)?;
+        page.load(
+            &input.to_url_string(),
+            Duration::from_millis(self.js_delay.into()),
+        )?;
+        if self.smart_width {
+            let page_width = page.size()?.0;
+            if page_width > width {
+                width = page_width;
+                page.set_view(width, height)?;
+            }
         }
-
-        let bytes = std::fs::read(&screenshot_path).map_err(RenderError::Io)?;
-
+        if is_whole_page {
+            height = page.size()?.1;
+            page.set_view(width, height)?;
+            if page.size()?.1 > height {
+                page.set_view(width, SCREEN_HEIGHT)?;
+                height = page.size()?.1;
+            }
+        }
         Ok(RenderedPage {
-            bytes,
+            bytes: page.take_picture(width, height)?,
             mime_type: "image/png".into(),
         })
     }

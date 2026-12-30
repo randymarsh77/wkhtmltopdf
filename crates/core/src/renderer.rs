@@ -77,6 +77,14 @@ pub struct RenderedPage {
     pub mime_type: String,
 }
 
+/// The view for a picture of all of a page that is higher the higher its view
+/// is, in CSS pixels.
+///
+/// Otherwise the view is made as high as the page, as the original does it.  But
+/// a block of `100vh`, which the original does not know, would then push what
+/// comes after it out of the picture.
+pub(crate) const SCREEN_HEIGHT: i32 = 768;
+
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------

@@ -163,6 +163,15 @@ fn page_pdf(backend: &str, args: &[&str], body: &str) -> Document {
     pdf(&args, &[&page, &pages.output("out.pdf")])
 }
 
+/// Take a picture of one page with one backend.
+fn page_png(backend: &str, args: &[&str], body: &str) -> image::RgbImage {
+    println!("{backend} {args:?}");
+    let pages = Pages::new();
+    let page = pages.add("page.html", body);
+    let args = [&["--backend", backend], args].concat();
+    png(&args, &[&page, &pages.output("out.png")])
+}
+
 /// Whether two colours look the same, whatever the colour profile did to them.
 fn is_near(pixel: &image::Rgb<u8>, expected: [u8; 3]) -> bool {
     pixel
@@ -220,6 +229,105 @@ fn a_picture_shows_the_page() {
         let colours = [picture.get_pixel(left, 100), picture.get_pixel(right, 100)];
         assert!(is_near(colours[0], [255, 0, 0]), "{backend}: {colours:?}");
         assert!(is_near(colours[1], [0, 0, 255]), "{backend}: {colours:?}");
+    }
+}
+
+#[test]
+fn a_picture_is_as_large_as_the_page() {
+    for backend in backends() {
+        let picture = page_png(&backend, &[], "<div style='height:300px'></div>");
+        assert_eq!(picture.dimensions(), (1024, 300));
+
+        // Taller than anything a screen or a graphics card has room for.
+        let tall = "<div style='height:19990px'></div>\
+                    <div style='height:10px;background:#f00'></div>";
+        let picture = page_png(&backend, &["--width", "200"], tall);
+        assert_eq!(picture.dimensions(), (200, 20000));
+        assert!(is_near(picture.get_pixel(100, 19995), [255, 0, 0]));
+        assert!(is_near(picture.get_pixel(100, 19980), [255, 255, 255]));
+    }
+}
+
+#[test]
+fn picture_size_options_are_followed() {
+    let wide = "<div style='height:100px;width:600px'></div>";
+    let sizes: &[(&[&str], &str, (u32, u32))] = &[
+        (&["--width", "400"], wide, (600, 100)),
+        (
+            &["--width", "400", "--disable-smart-width"],
+            wide,
+            (400, 100),
+        ),
+        (
+            &["--width", "400", "--height", "250"],
+            "<p>Hello</p>",
+            (400, 250),
+        ),
+        // A crop is a part of the picture, not scaled to the width.
+        (&["--width", "400", "--crop-w", "50"], wide, (50, 100)),
+    ];
+    for backend in backends() {
+        for (args, body, size) in sizes {
+            assert_eq!(page_png(&backend, args, body).dimensions(), *size);
+        }
+    }
+}
+
+#[test]
+fn a_picture_without_scripts_is_as_large_as_the_page() {
+    // Chrome refuses: see protection_a_backend_cannot_give_is_refused.
+    for backend in backends().iter().filter(|name| *name != "chrome") {
+        let body = "<div style='height:1500px;width:600px'></div>";
+        let args = ["--width", "400", "--disable-javascript"];
+        assert_eq!(page_png(backend, &args, body).dimensions(), (600, 1500));
+    }
+}
+
+#[test]
+fn what_cannot_be_scrolled_to_does_not_widen_a_picture() {
+    let body = "<style>body { overflow-x: hidden }</style>\
+                <div style='height:100px;width:2000px'></div>";
+    for backend in backends() {
+        assert_eq!(page_png(&backend, &[], body).dimensions(), (1024, 100));
+    }
+}
+
+#[test]
+fn a_block_as_high_as_the_screen_does_not_hide_the_rest() {
+    let body = "<div style='height:100vh;background:#f00'></div>\
+                <div style='height:5000px;background:#0f0'></div>\
+                <div style='height:100px;background:#00f'></div>";
+    // Qt loses the rest: issue #112.
+    for backend in backends().iter().filter(|name| *name != "qt") {
+        let picture = page_png(backend, &[], body);
+        assert_eq!(picture.dimensions(), (1024, 768 + 5100));
+        for (y, colour) in [
+            (760, [255, 0, 0]),
+            (775, [0, 255, 0]),
+            (5760, [0, 255, 0]),
+            (5860, [0, 0, 255]),
+        ] {
+            let pixel = picture.get_pixel(500, y);
+            assert!(is_near(pixel, colour), "{backend}, {y}: {pixel:?}");
+        }
+    }
+}
+
+#[test]
+fn scroll_bars_take_no_room_in_a_picture() {
+    // With a style of their own they are there on every system.
+    let body = "<style>::-webkit-scrollbar { width: 30px; background: #f00 }</style>\
+                <div style='height:3000px;margin-left:50%;background:#00f'></div>";
+    for backend in backends() {
+        let picture = page_png(&backend, &["--height", "300"], body);
+        for (x, colour) in [
+            (505, [255, 255, 255]),
+            (520, [0, 0, 255]),
+            (1020, [0, 0, 255]),
+        ] {
+            let pixel = picture.get_pixel(x, 100);
+            assert!(is_near(pixel, colour), "{backend}, {x}: {pixel:?}");
+        }
     }
 }
 
@@ -475,15 +583,13 @@ fn image_options_without_effect_are_reported() {
         (&["--width", "400"], "--width"),
     ];
     for backend in backends() {
-        let mut followed = vec![
+        let followed = [
             "--disable-smart-width",
+            "--height",
             "--javascript-delay",
             "--quality",
             "--width",
         ];
-        if backend != "chrome" {
-            followed.push("--height");
-        }
         let pages = Pages::new();
         let page = pages.add("page.html", "<p>Hello</p>");
         assert_reported(
@@ -603,12 +709,6 @@ mod qt {
         pdf(args, &[&page, &pages.output("out.pdf")])
     }
 
-    fn qt_png(args: &[&str], body: &str) -> image::RgbImage {
-        let pages = Pages::new();
-        let page = pages.add("page.html", body);
-        png(args, &[&page, &pages.output("out.png")])
-    }
-
     #[test]
     fn is_the_default_and_prints_on_a4() {
         let doc = qt_pdf(&[], "<p>Hello</p>");
@@ -661,30 +761,5 @@ mod qt {
         let body = "<p id=p></p><script>alert('Hello');\
                     p.textContent = confirm('Sure?') + prompt('Name?', 'Me')</script>";
         assert_eq!(text(&qt_pdf(&[], body), 1), "trueMe");
-    }
-
-    #[test]
-    fn a_picture_is_as_large_as_the_page() {
-        let picture = qt_png(&[], "<div style='height:300px'></div>");
-        assert_eq!(picture.dimensions(), (1024, 300));
-
-        // Taller than anything a screen or a graphics card has room for.
-        let tall = "<div style='height:19990px'></div>\
-                    <div style='height:10px;background:#f00'></div>";
-        let picture = qt_png(&["--width", "200"], tall);
-        assert_eq!(picture.dimensions(), (200, 20000));
-        assert!(is_near(picture.get_pixel(100, 19995), [255, 0, 0]));
-        assert!(is_near(picture.get_pixel(100, 19980), [255, 255, 255]));
-    }
-
-    #[test]
-    fn picture_size_options_are_followed() {
-        let wide = "<div style='height:100px;width:600px'></div>";
-        let picture = qt_png(&["--width", "400"], wide);
-        assert_eq!(picture.dimensions(), (600, 100));
-        let picture = qt_png(&["--width", "400", "--disable-smart-width"], wide);
-        assert_eq!(picture.dimensions(), (400, 100));
-        let picture = qt_png(&["--width", "400", "--height", "250"], "<p>Hello</p>");
-        assert_eq!(picture.dimensions(), (400, 250));
     }
 }

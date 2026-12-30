@@ -148,7 +148,7 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     if (width > 0 && height > 0) {
         GtkWidget *window = gtk_offscreen_window_new();
-        gtk_window_set_default_size(GTK_WINDOW(window), width, height);
+        gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
         gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
         gtk_widget_show_all(window);
     }
@@ -405,53 +405,184 @@ static cairo_status_t png_write_cb(void *closure, const unsigned char *data,
     return CAIRO_STATUS_SUCCESS;
 }
 
+/* Take a picture of the view or of all of the page.  NULL is an error. */
+static cairo_surface_t *take_snapshot(WebKitWebView *wv, GMainLoop *loop,
+                                      WebKitSnapshotRegion region) {
+    SnapCtx ctx = { .loop = loop, .done = FALSE, .surface = NULL };
+    ctx.msg[0] = '\0';
+
+    guint timer = g_timeout_add_seconds(30, snap_timeout, &ctx);
+    webkit_web_view_get_snapshot(wv, region, WEBKIT_SNAPSHOT_OPTIONS_NONE,
+                                 NULL /* cancellable */,
+                                 on_snapshot_ready, &ctx);
+    g_main_loop_run(loop);
+    g_source_remove(timer);
+
+    if (ctx.surface && cairo_surface_status(ctx.surface) != CAIRO_STATUS_SUCCESS) {
+        snprintf(ctx.msg, sizeof(ctx.msg), "%s",
+                 cairo_status_to_string(cairo_surface_status(ctx.surface)));
+        cairo_surface_destroy(ctx.surface);
+        ctx.surface = NULL;
+    }
+    if (!ctx.surface) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "snapshot failed: %s",
+                 ctx.msg[0] ? ctx.msg : "unknown error");
+    }
+    return ctx.surface;
+}
+
+/* Resize the view, and wait until the page is laid out for it: that happens in
+ * another process, which gets the size some time later. */
+static int resize_view(WebKitWebView *wv, GMainLoop *loop,
+                       int width, int height) {
+    gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
+    for (int attempt = 0; attempt < 200; attempt++) {
+        g_timeout_add(20, js_delay_done, loop);
+        g_main_loop_run(loop);
+
+        cairo_surface_t *view =
+            take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_VISIBLE);
+        if (!view) return WK_ERR_RENDER;
+        gboolean is_resized =
+            cairo_image_surface_get_width(view) == width &&
+            cairo_image_surface_get_height(view) == height;
+        cairo_surface_destroy(view);
+        if (is_resized) return WK_OK;
+    }
+    snprintf(wk_err_buf, sizeof(wk_err_buf),
+             "WebKit did not lay the page out for %d x %d pixels",
+             width, height);
+    return WK_ERR_RENDER;
+}
+
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+typedef struct {
+    GMainLoop *loop;
+    int        width;
+    int        height;
+} SizeCtx;
+
+static void on_size_ready(GObject *src, GAsyncResult *res, gpointer data) {
+    SizeCtx *ctx = data;
+    JSCValue *size = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, NULL);
+    if (size) {
+        JSCValue *width  = jsc_value_object_get_property_at_index(size, 0);
+        JSCValue *height = jsc_value_object_get_property_at_index(size, 1);
+        ctx->width  = jsc_value_to_int32(width);
+        ctx->height = jsc_value_to_int32(height);
+        g_object_unref(width);
+        g_object_unref(height);
+        g_object_unref(size);
+    }
+    g_main_loop_quit(ctx->loop);
+}
+#endif
+
+/* Width and height of all of the page, which is at least as large as the
+ * view. */
+static int page_size(WebKitWebView *wv, GMainLoop *loop,
+                     int *width, int *height) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    if (webkit_settings_get_enable_javascript(webkit_web_view_get_settings(wv))) {
+        SizeCtx ctx = { .loop = loop, .width = 0, .height = 0 };
+        webkit_web_view_evaluate_javascript(wv, WK_PAGE_SIZE_SCRIPT, -1, NULL,
+                                            NULL, NULL, on_size_ready, &ctx);
+        g_main_loop_run(loop);
+        if (ctx.width > 0 && ctx.height > 0) {
+            *width  = ctx.width;
+            *height = ctx.height;
+            return WK_OK;
+        }
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "WebKit did not say how large the page is");
+        return WK_ERR_RENDER;
+    }
+#endif
+    /* Without JavaScript our own scripts do not run either.  This does not
+     * tell whether the page can be scrolled sideways. */
+    cairo_surface_t *page =
+        take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
+    if (!page) return WK_ERR_RENDER;
+    *width  = cairo_image_surface_get_width(page);
+    *height = cairo_image_surface_get_height(page);
+    cairo_surface_destroy(page);
+    return WK_OK;
+}
+
+/* Give the view the size of the picture, and say what that is. */
+static int fit_view(WebKitWebView *wv, GMainLoop *loop, gboolean smart_width,
+                    gboolean whole_page, int *width, int *height) {
+    int page_width, page_height;
+    int rc = page_size(wv, loop, &page_width, &page_height);
+    if (rc != WK_OK) return rc;
+    if (smart_width && page_width > *width) {
+        *width = page_width;
+        rc = resize_view(wv, loop, *width, *height);
+        if (rc != WK_OK) return rc;
+        rc = page_size(wv, loop, &page_width, &page_height);
+        if (rc != WK_OK) return rc;
+    }
+    if (!whole_page) return WK_OK;
+
+    /* As high as the page, unless that makes the page higher: something in it
+     * is as high as the view then, and would push the rest out. */
+    *height = page_height;
+    rc = resize_view(wv, loop, *width, *height);
+    if (rc != WK_OK) return rc;
+    rc = page_size(wv, loop, &page_width, &page_height);
+    if (rc != WK_OK || page_height <= *height) return rc;
+
+    rc = resize_view(wv, loop, *width, WK_SCREEN_HEIGHT);
+    if (rc != WK_OK) return rc;
+    return page_size(wv, loop, &page_width, height);
+}
+
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
+                  int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
                   unsigned char **out_data, size_t *out_len) {
     wk_err_buf[0] = '\0';
 
+    /* Low at first, as the original does it: a page is not lower than its
+     * view. */
+    int width  = viewport_width;
+    int height = viewport_height > 0 ? viewport_height : 10;
+
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url,
-                       viewport_width  > 0 ? viewport_width  : 1280,
-                       viewport_height > 0 ? viewport_height : 960,
-                       js_delay_ms, enable_javascript, NULL, &wv, &loop);
+    int rc = load_page(url, width, height, js_delay_ms, enable_javascript,
+                       WK_HIDE_SCROLL_BARS, &wv, &loop);
     if (rc != WK_OK) return rc;
 
-    /* Take a snapshot. */
-    SnapCtx sctx = { .loop = loop, .done = FALSE, .surface = NULL };
-    sctx.msg[0] = '\0';
-
-    guint stimer = g_timeout_add_seconds(30, snap_timeout, &sctx);
-
-    webkit_web_view_get_snapshot(
-        wv,
-        WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT,
-        WEBKIT_SNAPSHOT_OPTIONS_NONE,
-        NULL,               /* cancellable */
-        on_snapshot_ready,
-        &sctx);
-
-    g_main_loop_run(loop);
-    g_source_remove(stimer);
-
-    if (!sctx.surface) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf),
-                 "snapshot failed: %s",
-                 sctx.msg[0] ? sctx.msg : "unknown error");
-        close_page(wv, loop);
-        return WK_ERR_RENDER;
+    rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,
+                  &width, &height);
+    cairo_surface_t *page = NULL;
+    if (rc == WK_OK) {
+        page = take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
+        if (!page) rc = WK_ERR_RENDER;
     }
+    close_page(wv, loop);
+    if (rc != WK_OK) return rc;
+
+    /* The page can be larger than the picture. */
+    cairo_surface_t *picture =
+        cairo_image_surface_create(CAIRO_FORMAT_RGB24, width, height);
+    cairo_t *cr = cairo_create(picture);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_set_source_surface(cr, page, 0, 0);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(page);
 
     /* Encode cairo_surface_t → PNG in memory. */
     PngBuf pb = { .buf = NULL, .len = 0, .cap = 0 };
     cairo_status_t cs =
-        cairo_surface_write_to_png_stream(sctx.surface, png_write_cb, &pb);
-    cairo_surface_destroy(sctx.surface);
-
-    close_page(wv, loop);
+        cairo_surface_write_to_png_stream(picture, png_write_cb, &pb);
+    cairo_surface_destroy(picture);
 
     if (cs != CAIRO_STATUS_SUCCESS || !pb.buf) {
         free(pb.buf);
