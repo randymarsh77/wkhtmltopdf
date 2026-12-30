@@ -445,7 +445,6 @@ fn assert_media_types(backend: &str, args: &[&str], page: &Path) {
         println!("{backend} {option}");
         let args = [&["--backend", backend, option], args].concat();
         let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[page, &out]);
-        println!("{}", String::from_utf8_lossy(&output.stderr));
         let doc = Document::load(&out).expect("a PDF");
         assert_eq!(text(&doc, 1), expected, "{backend} {option}");
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -228,11 +228,8 @@ typedef struct {
 
 static void on_answer(GObject *src, GAsyncResult *res, gpointer data) {
     AnswerCtx *ctx = data;
-    GError *dbg = NULL;
     JSCValue *value = webkit_web_view_evaluate_javascript_finish(
-        WEBKIT_WEB_VIEW(src), res, &dbg);
-    g_printerr("DEBUG error=%s value=%s\n", dbg ? dbg->message : "-",
-               value ? jsc_value_to_string(value) : "-");
+        WEBKIT_WEB_VIEW(src), res, NULL);
     if (value) {
         if (jsc_value_is_string(value)) ctx->answer = jsc_value_to_string(value);
         g_object_unref(value);
@@ -306,12 +303,7 @@ static char *use_screen_styles(WebKitWebView *wv, GMainLoop *loop,
     g_free(evaluate(wv, loop, script));
     char *call = g_strdup("screenStyles()");
     while (call) {
-        g_free(evaluate(wv, loop,
-            "typeof screenStyles + ' ' + document.URL + ' ' + document.styleSheets.length + ' ' + document.readyState"
-            " + ' ' + [...document.styleSheets].map(s => { try { return s.media.mediaText + ':' + [...s.cssRules].map(r => r.cssText).join('|') } catch (e) { return String(e) } })"));
         char *answer = evaluate(wv, loop, call);
-        g_free(evaluate(wv, loop,
-            "innerWidth + ' ' + [...document.styleSheets].map(s => { try { return s.media.mediaText + ':' + [...s.cssRules].map(r => r.cssText).join('|') } catch (e) { return String(e) } })"));
         g_clear_pointer(&call, g_free);
         if (!g_strcmp0(answer, "wait")) {
             g_timeout_add(20, js_delay_done, loop);
