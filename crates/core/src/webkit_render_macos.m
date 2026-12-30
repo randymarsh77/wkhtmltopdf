@@ -273,10 +273,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         if (rc != WK_OK) return rc;
 
         /* What the page's own rules may not change. */
-        NSString *css = [NSString stringWithFormat:
-            @"@page { margin: %fmm %fmm %fmm %fmm !important }",
-            opts->margin_top_mm, opts->margin_right_mm,
-            opts->margin_bottom_mm, opts->margin_left_mm];
+        NSString *css = [NSString stringWithUTF8String:opts->css];
         if (@available(macOS 13.3, *)) {
             /* Not an element, which the page's content security policy could
              * forbid. */

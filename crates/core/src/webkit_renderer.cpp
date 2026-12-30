@@ -508,6 +508,23 @@ rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
         apply_settings(*page.settings(), request);
         page.load_and_wait(request);
 
+        // Otherwise the page's own @page rules win over the options.  Not an
+        // element, which its content security policy could forbid.
+        page.evaluate(
+            QStringLiteral(
+                "{ const sheet = new CSSStyleSheet(); sheet.replaceSync('@page {"
+                "  size: %1in %2in !important;"
+                "  margin: %3mm %4mm %5mm %6mm !important }');"
+                "  document.adoptedStyleSheets ="
+                "    [...document.adoptedStyleSheets, sheet] }")
+                .arg(inches(geometry.page_width_mm))
+                .arg(inches(geometry.page_height_mm))
+                .arg(geometry.margin_top_mm)
+                .arg(geometry.margin_right_mm)
+                .arg(geometry.margin_bottom_mm)
+                .arg(geometry.margin_left_mm),
+            QWebEngineScript::ApplicationWorld);
+
         // Shared for the same reason as in `evaluate`.
         const auto pdf = std::make_shared<std::optional<QByteArray>>();
         page.printToPdf([pdf](const QByteArray &bytes) { *pdf = bytes; },

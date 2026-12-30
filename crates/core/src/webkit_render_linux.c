@@ -85,6 +85,24 @@ static gboolean load_timeout(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+/* Nobody is there to answer a dialog, so accept what the page suggests. */
+static gboolean on_script_dialog(WebKitWebView *wv, WebKitScriptDialog *dialog,
+                                 gpointer data) {
+    switch (webkit_script_dialog_get_dialog_type(dialog)) {
+    case WEBKIT_SCRIPT_DIALOG_CONFIRM:
+    case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM:
+        webkit_script_dialog_confirm_set_confirmed(dialog, TRUE);
+        break;
+    case WEBKIT_SCRIPT_DIALOG_PROMPT:
+        webkit_script_dialog_prompt_set_text(
+            dialog, webkit_script_dialog_prompt_get_default_text(dialog));
+        break;
+    default:
+        break;
+    }
+    return TRUE;   /* handled: do not show it */
+}
+
 /* ── JS-delay helper ─────────────────────────────────────────────────────── */
 
 static gboolean js_delay_done(gpointer data) {
@@ -102,16 +120,28 @@ static void close_page(WebKitWebView *wv, GMainLoop *loop) {
 }
 
 /* A picture needs a view with a size, which it gets from an off-screen
- * window.  Printing does not: pass 0 for both. */
+ * window.  Printing does not: pass 0 for both.
+ * css is a style sheet to add to the page, or NULL. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
-                     int enable_javascript, WebKitWebView **out_wv,
+                     int enable_javascript, const char *css,
+                     WebKitWebView **out_wv,
                      GMainLoop **out_loop) {
     int rc = ensure_gtk();
     if (rc != WK_OK) return rc;
 
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
 
-    WebKitWebView *wv = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    WebKitUserContentManager *content = webkit_user_content_manager_new();
+    if (css) {
+        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+            css, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+        webkit_user_content_manager_add_style_sheet(content, sheet);
+        webkit_user_style_sheet_unref(sheet);
+    }
+    WebKitWebView *wv = WEBKIT_WEB_VIEW(
+        webkit_web_view_new_with_user_content_manager(content));
+    g_object_unref(content);
     g_object_ref_sink(wv);
     webkit_settings_set_enable_javascript(webkit_web_view_get_settings(wv),
                                           enable_javascript != 0);
@@ -130,6 +160,8 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
                      G_CALLBACK(on_load_changed), &ctx);
     g_signal_connect(wv, "load-failed",
                      G_CALLBACK(on_load_failed), &ctx);
+    g_signal_connect(wv, "script-dialog",
+                     G_CALLBACK(on_script_dialog), NULL);
 
     guint timer = g_timeout_add_seconds(60, load_timeout, &ctx);
 
@@ -215,7 +247,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, 0, 0, opts->js_delay_ms,
-                       opts->enable_javascript, &wv, &loop);
+                       opts->enable_javascript, opts->css, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Create temp file path for the PDF output. */
@@ -385,7 +417,7 @@ int wk_render_png(const char *url,
     int rc = load_page(url,
                        viewport_width  > 0 ? viewport_width  : 1280,
                        viewport_height > 0 ? viewport_height : 960,
-                       js_delay_ms, enable_javascript, &wv, &loop);
+                       js_delay_ms, enable_javascript, NULL, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     /* Take a snapshot. */

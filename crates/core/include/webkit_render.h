@@ -41,6 +41,8 @@ typedef struct {
     /* Use the page's print styles instead of its screen styles.  Only macOS
      * looks at this: WebKitGTK always prints with the print styles. */
     int    print_media_type;
+    /* Style sheet to add to the page.  It has no quotes and no newlines. */
+    const char *css;
 } WkPdfOptions;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
