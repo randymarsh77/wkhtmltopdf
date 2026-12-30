@@ -1,6 +1,6 @@
 name: wkhtmltopdf
 description: >
-  Convert an HTML file or URL to PDF (or image) using wkhtmltopdf built
+  Convert an HTML file or URL to PDF or an image using wkhtmltopdf built
   against Qt6 WebEngine.
 
 branding:
@@ -14,15 +14,18 @@ inputs:
     required: true
   output:
     description: >
-      Path where the generated PDF (or image) file should be written.
+      Path of the file to write. A name that ends in .png, .jpg, .jpeg, .bmp
+      or .svg gives an image of that format, any other a PDF.
     required: true
   args:
     description: >
-      Extra arguments forwarded verbatim to the wkhtmltopdf binary (e.g.
-      --orientation Landscape --margin-top 10mm).
+      Extra arguments for wkhtmltopdf, or for wkhtmltoimage when the output is
+      an image, for example --orientation Landscape --title "My report".
+      Quote a value that contains spaces.
     required: false
     default: ""
 
 runs:
   using: docker
-  image: Dockerfile
+  # GitHub builds it from the directory it is in, so that is the repository.
+  image: ../Dockerfile
