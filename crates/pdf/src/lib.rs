@@ -11,6 +11,7 @@
 //! in the [`PdfGlobal`] settings.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lopdf::{dictionary, Bookmark as LopdfBookmark, Document, Object};
@@ -50,6 +51,7 @@ pub struct PdfConverter {
     global: PdfGlobal,
     objects: Vec<PdfObject>,
     backend: wkhtmltopdf_settings::RenderBackend,
+    page_warnings: Mutex<Vec<String>>,
 }
 
 impl PdfConverter {
@@ -59,6 +61,7 @@ impl PdfConverter {
             global,
             objects: Vec::new(),
             backend: wkhtmltopdf_settings::RenderBackend::default(),
+            page_warnings: Mutex::default(),
         }
     }
 
@@ -68,12 +71,28 @@ impl PdfConverter {
             global,
             objects: Vec::new(),
             backend,
+            page_warnings: Mutex::default(),
         }
     }
 
     /// Add a page object (HTML source) to the conversion.
     pub fn add_object(&mut self, object: PdfObject) {
         self.objects.push(object);
+    }
+
+    /// What the last conversion could not do for a page as it was asked to.
+    ///
+    /// Unlike [`Converter::warnings`], which tells what is known before, these
+    /// depend on the pages.
+    pub fn page_warnings(&self) -> Vec<String> {
+        self.lock_page_warnings().clone()
+    }
+
+    fn lock_page_warnings(&self) -> MutexGuard<'_, Vec<String>> {
+        // A list is whole whatever happened to another thread.
+        self.page_warnings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Return the global settings.
@@ -123,6 +142,7 @@ impl PdfConverter {
             let page = PageSource::open(page)?;
 
             opts.js_delay = object.load.js_delay;
+            opts.print_media_type = object.load.print_media_type;
             let pdf_bytes = chrome_print_to_pdf(page.input(), &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
@@ -178,10 +198,11 @@ impl PdfConverter {
             opts.js_delay_ms = object.load.js_delay;
             opts.enable_javascript = object.web.enable_javascript;
             opts.print_media_type = object.load.print_media_type;
-            let pdf_bytes = webkit_print_to_pdf(page.input(), &opts)
+            let printed = webkit_print_to_pdf(page.input(), &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
-            pdf_parts.push(pdf_bytes);
+            self.lock_page_warnings().extend(printed.warnings);
+            pdf_parts.push(printed.pdf);
         }
 
         if pdf_parts.is_empty() {
@@ -216,10 +237,11 @@ impl PdfConverter {
         for object in self.objects.iter().filter(|o| !o.is_table_of_content) {
             let Some(page) = &object.page else { continue };
             let page = PageSource::open(page)?;
-            let pdf = HeadlessRenderer::from_settings(&object.web, &object.load)
+            let printed = HeadlessRenderer::from_settings(&object.web, &object.load)
                 .and_then(|renderer| renderer.print_to_pdf(page.input(), &geometry))
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
-            parts.push(pdf);
+            self.lock_page_warnings().extend(printed.warnings);
+            parts.push(printed.pdf);
         }
         if parts.is_empty() {
             return Err(ConvertError::Render(
@@ -480,6 +502,7 @@ impl Converter for PdfConverter {
     /// The resulting pages are assembled into a single document with the
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
+        self.lock_page_warnings().clear();
         for object in &self.objects {
             refuse_lost_protection(self.backend, &object.web, &object.load)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;

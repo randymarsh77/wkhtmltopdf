@@ -79,6 +79,7 @@ fn build_qt_backend() {
         "Core",
         "Gui",
         "Widgets",
+        "Network",
         "WebEngineCore",
         "WebEngineWidgets",
     ];

@@ -16,11 +16,15 @@
 #include <QEventLoop>
 #include <QImage>
 #include <QMarginsF>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPixmap>
 #include <QRandomGenerator>
 #include <QString>
+#include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
@@ -438,6 +442,59 @@ QImage take_picture(QWebEngineView &view, Page &page) {
     return wait_for_mark(false);
 }
 
+/// The answer to a page that asks for a style sheet: see screen_styles.js.
+QString load_style_sheet(Page &page, QNetworkAccessManager &network,
+                         const QUrl &url) {
+    // Qt keeps local pages from loading it, so it has no part in the page.
+    if (page.url().isLocalFile() && url.scheme().startsWith(QLatin1String("http")) &&
+        !page.settings()->testAttribute(
+            QWebEngineSettings::LocalContentCanAccessRemoteUrls)) {
+        return QStringLiteral("screenStyles(null)");
+    }
+    QNetworkRequest request(url);
+    // Some servers send every browser something else.
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      page.profile()->httpUserAgent());
+    request.setTransferTimeout(30000);
+    const std::unique_ptr<QNetworkReply> reply(network.get(request));
+    page.wait_until([&] { return reply->isFinished(); });
+    // As strict as browsers are with what comes from elsewhere.
+    const bool is_css =
+        url.isLocalFile()
+            ? url.path().endsWith(QLatin1String(".css"), Qt::CaseInsensitive)
+            : reply->header(QNetworkRequest::ContentTypeHeader)
+                  .toString()
+                  .startsWith(QLatin1String("text/css"), Qt::CaseInsensitive);
+    if (reply->error() != QNetworkReply::NoError || !is_css) {
+        return QStringLiteral("screenStyles(null)");
+    }
+    return QStringLiteral("screenStyles('%1', '%2')")
+        .arg(QString::fromLatin1(reply->readAll().toBase64()),
+             QString::fromLatin1(reply->url().toEncoded().toBase64()));
+}
+
+/// Make the page print with its screen styles, which Qt has no setting for.
+/// Returns the URLs of what may still apply its print styles.
+QStringList use_screen_styles(Page &page, const QString &script) {
+    page.evaluate(script, QWebEngineScript::ApplicationWorld);
+    QNetworkAccessManager network;
+    QString call = QStringLiteral("screenStyles()");
+    for (;;) {
+        const QString answer =
+            page.evaluate(call, QWebEngineScript::ApplicationWorld).toString();
+        call = QStringLiteral("screenStyles()");
+        if (answer == QLatin1String("wait")) {
+            page.pause(20);
+        } else if (answer.startsWith(QLatin1String("load "))) {
+            call = load_style_sheet(page, network, QUrl(answer.mid(5)));
+        } else if (answer.startsWith(QLatin1String("done"))) {
+            return answer.split(QLatin1Char('\n')).mid(1);
+        } else {
+            return {page.url().toString()};
+        }
+    }
+}
+
 } // namespace
 
 rust::Vec<uint8_t> render_png(const QtPageRequest &request,
@@ -488,9 +545,11 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
     });
 }
 
-rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
-                              const QtPdfGeometry &geometry) {
-    return render_on_qt_thread(request.sandbox, [&] {
+QtPrintedPage render_pdf(const QtPageRequest &request,
+                         const QtPdfGeometry &geometry,
+                         rust::Str screen_styles) {
+    QtPrintedPage printed;
+    printed.pdf = render_on_qt_thread(request.sandbox, [&] {
         // In whole points, as the original writes them.  Chromium rounds down,
         // and Qt replaces a size within half a point of one it knows, such as
         // A4, by its own, which is a fraction less than that.  So stay more than
@@ -514,7 +573,23 @@ rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
         QWebEngineProfile profile; // off the record
         Page page(&profile, request.debug_javascript);
         apply_settings(*page.settings(), request);
+
+        // On screen the page is as wide as it will be on paper.  Without a view
+        // its scripts see a width of 0.
+        QWebEngineView view;
+        view.setPage(&page);
+        view.setAttribute(Qt::WA_DontShowOnScreen);
+        view.resize((layout.paintRect(QPageLayout::Inch).size() * 96).toSize());
+        view.show();
         page.load_and_wait(request);
+
+        if (!screen_styles.empty()) {
+            const QString script = QString::fromUtf8(
+                screen_styles.data(), static_cast<int>(screen_styles.size()));
+            for (const QString &url : use_screen_styles(page, script)) {
+                printed.unread.push_back(url.toStdString());
+            }
+        }
 
         // Otherwise the page's own @page rules win over the options.  Not an
         // element, which its content security policy could forbid.
@@ -543,6 +618,7 @@ rust::Vec<uint8_t> render_pdf(const QtPageRequest &request,
         }
         return **pdf;
     });
+    return printed;
 }
 
 } // namespace wkhtmltopdf

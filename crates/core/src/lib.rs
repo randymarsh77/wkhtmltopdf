@@ -13,7 +13,7 @@ pub mod renderer;
 pub mod webkit;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use renderer::{
-    HeadlessRenderer, HtmlInput, PageGeometry, RenderError, RenderedPage, Renderer,
+    HeadlessRenderer, HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer,
 };
 pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 

@@ -119,11 +119,23 @@ static void close_page(WebKitWebView *wv, GMainLoop *loop) {
     g_main_loop_unref(loop);
 }
 
-/* A picture needs a view with a size, which it gets from an off-screen
- * window.  Printing does not: pass 0 for both.
- * css is a style sheet to add to the page, or NULL. */
+/* Remember what the page loads, by the URL it asked for. */
+static void on_resource_load_started(WebKitWebView *wv,
+                                     WebKitWebResource *resource,
+                                     WebKitURIRequest *request, gpointer data) {
+    g_hash_table_insert(data, g_strdup(webkit_uri_request_get_uri(request)),
+                        g_object_ref(resource));
+}
+
+/* Where scripts of ours run, so that the page cannot see them. */
+static const char *const kWorld = "wkhtmltopdf";
+
+/* The view gets its size from an off-screen window.
+ * css is a style sheet to add to the page, or NULL.
+ * resources gets the WebKitWebResources of the page by URL, or is NULL. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
                      int enable_javascript, const char *css,
+                     GHashTable *resources,
                      WebKitWebView **out_wv,
                      GMainLoop **out_loop) {
     int rc = ensure_gtk();
@@ -133,9 +145,12 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     WebKitUserContentManager *content = webkit_user_content_manager_new();
     if (css) {
-        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+        /* In our world, which then lasts as long as the view.  Since
+         * WebKitGTK 2.52 one that nothing belongs to is gone after a script,
+         * with all that the script has left in it. */
+        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new_for_world(
             css, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-            WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+            WEBKIT_USER_STYLE_LEVEL_USER, kWorld, NULL, NULL);
         webkit_user_content_manager_add_style_sheet(content, sheet);
         webkit_user_style_sheet_unref(sheet);
     }
@@ -143,15 +158,21 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
         webkit_web_view_new_with_user_content_manager(content));
     g_object_unref(content);
     g_object_ref_sink(wv);
-    webkit_settings_set_enable_javascript(webkit_web_view_get_settings(wv),
-                                          enable_javascript != 0);
-
-    if (width > 0 && height > 0) {
-        GtkWidget *window = gtk_offscreen_window_new();
-        gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
-        gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
-        gtk_widget_show_all(window);
+    WebKitSettings *settings = webkit_web_view_get_settings(wv);
+    webkit_settings_set_enable_javascript(settings, enable_javascript != 0);
+    /* Without them nothing of the page can run while a script of ours does:
+     * see use_screen_styles. */
+    webkit_settings_set_enable_javascript_markup(settings,
+                                                 enable_javascript != 0);
+    if (resources) {
+        g_signal_connect(wv, "resource-load-started",
+                         G_CALLBACK(on_resource_load_started), resources);
     }
+
+    GtkWidget *window = gtk_offscreen_window_new();
+    gtk_widget_set_size_request(GTK_WIDGET(wv), width, height);
+    gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
+    gtk_widget_show_all(window);
 
     LoadCtx ctx = { .loop = loop, .done = FALSE, .failed = FALSE };
     ctx.msg[0] = '\0';
@@ -203,6 +224,113 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     return WK_OK;
 }
 
+/* ── Screen styles ───────────────────────────────────────────────────────── */
+
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+typedef struct {
+    GMainLoop *loop;
+    char      *answer;
+} AnswerCtx;
+
+static void on_answer(GObject *src, GAsyncResult *res, gpointer data) {
+    AnswerCtx *ctx = data;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, NULL);
+    if (value) {
+        if (jsc_value_is_string(value)) ctx->answer = jsc_value_to_string(value);
+        g_object_unref(value);
+    }
+    g_main_loop_quit(ctx->loop);
+}
+
+/* Evaluate a script in our world.  Gives the string it returns, to be freed, or
+ * NULL if it returns something else. */
+static char *evaluate(WebKitWebView *wv, GMainLoop *loop, const char *script) {
+    AnswerCtx ctx = { .loop = loop, .answer = NULL };
+    webkit_web_view_evaluate_javascript(wv, script, -1, kWorld, NULL, NULL,
+                                        on_answer, &ctx);
+    g_main_loop_run(loop);
+    return ctx.answer;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    guchar    *data;
+    gsize      length;
+} DataCtx;
+
+static void on_resource_data(GObject *src, GAsyncResult *res, gpointer data) {
+    DataCtx *ctx = data;
+    ctx->data = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(src),
+                                                    res, &ctx->length, NULL);
+    g_main_loop_quit(ctx->loop);
+}
+
+/* The answer to a page that asks for a style sheet, to be freed: see
+ * screen_styles.js. */
+static char *load_style_sheet(GMainLoop *loop, GHashTable *resources,
+                              const char *url) {
+    WebKitWebResource *resource = g_hash_table_lookup(resources, url);
+    WebKitURIResponse *response =
+        resource ? webkit_web_resource_get_response(resource) : NULL;
+    /* As strict as WebKit is with what comes from elsewhere. */
+    if (!response ||
+        g_strcmp0(webkit_uri_response_get_mime_type(response), "text/css")) {
+        return g_strdup("screenStyles(null)");
+    }
+    DataCtx ctx = { .loop = loop, .data = NULL, .length = 0 };
+    webkit_web_resource_get_data(resource, NULL, on_resource_data, &ctx);
+    g_main_loop_run(loop);
+    if (!ctx.data) return g_strdup("screenStyles(null)");
+
+    const char *base = webkit_web_resource_get_uri(resource);
+    char *text64 = g_base64_encode(ctx.data, ctx.length);
+    char *base64 = g_base64_encode((const guchar *)base, strlen(base));
+    char *call = g_strdup_printf("screenStyles('%s', '%s')", text64, base64);
+    g_free(base64);
+    g_free(text64);
+    g_free(ctx.data);
+    return call;
+}
+#endif
+
+/* Make the page print with its screen styles, which WebKitGTK has no setting
+ * for.  Gives a line for each URL that may still apply its print styles, or
+ * NULL. */
+static char *use_screen_styles(WebKitWebView *wv, GMainLoop *loop,
+                               GHashTable *resources, const char *script) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    /* Where scripts are disabled ours do not run either. */
+    WebKitSettings *settings = webkit_web_view_get_settings(wv);
+    gboolean enable_javascript = webkit_settings_get_enable_javascript(settings);
+    webkit_settings_set_enable_javascript(settings, TRUE);
+
+    char *unread = NULL;
+    g_free(evaluate(wv, loop, script));
+    char *call = g_strdup("screenStyles()");
+    while (call) {
+        char *answer = evaluate(wv, loop, call);
+        g_clear_pointer(&call, g_free);
+        if (!g_strcmp0(answer, "wait")) {
+            g_timeout_add(20, js_delay_done, loop);
+            g_main_loop_run(loop);
+            call = g_strdup("screenStyles()");
+        } else if (answer && g_str_has_prefix(answer, "load ")) {
+            call = load_style_sheet(loop, resources, answer + strlen("load "));
+        } else if (answer && g_str_has_prefix(answer, "done\n")) {
+            unread = strdup(answer + strlen("done\n"));
+        } else if (g_strcmp0(answer, "done")) {
+            unread = strdup(webkit_web_view_get_uri(wv));
+        }
+        g_free(answer);
+    }
+    webkit_settings_set_enable_javascript(settings, enable_javascript);
+    return unread;
+#else
+    return strdup(webkit_web_view_get_uri(wv));
+#endif
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * wk_render_pdf — HTML → PDF via WebKitPrintOperation
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -241,13 +369,32 @@ static gboolean print_timeout(gpointer data) {
 }
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
-                  unsigned char **out_data, size_t *out_len) {
+                  unsigned char **out_data, size_t *out_len,
+                  char **out_unread) {
     wk_err_buf[0] = '\0';
+    *out_unread = NULL;
+
+    /* On screen the page is as wide as it will be on paper.  Its scripts and
+     * media queries look at that, the latter also when it prints. */
+    const double mm2px = 96.0 / 25.4;
+    int width  = (int)((opts->page_width_mm - opts->margin_left_mm -
+                        opts->margin_right_mm) * mm2px);
+    int height = (int)((opts->page_height_mm - opts->margin_top_mm -
+                        opts->margin_bottom_mm) * mm2px);
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url, 0, 0, opts->js_delay_ms,
-                       opts->enable_javascript, opts->css, &wv, &loop);
+    GHashTable    *resources =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    int rc = load_page(url, MAX(width, 1), MAX(height, 1), opts->js_delay_ms,
+                       opts->enable_javascript, opts->css, resources, &wv,
+                       &loop);
+    char *unread = NULL;
+    if (rc == WK_OK && !opts->print_media_type) {
+        unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
+    }
+    if (wv) g_signal_handlers_disconnect_by_data(wv, resources);
+    g_hash_table_unref(resources);
     if (rc != WK_OK) return rc;
 
     /* Create temp file path for the PDF output. */
@@ -255,6 +402,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     int fd = mkstemp(tmp_path);
     if (fd < 0) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "mkstemp failed");
+        free(unread);
         close_page(wv, loop);
         return WK_ERR_IO;
     }
@@ -346,6 +494,11 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     g_object_unref(ps);
     close_page(wv, loop);
 
+    if (result == WK_OK) {
+        *out_unread = unread;
+    } else {
+        free(unread);
+    }
     return result;
 }
 
@@ -554,7 +707,7 @@ int wk_render_png(const char *url,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, js_delay_ms, enable_javascript,
-                       WK_HIDE_SCROLL_BARS, &wv, &loop);
+                       WK_HIDE_SCROLL_BARS, NULL, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,

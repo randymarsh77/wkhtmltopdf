@@ -178,6 +178,8 @@ pub struct ChromePdfOptions {
     pub no_sandbox: bool,
     /// Whether to generate a tagged (accessible) PDF.
     pub generate_tagged_pdf: bool,
+    /// Use the page's print styles instead of its screen styles.
+    pub print_media_type: bool,
 }
 
 impl Default for ChromePdfOptions {
@@ -194,6 +196,7 @@ impl Default for ChromePdfOptions {
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
+            print_media_type: false,
         }
     }
 }
@@ -204,6 +207,12 @@ pub fn chrome_print_to_pdf(
     opts: &ChromePdfOptions,
 ) -> Result<Vec<u8>, RenderError> {
     let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox)?;
+    // Before it loads, because its scripts can ask.
+    page.set_media_type(if opts.print_media_type {
+        "print"
+    } else {
+        "screen"
+    })?;
     page.load(
         &input.to_url_string(),
         Duration::from_millis(opts.js_delay.into()),

@@ -62,9 +62,11 @@ typedef struct {
     int    print_backgrounds;
     int    js_delay_ms;
     int    enable_javascript;
-    /* Use the page's print styles instead of its screen styles.  Only macOS
-     * looks at this: WebKitGTK always prints with the print styles. */
+    /* Use the page's print styles instead of its screen styles. */
     int    print_media_type;
+    /* The script screen_styles.js, for engines that have no setting for the
+     * screen styles. */
+    const char *screen_styles;
     /* Style sheet to add to the page.  It has no quotes and no newlines. */
     const char *css;
 } WkPdfOptions;
@@ -80,13 +82,17 @@ typedef struct {
  * @param out_data   On success, receives a malloc'd buffer with the PDF
  *                   bytes.  The caller must free it with wk_free().
  * @param out_len    On success, receives the length of *out_data.
+ * @param out_unread On success, receives NULL or a malloc'd string to free
+ *                   with wk_free(): a line for each URL that may still apply
+ *                   its print styles although they were not asked for.
  * @return           WK_OK on success; a negative WK_ERR_* code on failure.
  *                   Call wk_last_error() for a human-readable message.
  */
 int wk_render_pdf(const char *url,
                   const WkPdfOptions *opts,
                   unsigned char **out_data,
-                  size_t *out_len);
+                  size_t *out_len,
+                  char **out_unread);
 
 /**
  * Take a PNG picture of an HTML page via WebKit.

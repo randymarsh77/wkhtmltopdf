@@ -77,6 +77,33 @@ pub struct RenderedPage {
     pub mime_type: String,
 }
 
+/// A page that has been printed.
+#[derive(Debug, Clone)]
+pub struct PrintedPage {
+    /// The PDF document.
+    pub pdf: Vec<u8>,
+    /// What the engine could not do as it was asked to, for the user.
+    pub warnings: Vec<String>,
+}
+
+impl PrintedPage {
+    /// `unread` are the URLs that `screen_styles.js` could not do anything
+    /// about.
+    #[cfg(any(has_webkit, feature = "qt-webkit"))]
+    pub(crate) fn new<'a>(pdf: Vec<u8>, unread: impl IntoIterator<Item = &'a str>) -> Self {
+        let warnings = unread
+            .into_iter()
+            .map(|url| format!("print styles may apply in {url}, which could not be read"))
+            .collect();
+        Self { pdf, warnings }
+    }
+}
+
+/// Makes a page print with its screen styles in engines that have no setting
+/// for it.
+#[cfg(any(has_webkit, feature = "qt-webkit"))]
+pub(crate) const SCREEN_STYLES_SCRIPT: &str = include_str!("screen_styles.js");
+
 /// The view for a picture of all of a page that is higher the higher its view
 /// is, in CSS pixels.
 ///
@@ -184,6 +211,8 @@ pub struct HeadlessRenderer {
     pub load_images: bool,
     /// Print background colours and images.
     pub print_backgrounds: bool,
+    /// Print with the page's print styles instead of its screen styles.
+    pub print_media_type: bool,
     /// Allow browser plugins.
     pub enable_plugins: bool,
     /// Minimum font size, or the engine's default.
@@ -216,6 +245,7 @@ impl HeadlessRenderer {
             debug_javascript: false,
             load_images: true,
             print_backgrounds: true,
+            print_media_type: false,
             enable_plugins: false,
             minimum_font_size: None,
             default_encoding: None,
@@ -254,6 +284,7 @@ impl HeadlessRenderer {
             debug_javascript: load.debug_javascript,
             load_images: web.load_images,
             print_backgrounds: web.background,
+            print_media_type: load.print_media_type,
             enable_plugins: web.enable_plugins,
             minimum_font_size: web.minimum_font_size,
             default_encoding: web.default_encoding.clone(),
@@ -266,7 +297,7 @@ impl HeadlessRenderer {
         &self,
         input: &HtmlInput,
         geometry: &PageGeometry,
-    ) -> Result<Vec<u8>, RenderError> {
+    ) -> Result<PrintedPage, RenderError> {
         check_url_scheme(input)?;
 
         #[cfg(feature = "qt-webkit")]
@@ -280,7 +311,13 @@ impl HeadlessRenderer {
                 margin_bottom_mm: geometry.margin_bottom_mm,
                 margin_left_mm: geometry.margin_left_mm,
             },
+            if self.print_media_type {
+                ""
+            } else {
+                SCREEN_STYLES_SCRIPT
+            },
         )
+        .map(|printed| PrintedPage::new(printed.pdf, printed.unread.iter().map(String::as_str)))
         .map_err(|e| RenderError::RenderFailed(e.to_string()));
 
         #[cfg(not(feature = "qt-webkit"))]

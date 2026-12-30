@@ -128,6 +128,12 @@ impl ChromePage {
         Ok(page)
     }
 
+    /// Choose whose styles apply, `screen` or `print`, also when it prints.
+    pub(crate) fn set_media_type(&mut self, media: &str) -> Result<(), RenderError> {
+        self.call("Emulation.setEmulatedMedia", json!({ "media": media }))?;
+        Ok(())
+    }
+
     /// Load a page, and give its scripts `js_delay` more time after that.
     pub(crate) fn load(&mut self, url: &str, js_delay: Duration) -> Result<(), RenderError> {
         let result =
