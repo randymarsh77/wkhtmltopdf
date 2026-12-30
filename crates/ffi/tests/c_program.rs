@@ -354,12 +354,13 @@ fn title(document: &Document) -> String {
 fn names_of_the_original_are_followed() {
     for backend in backends() {
         let settings = [
-            ("documentTitle", "Prüfung"),
+            // Windows does not give a C program its arguments in UTF-8.
+            ("documentTitle", "The title"),
             ("orientation", "landscape"),
             ("resolution", "high"),
         ];
         let document = pdf_of(&backend, "<p>Hello</p>", &settings);
-        assert_eq!(title(&document), "Prüfung", "{backend}");
+        assert_eq!(title(&document), "The title", "{backend}");
     }
     for backend in browsers() {
         let body = "<style>@media print { #s { display: none } }\
@@ -378,16 +379,18 @@ fn names_of_the_original_are_followed() {
 
 #[test]
 fn margins_are_those_of_the_original_by_default() {
-    // This fits on A4 without margins, and not between those of 10 mm.
-    let body = "<div style=\"height:270mm\">Hello</div><div style=\"height:15mm\">End</div>";
+    // This fits on the page without margins, and not between those of 10 mm,
+    // also where webkit prints it 7% too large: see #105.
+    let body = "<div style=\"height:80mm\">Hello</div><div style=\"height:10mm\">End</div>";
+    let paper = [("size.width", "100mm"), ("size.height", "10cm")];
     for backend in browsers() {
-        let pages = |settings: &[_]| pdf_of(&backend, body, settings).get_pages().len();
+        let pages = |settings: &[_]| {
+            let settings = [&paper, settings].concat();
+            pdf_of(&backend, body, &settings).get_pages().len()
+        };
         assert_eq!(pages(&[]), 2, "{backend}");
-        let tight = [("margin.top", "0"), ("margin.bottom", "0mm")];
-        // webkit on macOS prints too large for this: see #105.
-        if !(backend == "webkit" && cfg!(target_os = "macos")) {
-            assert_eq!(pages(&tight), 1, "{backend}");
-        }
+        let none = [("margin.top", "0"), ("margin.bottom", "0mm")];
+        assert_eq!(pages(&none), 1, "{backend}");
     }
 }
 
