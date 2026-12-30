@@ -103,6 +103,26 @@ static WKWebViewConfiguration *new_configuration(int enable_javascript) {
     return config;
 }
 
+/* ── Run a script of ours and wait for it ────────────────────────────────── */
+
+static int run_script(WKWebView *webView, NSString *script) {
+    __block BOOL done = NO;
+    __block NSError *failure = nil;
+    [webView evaluateJavaScript:[script stringByAppendingString:@"; true"]
+              completionHandler:^(id result, NSError *error) {
+        failure = error;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    if (!done || failure) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "could not prepare the page for printing: %s",
+                 failure.localizedDescription.UTF8String ?: "timed out");
+        return WK_ERR_RENDER;
+    }
+    return WK_OK;
+}
+
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
 
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
@@ -143,13 +163,41 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     return WK_OK;
 }
 
+/* ── Print delegate ──────────────────────────────────────────────────────── */
+
+@interface WKPrintDelegate : NSObject
+@end
+
+@implementation WKPrintDelegate
+{
+    @public BOOL _printDone;
+    @public BOOL _printSucceeded;
+}
+
+- (void)printOperationDidRun:(NSPrintOperation *)operation
+                     success:(BOOL)success
+                 contextInfo:(void *)contextInfo {
+    _printSucceeded = success;
+    _printDone = YES;
+}
+
+@end
+
 /* ═══════════════════════════════════════════════════════════════════════════
- * wk_render_pdf — HTML → PDF via WKWebView + createPDFWithConfiguration
+ * wk_render_pdf — HTML → PDF via WKWebView's NSPrintOperation
  *
- * Uses the modern (macOS 11+) completion-handler API instead of the legacy
- * NSPrintOperation path, which hangs when run outside a fully-launched
- * Cocoa application.
+ * Printing splits the document into pages of the paper's size.  The other API,
+ * createPDFWithConfiguration, exports the view as one page however tall it is.
+ *
+ * -[NSPrintOperation runOperation] would block the run loop that WebKit needs
+ * to lay out the pages.  runOperationModalForWindow does not.
  * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* WebKit prints 1 CSS px as 0.8 pt, where Chromium prints 0.75 pt (1/96 inch).
+ * Neither NSPrintInfo.scalingFactor nor WKWebView.pageZoom puts that right:
+ * the page breaks do not take the first into account, so that AppKit cuts
+ * through lines, and WebKit ignores the second when it prints. */
+static const CGFloat kPxPerPt = 1.25;
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len) {
@@ -170,33 +218,48 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         }
 
-        /*
-         * createPDFWithConfiguration: paginates content into pages whose
-         * dimensions match the WKWebView's frame.  We therefore size the
-         * view to the requested *content area* (page minus margins) so
-         * that the resulting PDF pages contain properly reflowed text.
-         *
-         * mm → points: 1 pt = 25.4 / 72 mm.
-         */
-        double mm2pt = 72.0 / 25.4;
-        CGFloat contentW = (opts->page_width_mm
-                            - opts->margin_left_mm
-                            - opts->margin_right_mm) * mm2pt;
-        CGFloat contentH = (opts->page_height_mm
-                            - opts->margin_top_mm
-                            - opts->margin_bottom_mm) * mm2pt;
-        if (contentW < 72) contentW = 72;   /* 1 inch minimum */
-        if (contentH < 72) contentH = 72;
+        /* ── Paper ───────────────────────────────────────────────────── */
+        const double mm2pt = 72.0 / 25.4;
+        NSPrintInfo *info =
+            [[NSPrintInfo alloc] initWithDictionary:@{}];
+        info.paperSize = NSMakeSize(opts->page_width_mm * mm2pt,
+                                    opts->page_height_mm * mm2pt);
+        info.topMargin    = opts->margin_top_mm    * mm2pt;
+        info.bottomMargin = opts->margin_bottom_mm * mm2pt;
+        info.leftMargin   = opts->margin_left_mm   * mm2pt;
+        info.rightMargin  = opts->margin_right_mm  * mm2pt;
+        info.horizontallyCentered = NO;
+        info.verticallyCentered   = NO;
+
+        CGFloat contentW = info.paperSize.width
+                           - info.leftMargin - info.rightMargin;
+        CGFloat contentH = info.paperSize.height
+                           - info.topMargin - info.bottomMargin;
+        if (contentW <= 0 || contentH <= 0) {
+            snprintf(wk_err_buf, sizeof(wk_err_buf),
+                     "the margins leave no room on the page");
+            return WK_ERR_RENDER;
+        }
+
+        /* On screen the page is as wide as it will be on paper. */
+        NSRect frame = NSMakeRect(0, 0, contentW * kPxPerPt,
+                                  contentH * kPxPerPt);
 
         WKWebViewConfiguration *config =
             new_configuration(opts->enable_javascript);
-        WKWebView *webView =
-            [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, contentW, contentH)
-                               configuration:config];
+        if (@available(macOS 13.3, *)) {
+            config.preferences.shouldPrintBackgrounds =
+                opts->print_backgrounds != 0;
+        }
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
+                                                configuration:config];
+        if (@available(macOS 11.0, *)) {
+            webView.mediaType = opts->print_media_type ? @"print" : @"screen";
+        }
 
         /* Hidden window so the compositing layer is active. */
         NSWindow *window = [[NSWindow alloc]
-            initWithContentRect:NSMakeRect(0, 0, contentW, contentH)
+            initWithContentRect:frame
                       styleMask:NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
                           defer:NO];
@@ -209,42 +272,68 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         int rc = load_url(webView, delegate, url, opts->js_delay_ms);
         if (rc != WK_OK) return rc;
 
-        /* ── Generate PDF via the async API ──────────────────────────── */
-        __block NSData  *pdfData  = nil;
-        __block NSError *pdfError = nil;
-        __block BOOL     pdfDone  = NO;
+        /* What the page's own rules may not change. */
+        NSString *css = [NSString stringWithFormat:
+            @"@page { margin: %fmm %fmm %fmm %fmm !important }",
+            opts->margin_top_mm, opts->margin_right_mm,
+            opts->margin_bottom_mm, opts->margin_left_mm];
+        if (@available(macOS 13.3, *)) {
+            /* Not an element, which the page's content security policy could
+             * forbid. */
+            rc = run_script(webView, [NSString stringWithFormat:
+                @"{ const sheet = new CSSStyleSheet(); sheet.replaceSync('%@');"
+                 " document.adoptedStyleSheets ="
+                 " [...document.adoptedStyleSheets, sheet] }", css]);
+        } else {
+            /* There is no shouldPrintBackgrounds either. */
+            if (opts->print_backgrounds) {
+                css = [css stringByAppendingString:
+                    @" :root { -webkit-print-color-adjust: exact }"];
+            }
+            rc = run_script(webView, [NSString stringWithFormat:
+                @"{ const style = document.createElement('style');"
+                 " style.textContent = '%@';"
+                 " document.documentElement.appendChild(style) }", css]);
+        }
+        if (rc != WK_OK) return rc;
 
+        /* ── Print to a file ─────────────────────────────────────────── */
+        NSURL *file = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
+            URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"wkhtmltopdf-%@.pdf",
+                                           NSUUID.UUID.UUIDString]];
+        info.jobDisposition = NSPrintSaveJob;
+        info.dictionary[NSPrintJobSavingURL] = file;
+
+        WKPrintDelegate *printDelegate = [[WKPrintDelegate alloc] init];
         if (@available(macOS 11.0, *)) {
-            WKPDFConfiguration *pdfCfg =
-                [[WKPDFConfiguration alloc] init];
-            /* Default rect = entire web view, which is exactly what we want. */
-
-            [webView createPDFWithConfiguration:pdfCfg
-                              completionHandler:^(NSData *data,
-                                                  NSError *error) {
-                pdfData  = data;
-                pdfError = error;
-                pdfDone  = YES;
-            }];
+            NSPrintOperation *operation =
+                [webView printOperationWithPrintInfo:info];
+            operation.showsPrintPanel    = NO;
+            operation.showsProgressPanel = NO;
+            operation.jobTitle = webView.title;
+            /* WebKit leaves it empty, and AppKit prints nothing then. */
+            operation.view.frame = webView.bounds;
+            [operation runOperationModalForWindow:window
+                                         delegate:printDelegate
+                                   didRunSelector:@selector
+                                   (printOperationDidRun:success:contextInfo:)
+                                      contextInfo:NULL];
         }
 
-        spin_runloop_until(&pdfDone, 60.0);
+        spin_runloop_until(&printDelegate->_printDone, 120.0);
 
-        if (!pdfDone) {
+        NSData *pdfData = [NSData dataWithContentsOfURL:file];
+        [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+
+        if (!printDelegate->_printDone) {
             snprintf(wk_err_buf, sizeof(wk_err_buf),
-                     "PDF generation timed out after 60 s");
+                     "printing timed out after 120 s");
             return WK_ERR_RENDER;
         }
-        if (pdfError || !pdfData) {
+        if (!printDelegate->_printSucceeded || pdfData.length < 4) {
             snprintf(wk_err_buf, sizeof(wk_err_buf),
-                     "PDF generation failed: %s",
-                     pdfError.localizedDescription.UTF8String
-                         ?: "unknown error");
-            return WK_ERR_RENDER;
-        }
-        if (pdfData.length < 4) {
-            snprintf(wk_err_buf, sizeof(wk_err_buf),
-                     "WebKit produced an empty or invalid PDF");
+                     "WebKit could not print the page");
             return WK_ERR_RENDER;
         }
 

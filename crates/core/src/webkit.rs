@@ -33,6 +33,7 @@ mod ffi {
         pub print_backgrounds: c_int,
         pub js_delay_ms: c_int,
         pub enable_javascript: c_int,
+        pub print_media_type: c_int,
     }
 
     extern "C" {
@@ -93,6 +94,9 @@ pub struct WebkitPdfOptions {
     pub print_backgrounds: bool,
     pub js_delay_ms: u32,
     pub enable_javascript: bool,
+    /// Use the page's print styles instead of its screen styles.  Only macOS
+    /// has the choice: WebKitGTK always prints with the print styles.
+    pub print_media_type: bool,
 }
 
 impl Default for WebkitPdfOptions {
@@ -108,6 +112,7 @@ impl Default for WebkitPdfOptions {
             print_backgrounds: true,
             js_delay_ms: 200,
             enable_javascript: true,
+            print_media_type: false,
         }
     }
 }
@@ -140,6 +145,7 @@ pub fn webkit_print_to_pdf(
         print_backgrounds: opts.print_backgrounds as c_int,
         js_delay_ms: opts.js_delay_ms as c_int,
         enable_javascript: opts.enable_javascript as c_int,
+        print_media_type: opts.print_media_type as c_int,
     };
 
     let mut data: *mut u8 = ptr::null_mut();

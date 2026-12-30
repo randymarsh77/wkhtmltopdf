@@ -22,7 +22,16 @@ wkhtmltopdf-settings = { path = "../settings" }
 thiserror = "2"
 tempfile = "3"
 percent-encoding = "2"
+base64 = "0.22"
+serde_json = "1"
 cxx = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Pipes",
+] }
 
 [build-dependencies]
 cc = "1"

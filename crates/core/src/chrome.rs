@@ -3,13 +3,15 @@
 //! This module provides [`ChromeRenderer`], a [`Renderer`] implementation that
 //! uses a locally installed Chrome or Chromium binary in headless mode.
 //!
-//! It also provides [`ChromePdfRenderer`] which uses Chrome's built-in
-//! `--print-to-pdf` flag to produce high-fidelity PDF output directly.
+//! It also provides [`chrome_print_to_pdf`], which prints a page to PDF.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
+use serde_json::json;
+
+use crate::devtools::ChromePage;
 use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer};
 
 /// Locate the Chrome / Chromium binary.
@@ -156,10 +158,10 @@ impl Renderer for ChromeRenderer {
 }
 
 // ---------------------------------------------------------------------------
-// ChromePdfRenderer – PDF output via Chrome's --print-to-pdf
+// chrome_print_to_pdf – PDF output via the DevTools protocol
 // ---------------------------------------------------------------------------
 
-/// Settings for Chrome's `--print-to-pdf` output.
+/// How [`chrome_print_to_pdf`] prints.
 pub struct ChromePdfOptions {
     /// Page width/height in inches (Chrome uses inches for print dimensions).
     pub page_width_inches: f64,
@@ -171,9 +173,7 @@ pub struct ChromePdfOptions {
     pub margin_right_inches: f64,
     /// Whether to print background graphics.
     pub print_background: bool,
-    /// Whether to render in landscape orientation.
-    pub landscape: bool,
-    /// JS delay in milliseconds (virtual-time-budget).
+    /// Milliseconds to wait after the page has loaded.
     pub js_delay: u32,
     /// Disable the GPU sandbox (for container environments).
     pub no_sandbox: bool,
@@ -192,7 +192,6 @@ impl Default for ChromePdfOptions {
             margin_left_inches: 0.39,
             margin_right_inches: 0.39,
             print_background: true,
-            landscape: false,
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
@@ -200,76 +199,37 @@ impl Default for ChromePdfOptions {
     }
 }
 
-/// Render an HTML page to PDF using Chrome's `--print-to-pdf` flag.
-///
-/// This bypasses the `printpdf`-based renderer entirely and delegates to
-/// Chrome's high-fidelity Blink rendering engine for full CSS3, JS, and
-/// web-font support.
+/// Print an HTML page to PDF with Chrome.
 pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<Vec<u8>, RenderError> {
-    let chrome = find_chrome()?;
-    let url = input.to_url_string();
-
-    let tmp_dir = tempfile::tempdir()
-        .map_err(|e| RenderError::Io(std::io::Error::other(format!("tmpdir: {e}"))))?;
-    let pdf_path = tmp_dir.path().join("output.pdf");
-
-    let mut cmd = Command::new(&chrome);
-    cmd.arg("--headless=new")
-        .arg("--disable-gpu")
-        .arg(format!("--print-to-pdf={}", pdf_path.display()))
-        .arg("--no-pdf-header-footer")
-        .arg(format!("--virtual-time-budget={}", opts.js_delay))
-        .arg("--hide-scrollbars");
-
-    if opts.print_background {
-        cmd.arg("--print-to-pdf-no-header");
-    }
-
-    if opts.landscape {
-        // Chrome doesn't have a direct --landscape flag; we swap w/h.
-    }
-
-    if opts.no_sandbox {
-        cmd.arg("--no-sandbox");
-    }
-
-    if opts.generate_tagged_pdf {
-        cmd.arg("--generate-tagged-pdf");
-    }
-
-    cmd.arg(&url);
-
-    let output = cmd.output().map_err(|e| {
-        RenderError::BackendUnavailable(format!(
-            "failed to run Chrome at '{}': {e}",
-            chrome.display()
-        ))
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RenderError::RenderFailed(format!(
-            "Chrome --print-to-pdf exited with {}: {stderr}",
-            output.status
-        )));
-    }
-
-    // Read the generated PDF.
-    let mut pdf_bytes = Vec::new();
-    std::fs::File::open(&pdf_path)
-        .and_then(|mut f| f.read_to_end(&mut pdf_bytes))
-        .map_err(RenderError::Io)?;
-
-    if pdf_bytes.len() < 4 || &pdf_bytes[..4] != b"%PDF" {
-        return Err(RenderError::RenderFailed(
-            "Chrome produced an invalid PDF (missing %PDF header)".into(),
-        ));
-    }
-
-    Ok(pdf_bytes)
+    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox)?;
+    page.load(
+        &input.to_url_string(),
+        Duration::from_millis(opts.js_delay.into()),
+    )?;
+    // Without this Chrome lets the page's own @page rules win: their margins, and
+    // their orientation even though `preferCSSPageSize` is off.
+    page.add_style(&format!(
+        "@page {{ size: {}in {}in !important; margin: {}in {}in {}in {}in !important }}",
+        opts.page_width_inches,
+        opts.page_height_inches,
+        opts.margin_top_inches,
+        opts.margin_right_inches,
+        opts.margin_bottom_inches,
+        opts.margin_left_inches,
+    ))?;
+    page.print(json!({
+        "paperWidth": opts.page_width_inches,
+        "paperHeight": opts.page_height_inches,
+        "marginTop": opts.margin_top_inches,
+        "marginBottom": opts.margin_bottom_inches,
+        "marginLeft": opts.margin_left_inches,
+        "marginRight": opts.margin_right_inches,
+        "printBackground": opts.print_background,
+        "generateTaggedPDF": opts.generate_tagged_pdf,
+    }))
 }
 
 // ---------------------------------------------------------------------------
