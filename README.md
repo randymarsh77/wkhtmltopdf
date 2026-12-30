@@ -165,7 +165,7 @@ wkhtmltoimage --crop-x 10 --crop-y 10 --crop-w 800 --crop-h 600 page.html out.pn
 ### GitHub Action
 
 The action in `action/` converts a page in a workflow, with Qt WebEngine.  It
-builds its image from source each time, which takes several minutes.
+builds its image from source in each job, which takes about five minutes.
 
 ```yaml
 - uses: randymarsh77/wkhtmltopdf/action@master
