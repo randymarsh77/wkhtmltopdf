@@ -140,6 +140,9 @@ wkhtmltopdf https://example.com output.pdf
 # Convert a local HTML file
 wkhtmltopdf page.html output.pdf
 
+# Read the page from stdin and write the PDF to stdout
+generate-page | wkhtmltopdf - - > output.pdf
+
 # With header, footer, and margins
 wkhtmltopdf \
   --header-left "[title]" \

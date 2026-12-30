@@ -159,7 +159,7 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Positional: input URL/file and output path
     // -----------------------------------------------------------------------
-    /// Input HTML URL or file path.
+    /// Input HTML URL or file path; - for stdin.
     #[arg(required = true, value_name = "URL|file")]
     pub input: String,
 
@@ -294,7 +294,7 @@ fn main() {
         }
     };
 
-    if let Err(e) = std::fs::write(&cli.output, &bytes) {
+    if let Err(e) = wkhtmltopdf_core::io::write_document(&cli.output, &bytes) {
         eprintln!("error writing output file '{}': {e}", cli.output);
         std::process::exit(1);
     }

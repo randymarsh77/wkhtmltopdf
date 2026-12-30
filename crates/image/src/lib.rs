@@ -14,12 +14,13 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
+use wkhtmltopdf_core::io::PageSource;
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
     refuse_lost_protection,
 };
 use wkhtmltopdf_core::ChromeRenderer;
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, HtmlInput, Renderer};
+use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, Renderer};
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
 // ---------------------------------------------------------------------------
@@ -93,15 +94,15 @@ impl Converter for ImageConverter {
 
         // Render the HTML to a PNG screenshot via the headless browser,
         // passing through the JavaScript settings from the global config.
-        let input = parse_input(page_src);
         refuse_lost_protection(self.engine(), &self.settings.web, &self.settings.load_page)
             .map_err(|e| ConvertError::Render(e.to_string()))?;
+        let page = PageSource::open(page_src)?;
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.js_delay = self.settings.load_page.js_delay;
                 renderer
-                    .render(&input)
+                    .render(page.input())
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
             RenderBackend::Webkit => {
@@ -115,7 +116,7 @@ impl Converter for ImageConverter {
                     renderer.viewport_height = h;
                 }
                 renderer
-                    .render(&input)
+                    .render(page.input())
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
             RenderBackend::Qt | RenderBackend::Printpdf => {
@@ -128,7 +129,7 @@ impl Converter for ImageConverter {
                 renderer.viewport_height = self.settings.screen_height.unwrap_or(0);
                 renderer.smart_width = self.settings.smart_width;
                 renderer
-                    .render(&input)
+                    .render(page.input())
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
         };
@@ -174,15 +175,6 @@ impl Converter for ImageConverter {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
-
-/// Parse a page source string into an [`HtmlInput`].
-fn parse_input(source: &str) -> HtmlInput {
-    if source.starts_with("http://") || source.starts_with("https://") {
-        HtmlInput::Url(source.to_owned())
-    } else {
-        HtmlInput::File(source.into())
-    }
-}
 
 /// Decode raw image bytes into a [`DynamicImage`].
 fn decode_image(bytes: &[u8]) -> Result<DynamicImage, ConvertError> {
@@ -338,18 +330,6 @@ mod tests {
     fn convert_no_page_returns_error() {
         let conv = ImageConverter::new(ImageGlobal::default());
         assert!(conv.convert().is_err());
-    }
-
-    #[test]
-    fn parse_input_url() {
-        let input = parse_input("https://example.com");
-        assert!(matches!(input, HtmlInput::Url(_)));
-    }
-
-    #[test]
-    fn parse_input_file() {
-        let input = parse_input("/tmp/test.html");
-        assert!(matches!(input, HtmlInput::File(_)));
     }
 
     #[test]
