@@ -28,6 +28,15 @@ void wk_free(void *ptr) {
     free(ptr);
 }
 
+/* AppKit ends the process when another thread uses it.  The binaries never
+ * do; a program that uses the library may. */
+static BOOL on_main_thread(void) {
+    if (NSThread.isMainThread) return YES;
+    snprintf(wk_err_buf, sizeof(wk_err_buf),
+             "on macOS, WebKit has to be called from the main thread");
+    return NO;
+}
+
 /* ── Navigation delegate ─────────────────────────────────────────────────── */
 
 @interface WKRenderDelegate : NSObject <WKNavigationDelegate>
@@ -203,6 +212,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        if (!on_main_thread()) return WK_ERR_INIT;
 
         if (@available(macOS 11.0, *)) {
             /* all good */
@@ -358,6 +368,7 @@ int wk_render_png(const char *url,
                   unsigned char **out_data, size_t *out_len) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        if (!on_main_thread()) return WK_ERR_INIT;
 
         if (NSApp == nil) {
             [NSApplication sharedApplication];

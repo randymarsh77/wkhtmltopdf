@@ -97,10 +97,13 @@ C ABI** as v0.12.x.  All public symbols are preserved:
 
 ### What changed in the shared library
 
-* `wkhtmltopdf_version()` now returns `"0.13.0"` instead of `"0.12.6"`.
-* The library is built from pure Rust; it no longer depends on Qt or OpenSSL
-  at link time.  It does require Chromium to be available in `PATH` at
-  **runtime** (the same machine running the conversion).
+* The new global setting `backend` chooses the rendering engine, as
+  `--backend` does for the binaries: `webkit`, `chrome`, `qt` or `printpdf`.
+  **Set it**, unless the library was built with the `qt-webkit` feature: the
+  default is then `printpdf`, which knows little CSS, runs no scripts and takes
+  no pictures.
+* On macOS, `webkit` converts on the main thread only, and is an error on
+  others.
 * The `use_graphics` parameter passed to `wkhtmltopdf_init` / `wkhtmltoimage_init`
   is accepted but ignored — the Rust backend is always headless.
 

@@ -38,6 +38,25 @@ pub enum RenderBackend {
     Webkit,
 }
 
+impl RenderBackend {
+    /// The name that chooses this backend, as in `--backend chrome`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Printpdf => "printpdf",
+            Self::Qt => "qt",
+            Self::Chrome => "chrome",
+            Self::Webkit => "webkit",
+        }
+    }
+
+    /// The backend that has this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Printpdf, Self::Qt, Self::Chrome, Self::Webkit]
+            .into_iter()
+            .find(|backend| backend.name() == name)
+    }
+}
+
 /// Page orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Orientation {

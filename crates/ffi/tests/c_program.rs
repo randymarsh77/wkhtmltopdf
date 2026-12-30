@@ -1,0 +1,288 @@
+//! Builds a C program against the original headers in `src/lib`, links it to
+//! the shared library, and looks at the documents it gets.
+//!
+//! As in `crates/cli/tests/convert.rs`, `WKHTMLTOPDF_TEST_BACKENDS` names the
+//! engines to test.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+use lopdf::Document;
+use tempfile::TempDir;
+
+/// Every build has printpdf.  It takes no pictures.
+const PRINTPDF: &str = "printpdf";
+
+fn browsers() -> Vec<String> {
+    if let Ok(list) = std::env::var("WKHTMLTOPDF_TEST_BACKENDS") {
+        return list.split(',').map(|name| name.trim().into()).collect();
+    }
+    if cfg!(feature = "qt-webkit") {
+        vec!["qt".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn backends() -> Vec<String> {
+    let mut backends = browsers();
+    backends.push(PRINTPDF.into());
+    backends
+}
+
+// ---------------------------------------------------------------------------
+// The program
+// ---------------------------------------------------------------------------
+
+struct Program {
+    path: PathBuf,
+    /// Where Windows has to look for the library.
+    library_dir: PathBuf,
+    _dir: TempDir,
+}
+
+/// The files of the shared library.  `cargo test` does not say where it has
+/// them, so this asks for a build, which has nothing left to do as a rule.
+fn library_files() -> Vec<PathBuf> {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["build", "--workspace", "--message-format=json"]);
+    if cfg!(feature = "qt-webkit") {
+        cargo.args(["--features", "qt-webkit"]);
+    }
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = cargo.current_dir(workspace).output().expect("run cargo");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let messages = String::from_utf8(output.stdout).expect("UTF-8");
+    let library = messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "wkhtmltox"
+        })
+        .expect("a message about the library");
+    let files = library["filenames"].as_array().expect("its files");
+    files
+        .iter()
+        .map(|file| file.as_str().expect("a path").into())
+        .collect()
+}
+
+fn host() -> String {
+    let output = Command::new(env!("CARGO")).arg("-vV").output();
+    let version = String::from_utf8(output.expect("run cargo").stdout).expect("UTF-8");
+    let host = version.lines().find_map(|line| line.strip_prefix("host: "));
+    host.expect("the host").into()
+}
+
+fn build_program() -> Program {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // The headers include each other as installed ones: <wkhtmltox/...>.
+    let headers = dir.path().join("wkhtmltox");
+    std::fs::create_dir(&headers).expect("a directory for the headers");
+    for name in ["pdf.h", "image.h", "dllbegin.inc", "dllend.inc"] {
+        let original = here.join("../../src/lib").join(name);
+        std::fs::copy(original, headers.join(name)).expect("copy a header");
+    }
+
+    // What the linker takes: the library itself, or on Windows its .lib.
+    let files = library_files();
+    let find = |endings: &[&str]| {
+        let is_it = |file: &&PathBuf| {
+            let name = file.to_string_lossy();
+            endings.iter().any(|ending| name.ends_with(ending))
+        };
+        files.iter().find(is_it).expect("the shared library")
+    };
+    let library = if cfg!(target_env = "msvc") {
+        find(&[".dll.lib"])
+    } else {
+        find(&[".so", ".dylib", ".dll"])
+    };
+
+    let host = host();
+    let compiler = cc::Build::new()
+        .cargo_metadata(false)
+        .host(&host)
+        .target(&host)
+        .opt_level(0)
+        .include(dir.path())
+        .get_compiler();
+    let path = dir
+        .path()
+        .join(format!("convert{}", std::env::consts::EXE_SUFFIX));
+    let mut command = compiler.to_command();
+    command.arg(here.join("tests/convert.c")).arg(library);
+    if compiler.is_like_msvc() {
+        command.arg(format!("/Fe{}", path.display()));
+    } else {
+        command.arg("-o").arg(&path);
+    }
+    let output = command.current_dir(dir.path()).output().expect("run cc");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Program {
+        path,
+        library_dir: library.parent().expect("a directory").into(),
+        _dir: dir,
+    }
+}
+
+/// Run the program: see `convert.c` for its arguments.
+fn run(kind: &str, html: &Path, output: &Path, settings: &[(&str, &str)]) -> Output {
+    static PROGRAM: OnceLock<Program> = OnceLock::new();
+    let program = PROGRAM.get_or_init(build_program);
+    let mut command = Command::new(&program.path);
+    command.arg(kind).arg(html).arg(output);
+    for (name, value) in settings {
+        command.arg(format!("{name}={value}"));
+    }
+    if cfg!(windows) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&path);
+        let dirs = std::iter::once(program.library_dir.clone()).chain(dirs);
+        command.env("PATH", std::env::join_paths(dirs).expect("a PATH"));
+    }
+    command.output().expect("run the program")
+}
+
+fn assert_converted(output: &Output, what: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{what}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pages and documents
+// ---------------------------------------------------------------------------
+
+const PAGE: &str = "<html><head><meta charset=\"utf-8\"/></head><body style=\"margin:0\">\
+                    <div style=\"height:200px;background:#f00\">Hello</div></body></html>";
+
+struct Files(TempDir);
+
+impl Files {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("page.html"), PAGE).expect("write page");
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn name(&self, name: &str) -> String {
+        self.path(name).to_str().expect("UTF-8").into()
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.path(name)).expect("read a file")
+    }
+}
+
+fn assert_is_the_page_as_pdf(document: &[u8], what: &str) {
+    let document = Document::load_mem(document).expect("a PDF");
+    let text = document.extract_text(&[1]).expect("page text");
+    let text: String = text.split_whitespace().collect();
+    assert_eq!(text, "Hello", "{what}");
+}
+
+fn assert_is_the_page_as_picture(picture: &[u8], what: &str) {
+    let picture = image::load_from_memory(picture).expect("a picture");
+    let colour = *picture.to_rgb8().get_pixel(100, 150);
+    let is_red = colour.0[0] > 195 && colour.0[1] < 60 && colour.0[2] < 60;
+    assert!(is_red, "{what}: {colour:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn html_given_as_data_is_converted() {
+    for backend in backends() {
+        let files = Files::new();
+        let (page, output) = (files.path("page.html"), files.path("output"));
+        // As in the original, the data wins over the page.
+        let settings = [("backend", backend.as_str()), ("page", "missing.html")];
+        assert_converted(&run("pdf", &page, &output, &settings), &backend);
+        assert_is_the_page_as_pdf(&files.read("output"), &backend);
+    }
+    for backend in browsers() {
+        let files = Files::new();
+        let (page, output) = (files.path("page.html"), files.path("output"));
+        let settings = [("backend", backend.as_str()), ("in", "missing.html")];
+        assert_converted(&run("image", &page, &output, &settings), &backend);
+        assert_is_the_page_as_picture(&files.read("output"), &backend);
+    }
+}
+
+#[test]
+fn the_document_is_written_to_out() {
+    let none = Path::new("");
+    for backend in backends() {
+        let files = Files::new();
+        let (page, out) = (files.name("page.html"), files.name("out.pdf"));
+        let settings = [("backend", &*backend), ("page", &*page), ("out", &*out)];
+        let output = run("pdf", none, &files.path("output"), &settings);
+        assert_converted(&output, &backend);
+        assert_is_the_page_as_pdf(&files.read("out.pdf"), &backend);
+        assert!(files.read("output").is_empty(), "{backend}");
+    }
+    for backend in browsers() {
+        let files = Files::new();
+        let (page, out) = (files.name("page.html"), files.name("out.png"));
+        let settings = [("backend", &*backend), ("in", &*page), ("out", &*out)];
+        let output = run("image", none, &files.path("output"), &settings);
+        assert_converted(&output, &backend);
+        assert_is_the_page_as_picture(&files.read("out.png"), &backend);
+        assert!(files.read("output").is_empty(), "{backend}");
+    }
+}
+
+#[test]
+fn a_dash_as_out_is_stdout() {
+    for backend in backends() {
+        let files = Files::new();
+        let settings = [("backend", backend.as_str()), ("out", "-")];
+        let page = files.path("page.html");
+        let output = run("pdf", &page, &files.path("output"), &settings);
+        assert_converted(&output, &backend);
+        assert!(output.stdout.starts_with(b"%PDF-"), "{backend}");
+        assert_is_the_page_as_pdf(&output.stdout, &backend);
+        assert!(files.read("output").is_empty(), "{backend}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_written_is_an_error() {
+    let mut runs: Vec<(&str, String)> = Vec::new();
+    runs.extend(backends().into_iter().map(|backend| ("pdf", backend)));
+    runs.extend(browsers().into_iter().map(|backend| ("image", backend)));
+    for (kind, backend) in runs {
+        let files = Files::new();
+        let out = files.name("missing-directory/out");
+        let settings = [("backend", backend.as_str()), ("out", out.as_str())];
+        let page = files.path("page.html");
+        let output = run(kind, &page, &files.path("output"), &settings);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{backend}: {stderr}");
+        assert!(stderr.contains("Error: "), "{backend}: {stderr}");
+        assert!(stderr.contains(&out), "{backend}: {stderr}");
+        assert!(files.read("output").is_empty(), "{backend}");
+    }
+}

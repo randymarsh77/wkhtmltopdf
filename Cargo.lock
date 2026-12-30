@@ -2171,6 +2171,11 @@ dependencies = [
 name = "wkhtmltox"
 version = "0.13.0"
 dependencies = [
+ "cc",
+ "image",
+ "lopdf",
+ "serde_json",
+ "tempfile",
  "wkhtmltopdf-core",
  "wkhtmltopdf-image",
  "wkhtmltopdf-pdf",

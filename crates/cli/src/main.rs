@@ -588,12 +588,8 @@ fn main() {
     let global = build_global(&cli);
 
     // Select rendering backend.
-    let backend = match cli.backend.as_str() {
-        "qt" => wkhtmltopdf_settings::RenderBackend::Qt,
-        "chrome" => wkhtmltopdf_settings::RenderBackend::Chrome,
-        "printpdf" => wkhtmltopdf_settings::RenderBackend::Printpdf,
-        _ => wkhtmltopdf_settings::RenderBackend::Webkit,
-    };
+    let backend =
+        wkhtmltopdf_settings::RenderBackend::from_name(&cli.backend).expect("clap knows the names");
 
     // Build the converter and add one PdfObject per input.
     let mut converter = wkhtmltopdf_pdf::PdfConverter::with_backend(global, backend);
