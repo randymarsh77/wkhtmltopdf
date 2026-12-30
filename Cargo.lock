@@ -2099,14 +2099,17 @@ dependencies = [
 name = "wkhtmltopdf-core"
 version = "0.13.0"
 dependencies = [
+ "base64 0.22.1",
  "cc",
  "cxx",
  "cxx-build",
  "percent-encoding",
  "pkg-config",
  "qt-build-utils",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+ "windows-sys 0.61.2",
  "wkhtmltopdf-settings",
 ]
 

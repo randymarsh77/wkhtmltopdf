@@ -1,0 +1,366 @@
+//! A page in headless Chrome, driven through the DevTools protocol.
+//!
+//! Chrome's command line can print a page but not say how.  The protocol can:
+//! <https://chromedevtools.github.io/devtools-protocol/>.
+//!
+//! Messages go through a pair of pipes and not through a port.  Nobody else can
+//! connect to a pipe, and Chrome ends when it closes, so that no browser is left
+//! behind if this process is killed.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use crate::renderer::RenderError;
+
+/// How long Chrome may take for a step that does not load or print.
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long Chrome may take to end when asked to.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn failed(message: impl Into<String>) -> RenderError {
+    RenderError::RenderFailed(message.into())
+}
+
+/// A running Chrome with one page.  It ends when this is dropped.
+pub(crate) struct ChromePage {
+    chrome: Child,
+    /// To Chrome.  `None` once the pipe is closed.
+    requests: Option<Box<dyn Write>>,
+    /// From Chrome, read by a thread because a pipe has no timeouts.
+    messages: Receiver<Value>,
+    last_id: u64,
+    session: Option<String>,
+    /// The main frame's document that is not there any more, or not yet.
+    blank_document: Value,
+    /// The page has fired its load event.
+    is_loaded: bool,
+    has_crashed: bool,
+    /// Chrome's profile and its messages.  Removed after Chrome has ended.
+    directory: tempfile::TempDir,
+}
+
+impl ChromePage {
+    /// Start Chrome and open an empty page.
+    pub(crate) fn open(chrome: &Path, no_sandbox: bool) -> Result<Self, RenderError> {
+        let directory = tempfile::tempdir()?;
+        let mut args = vec![
+            "--headless=new".to_string(),
+            "--disable-gpu".into(),
+            "--hide-scrollbars".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            // Do not ask for the user's keychain.
+            "--password-store=basic".into(),
+            "--use-mock-keychain".into(),
+            "--remote-debugging-pipe".into(),
+            format!("--user-data-dir={}", directory.path().display()),
+        ];
+        if no_sandbox {
+            args.push("--no-sandbox".into());
+        }
+        let stderr = File::create(directory.path().join("stderr"))?;
+        let (child, requests, responses) = spawn(chrome, &args, stderr).map_err(|e| {
+            RenderError::BackendUnavailable(format!(
+                "failed to run Chrome at '{}': {e}",
+                chrome.display()
+            ))
+        })?;
+
+        let (sender, messages) = channel();
+        std::thread::spawn(move || {
+            for message in BufReader::new(responses).split(0) {
+                let Ok(message) = message else { break };
+                let Ok(message) = serde_json::from_slice(&message) else {
+                    break;
+                };
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut page = Self {
+            chrome: child,
+            requests: Some(requests),
+            messages,
+            last_id: 0,
+            session: None,
+            blank_document: Value::Null,
+            is_loaded: false,
+            has_crashed: false,
+            directory,
+        };
+        let target = page.call("Target.createTarget", json!({ "url": "about:blank" }))?;
+        let session = page.call(
+            "Target.attachToTarget",
+            json!({ "targetId": target["targetId"], "flatten": true }),
+        )?;
+        page.session = session["sessionId"].as_str().map(String::from);
+        page.call("Page.enable", json!({}))?;
+        page.call("Inspector.enable", json!({}))?;
+        let frames = page.call("Page.getFrameTree", json!({}))?;
+        page.blank_document = frames["frameTree"]["frame"]["loaderId"].clone();
+        page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
+        Ok(page)
+    }
+
+    /// Load a page, and give its scripts `js_delay` more time after that.
+    pub(crate) fn load(&mut self, url: &str, js_delay: Duration) -> Result<(), RenderError> {
+        let result =
+            self.call_with_timeout("Page.navigate", json!({ "url": url }), LOAD_TIMEOUT)?;
+        if let Some(error) = result["errorText"].as_str() {
+            return Err(failed(format!("could not load {url}: {error}")));
+        }
+        let deadline = Instant::now() + LOAD_TIMEOUT;
+        while !self.is_loaded {
+            if self.next_message(deadline)?.is_none() {
+                return Err(failed(format!(
+                    "{url} did not load in {} seconds",
+                    LOAD_TIMEOUT.as_secs()
+                )));
+            }
+        }
+        // Not a sleep: a page may open a dialog, which stops it until answered.
+        let deadline = Instant::now() + js_delay;
+        while self.next_message(deadline)?.is_some() {}
+        Ok(())
+    }
+
+    /// Add a style sheet of ours to the page.
+    pub(crate) fn add_style(&mut self, css: &str) -> Result<(), RenderError> {
+        // Not an element, which a page's content security policy could forbid.
+        let script = format!(
+            "const sheet = new CSSStyleSheet(); sheet.replaceSync({}); \
+             document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]",
+            Value::from(css)
+        );
+        // In braces, so that the name is not left behind in the page.
+        let script = json!({ "expression": format!("{{ {script} }}") });
+        let result = self.call("Runtime.evaluate", script)?;
+        match result["exceptionDetails"]["exception"]["description"].as_str() {
+            None => Ok(()),
+            Some(error) => Err(failed(format!("could not style the page: {error}"))),
+        }
+    }
+
+    /// Print the page, with the parameters of `Page.printToPDF`.
+    pub(crate) fn print(&mut self, mut parameters: Value) -> Result<Vec<u8>, RenderError> {
+        // In parts, because one message has a limit that a long document exceeds.
+        parameters["transferMode"] = "ReturnAsStream".into();
+        let result = self.call_with_timeout("Page.printToPDF", parameters, PRINT_TIMEOUT)?;
+        let handle = &result["stream"];
+        let mut pdf = Vec::new();
+        loop {
+            let part = self.call("IO.read", json!({ "handle": handle }))?;
+            let data = part["data"].as_str().unwrap_or_default();
+            if part["base64Encoded"] == true {
+                let data = base64::engine::general_purpose::STANDARD.decode(data);
+                pdf.extend(data.map_err(|e| failed(format!("Chrome sent a broken PDF: {e}")))?);
+            } else {
+                pdf.extend(data.as_bytes());
+            }
+            if part["eof"] != false {
+                return Ok(pdf);
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, parameters: Value) -> Result<Value, RenderError> {
+        self.call_with_timeout(method, parameters, STEP_TIMEOUT)
+    }
+
+    /// Send a command and wait for its result.
+    fn call_with_timeout(
+        &mut self,
+        method: &str,
+        parameters: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        let id = self.send(method, parameters)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(mut message) = self.next_message(deadline)? else {
+                return Err(failed(format!(
+                    "Chrome did not answer {method} in {} seconds",
+                    timeout.as_secs()
+                )));
+            };
+            if message["id"] != id {
+                continue;
+            }
+            if let Some(error) = message["error"]["message"].as_str() {
+                return Err(failed(format!("Chrome refused {method}: {error}")));
+            }
+            return Ok(message["result"].take());
+        }
+    }
+
+    /// Send a command, and return the id that its result will have.
+    fn send(&mut self, method: &str, parameters: Value) -> Result<u64, RenderError> {
+        self.last_id += 1;
+        let mut message = json!({ "id": self.last_id, "method": method, "params": parameters });
+        if let Some(session) = &self.session {
+            message["sessionId"] = session.as_str().into();
+        }
+        let mut message = message.to_string().into_bytes();
+        message.push(0);
+        let sent = match &mut self.requests {
+            Some(requests) => requests.write_all(&message).and_then(|()| requests.flush()),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        };
+        match sent {
+            Ok(()) => Ok(self.last_id),
+            Err(_) => Err(self.has_ended()),
+        }
+    }
+
+    /// The next message, after doing what it asks for; `None` at the deadline.
+    fn next_message(&mut self, deadline: Instant) -> Result<Option<Value>, RenderError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = match self.messages.recv_timeout(left) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err(self.has_ended()),
+        };
+        let parameters = &message["params"];
+        match message["method"].as_str() {
+            Some("Page.lifecycleEvent")
+                if parameters["name"] == "load"
+                    && parameters["loaderId"] != self.blank_document =>
+            {
+                self.is_loaded = true;
+            }
+            // Nobody is there to answer, so accept what the page suggests.
+            Some("Page.javascriptDialogOpening") => {
+                let answer = json!({ "accept": true, "promptText": parameters["defaultPrompt"] });
+                self.send("Page.handleJavaScriptDialog", answer)?;
+            }
+            Some("Inspector.targetCrashed") => self.has_crashed = true,
+            _ => {}
+        }
+        if self.has_crashed {
+            return Err(failed("the page crashed in Chrome"));
+        }
+        Ok(Some(message))
+    }
+
+    /// The error for a Chrome that is gone, with the last it had to say.
+    fn has_ended(&mut self) -> RenderError {
+        let mut stderr = Vec::new();
+        if let Ok(mut file) = File::open(self.directory.path().join("stderr")) {
+            // What was read counts, even when the rest cannot be.
+            let _ = file.read_to_end(&mut stderr);
+        }
+        let stderr = String::from_utf8_lossy(&stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let last = lines[lines.len().saturating_sub(10)..].join("\n");
+        failed(format!("Chrome ended unexpectedly: {last}"))
+    }
+}
+
+impl Drop for ChromePage {
+    fn drop(&mut self) {
+        self.session = None;
+        // Errors mean that Chrome is ending already.
+        let _ = self.send("Browser.close", json!({}));
+        self.requests = None;
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        while matches!(self.chrome.try_wait(), Ok(None)) {
+            if Instant::now() > deadline {
+                let _ = self.chrome.kill();
+                let _ = self.chrome.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+type Pipes = (Child, Box<dyn Write>, Box<dyn Read + Send>);
+
+/// Start Chrome.  It reads commands from file descriptor 3, and writes to 4.
+#[cfg(unix)]
+fn spawn(chrome: &Path, args: &[String], stderr: File) -> std::io::Result<Pipes> {
+    // The shell gives the two pipes their numbers, then becomes Chrome.
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#)
+        .arg(chrome)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()?;
+    let (Some(requests), Some(responses)) = (child.stdin.take(), child.stdout.take()) else {
+        unreachable!("both were asked for");
+    };
+    Ok((child, Box::new(requests), Box::new(responses)))
+}
+
+/// Start Chrome.  It is told the handles of its ends of the pipes.
+#[cfg(windows)]
+fn spawn(chrome: &Path, args: &[String], stderr: File) -> std::io::Result<Pipes> {
+    use std::os::windows::io::AsRawHandle;
+
+    let (chrome_reads, requests) = pipe()?;
+    let (responses, chrome_writes) = pipe()?;
+    for end in [&chrome_reads, &chrome_writes] {
+        make_inheritable(end)?;
+    }
+    let child = Command::new(chrome)
+        .args(args)
+        .arg(format!(
+            "--remote-debugging-io-pipes={},{}",
+            chrome_reads.as_raw_handle() as usize,
+            chrome_writes.as_raw_handle() as usize,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()?;
+    // This process's copies of Chrome's ends close here.
+    Ok((child, Box::new(requests), Box::new(responses)))
+}
+
+/// The two ends of a new pipe: one to read from and one to write to.
+#[cfg(windows)]
+fn pipe() -> std::io::Result<(File, File)> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: both point to variables that live until the call returns.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so both are open handles nobody else owns.
+    Ok(unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) })
+}
+
+#[cfg(windows)]
+fn make_inheritable(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    // SAFETY: the handle is open, because `file` is.
+    let done = unsafe {
+        SetHandleInformation(
+            file.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

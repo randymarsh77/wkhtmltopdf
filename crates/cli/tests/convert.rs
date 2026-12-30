@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lopdf::Document;
+use lopdf::{Document, Object};
 use tempfile::TempDir;
 
 fn backends() -> Vec<String> {
@@ -93,6 +93,47 @@ fn text(doc: &Document, page: u32) -> String {
         .expect("page text")
         .split_whitespace()
         .collect()
+}
+
+const A4: (f32, f32) = (595.0, 842.0);
+
+/// Width and height of a page in points.
+fn page_size(doc: &Document, page: u32) -> (f32, f32) {
+    let mut node = doc.get_dictionary(doc.get_pages()[&page]).expect("page");
+    let media_box = loop {
+        if let Ok(value) = node.get(b"MediaBox") {
+            break doc.dereference(value).expect("MediaBox").1;
+        }
+        let parent = node.get(b"Parent").and_then(Object::as_reference);
+        node = doc.get_dictionary(parent.expect("Parent")).expect("Pages");
+    };
+    let sides: Vec<f32> = media_box
+        .as_array()
+        .expect("four numbers")
+        .iter()
+        .map(|side| side.as_float().expect("a number"))
+        .collect();
+    (sides[2] - sides[0], sides[3] - sides[1])
+}
+
+/// All pages have this size, to a point.
+fn assert_page_size(doc: &Document, expected: (f32, f32)) {
+    for page in doc.get_pages().keys() {
+        let size = page_size(doc, *page);
+        assert!(
+            (size.0 - expected.0).abs() <= 1.0 && (size.1 - expected.1).abs() <= 1.0,
+            "page {page} is {size:?} points, expected {expected:?}"
+        );
+    }
+}
+
+/// Convert one page with one backend.
+fn page_pdf(backend: &str, args: &[&str], body: &str) -> Document {
+    println!("{backend} {args:?}");
+    let pages = Pages::new();
+    let page = pages.add("page.html", body);
+    let args = [&["--backend", backend], args].concat();
+    pdf(&args, &[&page, &pages.output("out.pdf")])
 }
 
 /// Whether two colours look the same, whatever the colour profile did to them.
@@ -190,6 +231,86 @@ fn the_title_option_is_followed() {
     }
 }
 
+#[test]
+fn paper_options_are_followed() {
+    for backend in backends() {
+        let print = |args: &[&str]| page_pdf(&backend, args, "<p>Hello</p>");
+        assert_page_size(&print(&[]), A4);
+        assert_page_size(&print(&["--orientation", "Landscape"]), (A4.1, A4.0));
+        assert_page_size(&print(&["--page-size", "Letter"]), (612.0, 792.0));
+        let custom = ["--page-width", "100mm", "--page-height", "50mm"];
+        assert_page_size(&print(&custom), (283.5, 141.7));
+    }
+}
+
+#[test]
+fn margins_take_room_from_the_content() {
+    // 200 mm of content fit between the default margins, not between these.
+    let body = "<div style='height:200mm'>Hello</div>";
+    let margins = ["--margin-top", "60mm", "--margin-bottom", "60mm"];
+    for backend in backends() {
+        assert_eq!(page_pdf(&backend, &[], body).get_pages().len(), 1);
+        let doc = page_pdf(&backend, &margins, body);
+        assert_eq!(doc.get_pages().len(), 2);
+        assert_page_size(&doc, A4);
+    }
+}
+
+#[test]
+fn a_long_page_is_split_between_its_lines() {
+    let lines: Vec<String> = (100..300).map(|n| format!("Line{n}")).collect();
+    let body = format!(
+        "<p>{}</p><p style='page-break-before:always'>End</p>",
+        lines.join("<br>")
+    );
+    for backend in backends() {
+        let doc = page_pdf(&backend, &[], &body);
+        assert_page_size(&doc, A4);
+        let pages: Vec<String> = doc.get_pages().keys().map(|n| text(&doc, *n)).collect();
+        assert!((4..=9).contains(&pages.len()), "{pages:?}");
+        // A line that is cut in two is on both pages.
+        assert_eq!(pages.concat(), lines.concat() + "End");
+        assert_eq!(pages[pages.len() - 1], "End");
+    }
+}
+
+#[test]
+fn paper_options_win_over_the_rules_of_the_page() {
+    // The original does not know @page.
+    let body = "<style>@page { size: A5; margin: 0 }</style>\
+                <div style='height:200mm'>Hello</div>";
+    let margins = ["--margin-top", "60mm", "--margin-bottom", "60mm"];
+    let custom = ["--page-width", "200mm", "--page-height", "100mm"];
+    for backend in backends() {
+        let doc = page_pdf(&backend, &margins, body);
+        assert_eq!(doc.get_pages().len(), 2);
+        assert_page_size(&doc, A4);
+        assert_page_size(&page_pdf(&backend, &custom, body), (566.9, 283.5));
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn webkit_uses_print_styles_only_when_asked() {
+    // The other engines always use them: issue #102.
+    for backend in backends().iter().filter(|name| *name == "webkit") {
+        let body = "<style>@media print { #s { display: none } }\
+                    @media screen { #p { display: none } }</style>\
+                    <p id=s>Screen</p><p id=p>Print</p>";
+        assert_eq!(text(&page_pdf(backend, &[], body), 1), "Screen");
+        let doc = page_pdf(backend, &["--print-media-type"], body);
+        assert_eq!(text(&doc, 1), "Print");
+    }
+}
+
+#[test]
+fn dialogs_do_not_stop_the_conversion() {
+    let body = "<p id=p>Before</p><script>alert('Hello'); p.textContent = 'After'</script>";
+    for backend in backends() {
+        assert_eq!(text(&page_pdf(&backend, &[], body), 1), "After");
+    }
+}
+
 /// The options a run said it does not follow.
 fn reported(output: &Output) -> Vec<String> {
     String::from_utf8_lossy(&output.stderr)
@@ -268,14 +389,7 @@ fn pdf_options_without_effect_are_reported() {
     backends.push("printpdf".into());
     for backend in backends {
         let followed: &[&str] = match backend.as_str() {
-            "chrome" => &["--javascript-delay", "--print-media-type"],
-            "webkit" if cfg!(target_os = "macos") => &[
-                "--javascript-delay",
-                "--margin-*",
-                "--orientation",
-                PAPER_SIZE,
-            ],
-            "webkit" => &[
+            "chrome" | "webkit" => &[
                 "--javascript-delay",
                 "--margin-*",
                 "--orientation",
@@ -400,38 +514,7 @@ fn a_missing_page_is_an_error() {
 
 #[cfg(feature = "qt-webkit")]
 mod qt {
-    use lopdf::Object;
-
     use super::*;
-
-    const A4: (f32, f32) = (595.0, 842.0);
-
-    /// Width and height of a page in points.
-    fn page_size(doc: &Document, page: u32) -> (f32, f32) {
-        let mut node = doc.get_dictionary(doc.get_pages()[&page]).expect("page");
-        let media_box = loop {
-            if let Ok(value) = node.get(b"MediaBox") {
-                break doc.dereference(value).expect("MediaBox").1;
-            }
-            let parent = node.get(b"Parent").and_then(Object::as_reference);
-            node = doc.get_dictionary(parent.expect("Parent")).expect("Pages");
-        };
-        let sides: Vec<f32> = media_box
-            .as_array()
-            .expect("four numbers")
-            .iter()
-            .map(|side| side.as_float().expect("a number"))
-            .collect();
-        (sides[2] - sides[0], sides[3] - sides[1])
-    }
-
-    fn assert_page_size(doc: &Document, page: u32, expected: (f32, f32)) {
-        let size = page_size(doc, page);
-        assert!(
-            (size.0 - expected.0).abs() <= 1.0 && (size.1 - expected.1).abs() <= 1.0,
-            "page {page} is {size:?} points, expected {expected:?}"
-        );
-    }
 
     /// Without `--backend`: a build with Qt uses it.
     fn qt_pdf(args: &[&str], body: &str) -> Document {
@@ -454,28 +537,7 @@ mod qt {
         let producer = info.as_dict().and_then(|info| info.get(b"Producer"));
         let producer = producer.and_then(Object::as_str).expect("Producer");
         assert!(producer.starts_with(b"Skia/PDF"), "{producer:?}");
-        assert_page_size(&doc, 1, A4);
-    }
-
-    #[test]
-    fn paper_options_are_followed() {
-        let doc = qt_pdf(&["--orientation", "Landscape"], "<p>Hello</p>");
-        assert_page_size(&doc, 1, (A4.1, A4.0));
-        let doc = qt_pdf(&["--page-size", "Letter"], "<p>Hello</p>");
-        assert_page_size(&doc, 1, (612.0, 792.0));
-        let custom = ["--page-width", "100mm", "--page-height", "50mm"];
-        assert_page_size(&qt_pdf(&custom, "<p>Hello</p>"), 1, (283.5, 141.7));
-    }
-
-    #[test]
-    fn margins_take_room_from_the_content() {
-        // 200 mm of content fit between the default margins, not between these.
-        let body = "<div style='height:200mm'>Hello</div>";
-        assert_eq!(qt_pdf(&[], body).get_pages().len(), 1);
-        let margins = ["--margin-top", "60mm", "--margin-bottom", "60mm"];
-        let doc = qt_pdf(&margins, body);
-        assert_eq!(doc.get_pages().len(), 2);
-        assert_page_size(&doc, 1, A4);
+        assert_page_size(&doc, A4);
     }
 
     #[test]

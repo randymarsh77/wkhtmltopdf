@@ -86,7 +86,7 @@ impl PdfConverter {
 // ---------------------------------------------------------------------------
 
 impl PdfConverter {
-    /// Render all page objects using Chrome's `--print-to-pdf` and merge them.
+    /// Render all page objects using Chrome and merge them.
     fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
         use wkhtmltopdf_core::{chrome_print_to_pdf, ChromePdfOptions, HtmlInput};
 
@@ -107,9 +107,6 @@ impl PdfConverter {
             margin_left_inches: mm_to_in(margin_left_mm),
             margin_right_inches: mm_to_in(margin_right_mm),
             print_background: true,
-            landscape: matches!(self.global.orientation, Orientation::Landscape),
-            no_sandbox: false,
-            generate_tagged_pdf: false,
             ..Default::default()
         };
 
@@ -195,6 +192,7 @@ impl PdfConverter {
 
             opts.js_delay_ms = object.load.js_delay;
             opts.enable_javascript = object.web.enable_javascript;
+            opts.print_media_type = object.load.print_media_type;
             let pdf_bytes = webkit_print_to_pdf(&input, &opts)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
 
@@ -261,18 +259,7 @@ const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
 /// besides those of [`followed_page_options`].
 fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
-        RenderBackend::Chrome => &["--print-media-type"],
-        RenderBackend::Qt => &[
-            "--margin-*",
-            "--orientation",
-            PAPER_SIZE,
-            "--print-media-type",
-        ],
-        // WebKit.framework exports what the screen shows.
-        RenderBackend::Webkit if cfg!(target_os = "macos") => {
-            &["--margin-*", "--orientation", PAPER_SIZE]
-        }
-        RenderBackend::Webkit => &[
+        RenderBackend::Chrome | RenderBackend::Qt | RenderBackend::Webkit => &[
             "--margin-*",
             "--orientation",
             PAPER_SIZE,
@@ -302,7 +289,7 @@ impl PdfConverter {
     fn given_options(&self) -> Vec<&'static str> {
         let g = &self.global;
         let defaults = PdfGlobal::default();
-        // The binaries' default, and what Chrome leaves whatever is asked for.
+        // The binaries' default.
         let is_default = |margin: &UnitReal| (unit_real_to_mm(margin) - 10.0).abs() < 0.01;
         let margins = [
             &g.margin.top,

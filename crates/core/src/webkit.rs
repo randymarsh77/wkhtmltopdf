@@ -33,6 +33,8 @@ mod ffi {
         pub print_backgrounds: c_int,
         pub js_delay_ms: c_int,
         pub enable_javascript: c_int,
+        pub print_media_type: c_int,
+        pub css: *const c_char,
     }
 
     extern "C" {
@@ -93,6 +95,9 @@ pub struct WebkitPdfOptions {
     pub print_backgrounds: bool,
     pub js_delay_ms: u32,
     pub enable_javascript: bool,
+    /// Use the page's print styles instead of its screen styles.  Only macOS
+    /// has the choice: WebKitGTK always prints with the print styles.
+    pub print_media_type: bool,
 }
 
 impl Default for WebkitPdfOptions {
@@ -108,6 +113,7 @@ impl Default for WebkitPdfOptions {
             print_backgrounds: true,
             js_delay_ms: 200,
             enable_javascript: true,
+            print_media_type: false,
         }
     }
 }
@@ -130,6 +136,18 @@ pub fn webkit_print_to_pdf(
     let c_url = CString::new(url_str.as_str())
         .map_err(|e| RenderError::RenderFailed(format!("URL contains interior NUL byte: {e}")))?;
 
+    // Otherwise the page's own @page rules win over the options.
+    let css = CString::new(format!(
+        "@page {{ size: {}mm {}mm !important; margin: {}mm {}mm {}mm {}mm !important }}",
+        opts.page_width_mm,
+        opts.page_height_mm,
+        opts.margin_top_mm,
+        opts.margin_right_mm,
+        opts.margin_bottom_mm,
+        opts.margin_left_mm,
+    ))
+    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+
     let c_opts = ffi::WkPdfOptions {
         page_width_mm: opts.page_width_mm,
         page_height_mm: opts.page_height_mm,
@@ -140,6 +158,8 @@ pub fn webkit_print_to_pdf(
         print_backgrounds: opts.print_backgrounds as c_int,
         js_delay_ms: opts.js_delay_ms as c_int,
         enable_javascript: opts.enable_javascript as c_int,
+        print_media_type: opts.print_media_type as c_int,
+        css: css.as_ptr(),
     };
 
     let mut data: *mut u8 = ptr::null_mut();

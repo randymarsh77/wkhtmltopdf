@@ -6,6 +6,7 @@
 //! the [`renderer::HeadlessRenderer`] implementation.
 
 pub mod chrome;
+mod devtools;
 pub mod options;
 pub mod renderer;
 pub mod webkit;
