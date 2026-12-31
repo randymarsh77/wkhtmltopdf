@@ -767,6 +767,71 @@ fn print_styles_from_another_server_apply_only_when_asked() {
 }
 
 #[test]
+fn a_local_page_gets_its_parts_from_a_server() {
+    let server = serve(vec![
+        ("/style.css", "text/css", "p { height: 40px }".into()),
+        (
+            "/picture.svg",
+            "image/svg+xml",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+             <rect width='100' height='100' fill='#0f0'/></svg>"
+                .into(),
+        ),
+        (
+            "/script.js",
+            "text/javascript",
+            "p.textContent = 'After'".into(),
+        ),
+    ]);
+    let body = format!(
+        "<style>p {{ height: 0; margin: 0 }} img {{ display: block }}</style>\
+         <link rel=stylesheet href='{server}/style.css'>\
+         <p id=p>Before</p><img src='{server}/picture.svg'>\
+         <script src='{server}/script.js'></script>"
+    );
+    for backend in backends() {
+        for args in [&[][..], &["--print-media-type"]] {
+            let doc = page_pdf(&backend, args, &body);
+            assert_eq!(text(&doc, 1), "After", "{backend} {args:?}");
+            // The picture is 100 pixels high, and the style sheet puts it 40
+            // pixels below the margin of 10 mm.
+            let [_, top, _, height] = green_box(&doc, 1);
+            let expected = (28.35 + 40.0 * 0.6, 100.0 * 0.6);
+            assert!(
+                (top - expected.0).abs() < 2.0 && (height - expected.1).abs() < 2.0,
+                "{backend} {args:?}: {top} {height}, expected {expected:?}"
+            );
+        }
+        let picture = page_png(&backend, &[], &body);
+        assert!(is_near(picture.get_pixel(50, 90), [0, 255, 0]), "{backend}");
+        assert!(is_near(picture.get_pixel(50, 20), [255; 3]), "{backend}");
+    }
+}
+
+#[test]
+fn a_local_page_cannot_read_what_a_server_does_not_share() {
+    // The server sends no CORS headers.
+    let server = serve(vec![
+        ("/data.txt", "text/plain", "Secret".into()),
+        ("/frame.html", "text/html", "<title>Secret</title>".into()),
+    ]);
+    let body = format!(
+        "<iframe id=frame style='display:none' src='{server}/frame.html'></iframe>\
+         <p id=p></p><p id=q></p><script>\
+         onload = async () => {{\
+           try {{ p.textContent = frame.contentDocument.title }}\
+           catch {{ p.textContent = 'Denied' }}\
+           try {{ q.textContent = await (await fetch('{server}/data.txt')).text() }}\
+           catch {{ q.textContent = 'Denied' }}\
+         }}</script>"
+    );
+    for backend in backends() {
+        let doc = page_pdf(&backend, &["--javascript-delay", "1000"], &body);
+        assert_eq!(text(&doc, 1), "DeniedDenied", "{backend}");
+    }
+}
+
+#[test]
 fn a_page_from_a_server_cannot_read_local_style_sheets() {
     let pages = Pages::new();
     let secret = pages.output("secret.css");

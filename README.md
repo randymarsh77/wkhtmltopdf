@@ -62,6 +62,10 @@ Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.
 
+With `qt`, the scripts of a local page can read other local files, and can send
+them to a server.  Do not convert local HTML from others with it.  With `webkit`
+and `chrome` scripts cannot read them, but the page can show them.
+
 ---
 
 ## System dependencies
