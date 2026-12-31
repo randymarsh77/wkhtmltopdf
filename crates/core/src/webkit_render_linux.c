@@ -50,16 +50,29 @@ static int ensure_gtk(void) {
 /* ── Load context (shared between load callbacks and main loop) ──────── */
 
 typedef struct {
-    GMainLoop *loop;
-    gboolean   done;
-    gboolean   failed;
-    char       msg[1024];
+    GMainLoop  *loop;
+    /* The page may not load every local file. */
+    gboolean    blocks_files;
+    /* There is something of the page. */
+    gboolean    committed;
+    /* The page has gone elsewhere before it was loaded. */
+    gboolean    replaced;
+    gboolean    done;
+    gboolean    failed;
+    char        msg[1024];
 } LoadCtx;
 
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event,
                              gpointer data) {
     LoadCtx *ctx = data;
-    if (event == WEBKIT_LOAD_FINISHED) {
+    if (event == WEBKIT_LOAD_COMMITTED) {
+        ctx->committed = TRUE;
+    } else if (event == WEBKIT_LOAD_FINISHED) {
+        if (ctx->replaced) {
+            /* This was the page before.  The other one has its own. */
+            ctx->replaced = FALSE;
+            return;
+        }
         ctx->done = TRUE;
         g_main_loop_quit(ctx->loop);
     }
@@ -69,10 +82,26 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
                                 const gchar *uri, GError *err,
                                 gpointer data) {
     LoadCtx *ctx = data;
-    snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
-    ctx->failed = TRUE;
-    ctx->done   = TRUE;
+    if (g_error_matches(err, WEBKIT_NETWORK_ERROR,
+                        WEBKIT_NETWORK_ERROR_CANCELLED)) {
+        ctx->replaced = TRUE;
+        return TRUE;
+    }
+    /* A page that is not let go to a file is shown as far as it got. */
+    if (!ctx->blocks_files || !ctx->committed ||
+        !g_str_has_prefix(uri, "file:")) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
+        ctx->failed = TRUE;
+    }
+    ctx->done = TRUE;
     g_main_loop_quit(ctx->loop);
+    return TRUE;   /* handled */
+}
+
+/* Where the page goes later may fail.  WebKit would show a page about that. */
+static gboolean on_later_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
+                                     const gchar *uri, GError *err,
+                                     gpointer data) {
     return TRUE;   /* handled */
 }
 
@@ -141,11 +170,75 @@ static void add_style(WebKitUserContentManager *content, const char *css) {
     webkit_user_style_sheet_unref(sheet);
 }
 
+/* ── Local files ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+    GMainLoop               *loop;
+    WebKitUserContentFilter *filter;
+    char                     msg[1024];
+} FilterCtx;
+
+static void on_filter_saved(GObject *src, GAsyncResult *res, gpointer data) {
+    FilterCtx *ctx = data;
+    GError    *err = NULL;
+    ctx->filter = webkit_user_content_filter_store_save_finish(
+        WEBKIT_USER_CONTENT_FILTER_STORE(src), res, &err);
+    if (err) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
+        g_error_free(err);
+    }
+    g_main_loop_quit(ctx->loop);
+}
+
+/* Make WebKit follow the rules of a content blocker.  They are compiled into a
+ * file, which is not needed any more once the page has them. */
+static int add_content_rules(WebKitUserContentManager *content, GMainLoop *loop,
+                             const char *rules) {
+    FilterCtx ctx = { .loop = loop, .filter = NULL };
+    ctx.msg[0] = '\0';
+    GError *err       = NULL;
+    char   *directory = g_dir_make_tmp("wkhtmltopdf-XXXXXX", &err);
+    if (!directory) {
+        snprintf(ctx.msg, sizeof(ctx.msg), "%s", err->message);
+        g_error_free(err);
+    } else {
+        WebKitUserContentFilterStore *store =
+            webkit_user_content_filter_store_new(directory);
+        GBytes *source = g_bytes_new(rules, strlen(rules));
+        webkit_user_content_filter_store_save(store, "wkhtmltopdf", source,
+                                              NULL, on_filter_saved, &ctx);
+        g_main_loop_run(loop);
+        g_bytes_unref(source);
+        g_object_unref(store);
+
+        GDir *files = g_dir_open(directory, 0, NULL);
+        const char *name;
+        while (files && (name = g_dir_read_name(files))) {
+            char *path = g_build_filename(directory, name, NULL);
+            unlink(path);
+            g_free(path);
+        }
+        if (files) g_dir_close(files);
+        rmdir(directory);
+        g_free(directory);
+    }
+    if (!ctx.filter) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "could not block local files: %s", ctx.msg);
+        return WK_ERR_RENDER;
+    }
+    webkit_user_content_manager_add_filter(content, ctx.filter);
+    webkit_user_content_filter_unref(ctx.filter);
+    return WK_OK;
+}
+
 /* The view gets its size from an off-screen window.
  * css is a style sheet to add to the page, or NULL.
+ * content_rules is the one of WkPdfOptions.
  * resources gets the WebKitWebResources of the page by URL, or is NULL. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
                      int enable_javascript, const char *css,
+                     const char *content_rules,
                      GHashTable *resources,
                      WebKitWebView **out_wv,
                      GMainLoop **out_loop) {
@@ -156,6 +249,14 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     WebKitUserContentManager *content = webkit_user_content_manager_new();
     if (css) add_style(content, css);
+    if (content_rules) {
+        rc = add_content_rules(content, loop, content_rules);
+        if (rc != WK_OK) {
+            g_object_unref(content);
+            g_main_loop_unref(loop);
+            return rc;
+        }
+    }
     WebKitWebView *wv = WEBKIT_WEB_VIEW(
         webkit_web_view_new_with_user_content_manager(content));
     g_object_unref(content);
@@ -176,8 +277,7 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
     gtk_widget_show_all(window);
 
-    LoadCtx ctx = { .loop = loop, .done = FALSE, .failed = FALSE };
-    ctx.msg[0] = '\0';
+    LoadCtx ctx = { .loop = loop, .blocks_files = content_rules != NULL };
 
     g_signal_connect(wv, "load-changed",
                      G_CALLBACK(on_load_changed), &ctx);
@@ -208,6 +308,9 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     g_main_loop_run(loop);
     g_source_remove(timer);
+    /* The context ends with this function, and the page can go elsewhere. */
+    g_signal_handlers_disconnect_by_data(wv, &ctx);
+    g_signal_connect(wv, "load-failed", G_CALLBACK(on_later_load_failed), NULL);
 
     if (ctx.failed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", ctx.msg);
@@ -496,7 +599,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
      * media queries look at that, the latter also when it prints. */
     int rc = load_page(url, opts->view_width, opts->view_height,
                        opts->js_delay_ms, opts->enable_javascript,
-                       opts->paper.css, resources, &wv, &loop);
+                       opts->paper.css, opts->content_rules, resources,
+                       &wv, &loop);
     char *unread = NULL;
     if (rc == WK_OK && !opts->print_media_type) {
         unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
@@ -713,6 +817,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
+                  const char *content_rules,
                   unsigned char **out_data, size_t *out_len) {
     wk_err_buf[0] = '\0';
 
@@ -724,7 +829,7 @@ int wk_render_png(const char *url,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, js_delay_ms, enable_javascript,
-                       WK_HIDE_SCROLL_BARS, NULL, &wv, &loop);
+                       WK_HIDE_SCROLL_BARS, content_rules, NULL, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,

@@ -162,7 +162,7 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Page object options (applied to all page objects)
     // -----------------------------------------------------------------------
-    /// Allow the file or files from the specified folder to be loaded (repeatable).
+    /// Allow local pages to use this file, or the files in this folder, and no others (repeatable).
     #[arg(long, value_name = "path")]
     pub allow: Vec<String>,
 
@@ -284,7 +284,7 @@ pub struct Cli {
     )]
     pub disable_local_file_access: bool,
 
-    /// Allowed conversion of a local file to read in other local files [default: enabled].
+    /// Allowed conversion of a local file to read in other local files [default: enabled, unless --allow is given].
     #[arg(
         long = "enable-local-file-access",
         overrides_with = "disable_local_file_access"
@@ -843,8 +843,10 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
     if cli.proxy_hostname_lookup {
         obj.load.proxy_hostname_lookup = true;
     }
-    if cli.disable_local_file_access {
-        obj.load.block_local_file_access = true;
+    // As in the original, --allow means nothing when every file is allowed.
+    if !cli.enable_local_file_access {
+        obj.load.block_local_file_access = cli.disable_local_file_access || !cli.allow.is_empty();
+        obj.load.allowed = cli.allow.clone();
     }
     if cli.no_stop_slow_scripts {
         obj.load.stop_slow_scripts = false;
@@ -897,8 +899,6 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
     }
     // Run scripts
     obj.load.run_script.extend(cli.run_script.iter().cloned());
-    // Allow paths
-    obj.load.allowed.extend(cli.allow.iter().cloned());
     // Bypass proxy hosts
     obj.load
         .bypass_proxy_for_hosts
@@ -2010,6 +2010,7 @@ mod tests {
         let cli = parse(&["wkhtmltopdf", "--allow", "/tmp/data", "in.html", "out.pdf"]);
         let obj = build_object(&cli, "in.html");
         assert!(obj.load.allowed.contains(&"/tmp/data".to_string()));
+        assert!(obj.load.block_local_file_access);
     }
 
     #[test]

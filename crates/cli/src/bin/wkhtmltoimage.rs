@@ -148,6 +148,24 @@ pub struct Cli {
     #[arg(long = "enable-javascript", overrides_with = "disable_javascript")]
     pub enable_javascript: bool,
 
+    /// Do not allow a local page to use other local files, unless allowed with --allow.
+    #[arg(
+        long = "disable-local-file-access",
+        overrides_with = "enable_local_file_access"
+    )]
+    pub disable_local_file_access: bool,
+
+    /// Allow a local page to use other local files [default: enabled, unless --allow is given].
+    #[arg(
+        long = "enable-local-file-access",
+        overrides_with = "disable_local_file_access"
+    )]
+    pub enable_local_file_access: bool,
+
+    /// Allow local pages to use this file, or the files in this folder, and no others (repeatable).
+    #[arg(long, value_name = "path")]
+    pub allow: Vec<String>,
+
     /// Set log level to: none, error, warn, info or debug [default: warn].
     #[arg(long, value_name = "level")]
     pub log_level: Option<LogLevel>,
@@ -265,14 +283,23 @@ fn main() {
         settings.load_page.ssl_verify_host = false;
     }
 
+    // As in the original, --allow means nothing when every file is allowed.
+    if !cli.enable_local_file_access {
+        settings.load_page.block_local_file_access =
+            cli.disable_local_file_access || !cli.allow.is_empty();
+        settings.load_page.allowed = cli.allow;
+    }
+
     let backend = RenderBackend::from_name(&cli.backend).expect("clap knows the names");
 
     let converter = ImageConverter::with_backend(settings, backend);
-    if converter.settings().log_level >= LogLevel::Warn {
-        for warning in converter.warnings() {
+    let shows_warnings = converter.settings().log_level >= LogLevel::Warn;
+    let show = |warnings: Vec<String>| {
+        for warning in warnings.iter().filter(|_| shows_warnings) {
             eprintln!("Warning: {warning}");
         }
-    }
+    };
+    show(converter.warnings());
     let bytes = match converter.convert() {
         Ok(b) => b,
         Err(e) => {
@@ -280,6 +307,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    show(converter.page_warnings());
 
     if let Err(e) = wkhtmltopdf_core::io::write_document(&cli.output, &bytes) {
         eprintln!("error writing output file '{}': {e}", cli.output);

@@ -7,12 +7,14 @@
 
 pub mod chrome;
 mod devtools;
+pub mod file_access;
 pub mod io;
 pub mod options;
 pub mod renderer;
 pub mod scale;
 pub mod webkit;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
+pub use file_access::FileAccess;
 pub use renderer::{
     HeadlessRenderer, HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer,
 };
@@ -21,6 +23,8 @@ pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 
 #[cfg(feature = "qt-webkit")]
 pub(crate) mod qt_webkit;
+
+use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
 
@@ -51,5 +55,37 @@ pub trait Converter {
     /// messages for the user.
     fn warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// What the last conversion could not do for a page as it was asked to, or
+    /// did not let it do.
+    ///
+    /// Unlike [`Converter::warnings`], which tells what is known before, these
+    /// depend on the pages.
+    fn page_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Collects what [`Converter::page_warnings`] returns.
+#[derive(Debug, Default)]
+pub struct PageWarnings(Mutex<Vec<String>>);
+
+impl PageWarnings {
+    pub fn clear(&self) {
+        self.with(Vec::clear);
+    }
+
+    pub fn add(&self, warnings: &[String]) {
+        self.with(|list| list.extend_from_slice(warnings));
+    }
+
+    pub fn to_vec(&self) -> Vec<String> {
+        self.with(|list| list.clone())
+    }
+
+    fn with<T>(&self, work: impl FnOnce(&mut Vec<String>) -> T) -> T {
+        // A list is whole whatever happened to another thread.
+        work(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }

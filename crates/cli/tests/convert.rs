@@ -1098,6 +1098,223 @@ fn image_options_without_effect_are_reported() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Local files
+// ---------------------------------------------------------------------------
+
+/// A page that uses files in two folders, `assets` and `secret`, in all the ways
+/// that show on paper.  What comes from a folder has its name in it.
+struct LocalSite {
+    pages: Pages,
+    page: PathBuf,
+}
+
+impl LocalSite {
+    fn new() -> Self {
+        let pages = Pages::new();
+        let mut body = "<p>Page</p>".to_string();
+        for folder in ["assets", "secret"] {
+            std::fs::create_dir(pages.output(folder)).expect("a folder");
+            let style = format!("#{folder}::after {{ content: '{folder}-style' }}");
+            let script = format!("document.write('{folder}-script')");
+            let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
+                           <rect width='50' height='50' fill='#0f0'/></svg>";
+            for (name, content) in [
+                ("style.css", style.as_str()),
+                ("script.js", &script),
+                ("picture.svg", picture),
+            ] {
+                std::fs::write(pages.output(folder).join(name), content).expect("write a file");
+            }
+            pages.add(&format!("{folder}/frame.html"), &format!("{folder}-frame"));
+            pages.add(
+                &format!("{folder}/object.html"),
+                &format!("{folder}-object"),
+            );
+            // Browsers can give it a process of its own.
+            pages.add(&format!("{folder}/box.html"), &format!("{folder}-box"));
+            body += &format!(
+                "<img style='display:block' src='{folder}/picture.svg'>\
+                 <link rel=stylesheet href='{folder}/style.css'><p id={folder}></p>\
+                 <script src='{folder}/script.js'></script>\
+                 <iframe height=40 src='{folder}/frame.html'></iframe>\
+                 <object height=40 data='{folder}/object.html'></object>\
+                 <iframe height=40 sandbox src='{folder}/box.html'></iframe>"
+            );
+        }
+        let page = pages.add("page.html", &body);
+        Self { pages, page }
+    }
+
+    /// Convert the page, and check that it got these folders and no others.
+    fn assert_uses(&self, backend: &str, args: &[&str], folders: &[&str]) {
+        println!("{backend} {args:?}");
+        let args = [&["--backend", backend], args].concat();
+        let out = self.pages.output("out.pdf");
+        let doc = pdf(&args, &[&self.page, &out]);
+        let words = text(&doc, 1);
+        assert!(words.contains("Page"), "{words}");
+        for folder in ["assets", "secret"] {
+            for part in ["style", "script", "frame", "object", "box"] {
+                assert_eq!(
+                    words.contains(&format!("{folder}-{part}")),
+                    folders.contains(&folder),
+                    "{folder}-{part} in {words}"
+                );
+            }
+        }
+
+        // The pictures come before everything else of their folder.
+        let picture = png(&args, &[&self.page, &self.pages.output("out.png")]);
+        let green = picture
+            .pixels()
+            .filter(|pixel| is_near(pixel, [0, 255, 0]))
+            .count();
+        assert_eq!(green, folders.len() * 50 * 50);
+    }
+}
+
+#[test]
+fn a_page_gets_the_local_files_it_is_allowed() {
+    let site = LocalSite::new();
+    let assets = site.pages.output("assets");
+    let assets = assets.to_str().expect("UTF-8");
+    // The same folder by another name.
+    let roundabout = format!("{assets}/../assets/");
+    let (block, open) = ("--disable-local-file-access", "--enable-local-file-access");
+    let cases: &[(&[&str], &[&str])] = &[
+        (&[], &["assets", "secret"]),
+        (&[block], &[]),
+        (&[block, "--allow", assets], &["assets"]),
+        (&["--allow", &roundabout], &["assets"]),
+        (&["--allow", assets, open], &["assets", "secret"]),
+        (&["--allow", "no-such-folder"], &[]),
+    ];
+    for backend in backends() {
+        for (args, folders) in cases {
+            site.assert_uses(&backend, args, folders);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_page_behind_a_link_gets_the_local_files_it_is_allowed() {
+    let mut site = LocalSite::new();
+    let link = site.pages.output("link");
+    let folder = site.page.parent().expect("a folder").to_owned();
+    std::os::unix::fs::symlink(&folder, &link).expect("a link");
+    site.page = link.join("page.html");
+    for backend in backends() {
+        for folder in [&folder, &link] {
+            let assets = folder.join("assets");
+            let assets = assets.to_str().expect("UTF-8");
+            site.assert_uses(&backend, &["--allow", assets], &["assets"]);
+        }
+        let all = folder.to_str().expect("UTF-8");
+        site.assert_uses(&backend, &["--allow", all], &["assets", "secret"]);
+    }
+}
+
+#[test]
+fn allowed_files_may_have_any_name() {
+    const NAME: &str = "a (b)+[c] {d} 100% $1^ #é";
+    let pages = Pages::new();
+    let folder = pages.output(NAME).join(NAME);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
+                   <rect width='50' height='50' fill='#0f0'/></svg>";
+    std::fs::write(folder.join("picture.svg"), picture).expect("write a picture");
+    let page = pages.add(
+        &format!("{NAME}/{NAME}.html"),
+        "<img width=50 height=50 src='a%20(b)+[c]%20{d}%20100%25%20$1^%20%23é/picture.svg'>",
+    );
+    for backend in backends() {
+        for (is_allowed, colour) in [(true, [0, 255, 0]), (false, [255, 255, 255])] {
+            println!("{backend} {is_allowed}");
+            let folder = folder.to_str().expect("UTF-8");
+            let allowed = if is_allowed { folder } else { "." };
+            let args = ["--backend", &backend, "--allow", allowed];
+            let picture = png(&args, &[&page, &pages.output("out.png")]);
+            let pixel = picture.get_pixel(40, 40);
+            assert!(is_near(pixel, colour), "{pixel:?}");
+        }
+    }
+}
+
+#[test]
+fn a_page_cannot_go_to_a_blocked_file() {
+    let ways = [
+        "<script>location = 'secret.html'</script>",
+        "<meta http-equiv=refresh content='0; url=secret.html'>",
+        "<script>onload = () => { location = 'secret.html' }</script>",
+    ];
+    for backend in backends() {
+        for way in ways {
+            println!("{backend} {way}");
+            let pages = Pages::new();
+            pages.add("secret.html", "<p>Secret</p>");
+            let page = pages.add("page.html", &format!("<p>Hello</p>{way}"));
+            let out = pages.output("out.pdf");
+            let words = |delay: &str, args: &[&str]| {
+                let delay = ["--backend", &backend, "--javascript-delay", delay];
+                text(&pdf(&[&delay, args].concat(), &[&page, &out]), 1)
+            };
+            // Nothing tells how long it takes to go there.
+            let delay = ["500", "2000", "8000"]
+                .into_iter()
+                .find(|delay| words(delay, &[]) == "Secret")
+                .expect("the page goes to the file");
+            let words = words(delay, &["--disable-local-file-access"]);
+            assert!(!words.contains("Secret"), "{words}");
+        }
+    }
+}
+
+#[test]
+fn scripts_cannot_read_blocked_files() {
+    let body = "<p id=p>Nothing</p><script>\
+                const request = new XMLHttpRequest();\
+                request.onload = () => { p.textContent = request.responseText };\
+                request.open('GET', 'secret.txt');\
+                request.send();</script>";
+    for backend in backends() {
+        let pages = Pages::new();
+        std::fs::write(pages.output("secret.txt"), "Secret").expect("write a file");
+        let page = pages.add("page.html", body);
+        let args = ["--backend", &backend, "--disable-local-file-access"];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        assert_eq!(text(&doc, 1), "Nothing", "{backend}");
+    }
+}
+
+#[test]
+fn blocked_files_are_named() {
+    // WebKit does not say what it blocks.
+    for backend in backends().iter().filter(|name| *name != "webkit") {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<img src='secret.png'>");
+        for (binary, out) in [
+            (env!("CARGO_BIN_EXE_wkhtmltopdf"), "out.pdf"),
+            (env!("CARGO_BIN_EXE_wkhtmltoimage"), "out.png"),
+        ] {
+            let args = ["--backend", backend, "--disable-local-file-access"];
+            let files: [&Path; 2] = [&page, &pages.output(out)];
+            let named = |output: Output| {
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let mut lines = stderr.lines();
+                lines.any(|line| {
+                    line.starts_with("Warning: Blocked access to file ")
+                        && line.ends_with("secret.png")
+                })
+            };
+            assert!(named(succeed(binary, &args, &files)), "{backend} {out}");
+            let args = [&args[..], &["--quiet"]].concat();
+            assert!(!named(succeed(binary, &args, &files)), "{backend} {out}");
+        }
+    }
+}
+
 #[test]
 fn protection_a_backend_cannot_give_is_refused() {
     for backend in backends() {
@@ -1106,7 +1323,7 @@ fn protection_a_backend_cannot_give_is_refused() {
         let out = pages.output("out");
         let to_pdf = env!("CARGO_BIN_EXE_wkhtmltopdf");
         let to_image = env!("CARGO_BIN_EXE_wkhtmltoimage");
-        let mut refused = vec![(to_pdf, "--disable-local-file-access")];
+        let mut refused = Vec::new();
         if backend == "chrome" {
             refused.push((to_pdf, "--disable-javascript"));
             refused.push((to_image, "--disable-javascript"));

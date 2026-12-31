@@ -22,11 +22,11 @@ pub fn given_options<const N: usize>(options: [(&'static str, bool); N]) -> Vec<
 
 /// The given options for loading and showing a page.
 ///
-/// `--disable-local-file-access` and `--disable-javascript` are not among them:
-/// see [`refuse_lost_protection`].
+/// `--disable-javascript` is not among them: see [`refuse_lost_protection`].
+/// Neither are `--disable-local-file-access` and `--allow`, which every engine
+/// follows: see [`crate::file_access`].
 pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
     given_options([
-        ("--allow", !load.allowed.is_empty()),
         (
             "--bypass-proxy-for",
             !load.bypass_proxy_for_hosts.is_empty(),
@@ -134,15 +134,8 @@ pub fn ignored_option_warnings(mut given: Vec<&str>, followed: &[&[&str]]) -> Ve
 
 /// Options that protect are an error where the engine cannot follow them:
 /// a warning would come with the damage done.
-pub fn refuse_lost_protection(
-    backend: RenderBackend,
-    web: &Web,
-    load: &LoadPage,
-) -> Result<(), RenderError> {
+pub fn refuse_lost_protection(backend: RenderBackend, web: &Web) -> Result<(), RenderError> {
     let lost = match backend {
-        // It reads no file but the page, and runs no script.
-        RenderBackend::Printpdf => None,
-        _ if load.block_local_file_access => Some("--disable-local-file-access"),
         // Chrome's own flag for this also stops the script that prints.
         RenderBackend::Chrome if !web.enable_javascript => Some("--disable-javascript"),
         _ => None,
@@ -220,26 +213,17 @@ mod tests {
 
     #[test]
     fn protection_is_kept_or_refused() {
-        let (web, load) = (Web::default(), LoadPage::default());
+        let web = Web::default();
         let no_scripts = Web {
             enable_javascript: false,
             ..Web::default()
         };
-        let no_files = LoadPage {
-            block_local_file_access: true,
-            ..LoadPage::default()
-        };
         for backend in BACKENDS {
-            let is_kept = |web, load| refuse_lost_protection(backend, web, load).is_ok();
-            assert!(is_kept(&web, &load), "{backend:?}");
+            let is_kept = |web| refuse_lost_protection(backend, web).is_ok();
+            assert!(is_kept(&web), "{backend:?}");
             assert_eq!(
-                is_kept(&no_scripts, &load),
+                is_kept(&no_scripts),
                 backend != RenderBackend::Chrome,
-                "{backend:?}"
-            );
-            assert_eq!(
-                is_kept(&web, &no_files),
-                backend == RenderBackend::Printpdf,
                 "{backend:?}"
             );
         }

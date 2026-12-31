@@ -34,6 +34,8 @@
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
 #include <QWebEngineSettings>
+#include <QWebEngineUrlRequestInfo>
+#include <QWebEngineUrlRequestInterceptor>
 #include <QWebEngineView>
 
 #include <cmath>
@@ -253,12 +255,44 @@ rust::Vec<uint8_t> render_on_qt_thread(bool sandbox,
 // The page
 // ---------------------------------------------------------------------------
 
+/// Whether the page may load this URL.
+bool allows(const FileGuard &files, const QUrl &url) {
+    const QByteArray text = url.toEncoded();
+    return files.allows(
+        rust::Str(text.constData(), static_cast<std::size_t>(text.size())));
+}
+
+/// Keeps the page from local files that it may not use.
+class Interceptor : public QWebEngineUrlRequestInterceptor {
+  public:
+    explicit Interceptor(const FileGuard &files) : files_(files) {}
+
+    void interceptRequest(QWebEngineUrlRequestInfo &info) override {
+        if (!allows(files_, info.requestUrl())) {
+            info.block(true);
+            if (info.resourceType() ==
+                QWebEngineUrlRequestInfo::ResourceTypeMainFrame) {
+                stopped_page_ = true;
+            }
+        }
+    }
+
+    /// Whether the page wanted to go to such a file itself.
+    bool stopped_page() const { return stopped_page_; }
+
+  private:
+    const FileGuard &files_;
+    bool stopped_page_ = false;
+};
+
 /// A page that answers dialogs itself, as the original does: there is nobody
 /// to click them away.
 class Page : public QWebEnginePage {
   public:
-    Page(QWebEngineProfile *profile, bool debug_javascript)
-        : QWebEnginePage(profile), debug_javascript_(debug_javascript) {
+    Page(QWebEngineProfile *profile, const Interceptor &interceptor,
+         bool debug_javascript)
+        : QWebEnginePage(profile), interceptor_(interceptor),
+          debug_javascript_(debug_javascript) {
         connect(this, &QWebEnginePage::renderProcessTerminated, this,
                 [this] { crashed_ = true; });
     }
@@ -277,7 +311,8 @@ class Page : public QWebEnginePage {
         setVisible(true);
         wait_until([&] { return loaded; });
         disconnect(connection);
-        if (!ok) {
+        // A page that is not let go to a file is shown as far as it got.
+        if (!ok && !interceptor_.stopped_page()) {
             throw std::runtime_error("page load failed: " +
                                      std::string(request.url));
         }
@@ -359,6 +394,7 @@ class Page : public QWebEnginePage {
     }
 
   private:
+    const Interceptor &interceptor_;
     bool debug_javascript_;
     bool crashed_ = false;
 };
@@ -461,7 +497,10 @@ QImage take_picture(QWebEngineView &view, Page &page) {
 
 /// The answer to a page that asks for a style sheet: see screen_styles.js.
 QString load_style_sheet(Page &page, QNetworkAccessManager &network,
-                         const QUrl &url) {
+                         const QUrl &url, const FileGuard &files) {
+    if (!allows(files, url)) {
+        return QStringLiteral("screenStyles(null)");
+    }
     QNetworkRequest request(url);
     // Some servers send every browser something else.
     request.setHeader(QNetworkRequest::UserAgentHeader,
@@ -486,7 +525,8 @@ QString load_style_sheet(Page &page, QNetworkAccessManager &network,
 
 /// Make the page print with its screen styles, which Qt has no setting for.
 /// Returns the URLs of what may still apply its print styles.
-QStringList use_screen_styles(Page &page, const QString &script) {
+QStringList use_screen_styles(Page &page, const QString &script,
+                              const FileGuard &files) {
     page.evaluate(script, QWebEngineScript::ApplicationWorld);
     QNetworkAccessManager network;
     QString call = QStringLiteral("screenStyles()");
@@ -497,7 +537,7 @@ QStringList use_screen_styles(Page &page, const QString &script) {
         if (answer == QLatin1String("wait")) {
             page.pause(20);
         } else if (answer.startsWith(QLatin1String("load "))) {
-            call = load_style_sheet(page, network, QUrl(answer.mid(5)));
+            call = load_style_sheet(page, network, QUrl(answer.mid(5)), files);
         } else if (answer.startsWith(QLatin1String("done"))) {
             return answer.split(QLatin1Char('\n')).mid(1);
         } else {
@@ -509,10 +549,13 @@ QStringList use_screen_styles(Page &page, const QString &script) {
 } // namespace
 
 rust::Vec<uint8_t> render_png(const QtPageRequest &request,
-                              const QtImageGeometry &geometry) {
+                              const QtImageGeometry &geometry,
+                              const FileGuard &files) {
     return render_on_qt_thread(request.sandbox, [&] {
-        QWebEngineProfile profile; // off the record
-        Page page(&profile, request.debug_javascript);
+        Interceptor interceptor(files); // outlives what uses it
+        QWebEngineProfile profile;      // off the record
+        profile.setUrlRequestInterceptor(&interceptor);
+        Page page(&profile, interceptor, request.debug_javascript);
         apply_settings(*page.settings(), request);
 
         QWebEngineView view;
@@ -547,12 +590,14 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 
 QtPrintedPage render_pdf(const QtPageRequest &request,
                          const QtPrintOptions &options,
-                         rust::Str screen_styles) {
+                         rust::Str screen_styles, const FileGuard &files) {
     QtPrintedPage printed;
     printed.is_wide = false;
     printed.pdf = render_on_qt_thread(request.sandbox, [&] {
-        QWebEngineProfile profile; // off the record
-        Page page(&profile, request.debug_javascript);
+        Interceptor interceptor(files); // outlives what uses it
+        QWebEngineProfile profile;      // off the record
+        profile.setUrlRequestInterceptor(&interceptor);
+        Page page(&profile, interceptor, request.debug_javascript);
         apply_settings(*page.settings(), request);
 
         // On screen the page is as wide as it will be on paper.  Without a view
@@ -567,7 +612,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         if (!screen_styles.empty()) {
             const QString script = QString::fromUtf8(
                 screen_styles.data(), static_cast<int>(screen_styles.size()));
-            for (const QString &url : use_screen_styles(page, script)) {
+            for (const QString &url : use_screen_styles(page, script, files)) {
                 printed.unread.push_back(url.toStdString());
             }
         }

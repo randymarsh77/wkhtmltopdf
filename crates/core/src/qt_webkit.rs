@@ -6,8 +6,17 @@
 //!
 //! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
+use crate::file_access::FileGuard;
+
 #[cxx::bridge(namespace = "wkhtmltopdf")]
 mod ffi {
+    extern "Rust" {
+        type FileGuard;
+
+        /// Whether the page may load this URL.
+        fn allows(self: &FileGuard, url: &str) -> bool;
+    }
+
     /// What to load, and how.
     struct QtPageRequest {
         url: String,
@@ -74,7 +83,11 @@ mod ffi {
     unsafe extern "C++" {
         include!("wkhtmltopdf/webkit_renderer.h");
 
-        fn render_png(request: &QtPageRequest, geometry: &QtImageGeometry) -> Result<Vec<u8>>;
+        fn render_png(
+            request: &QtPageRequest,
+            geometry: &QtImageGeometry,
+            files: &FileGuard,
+        ) -> Result<Vec<u8>>;
 
         /// `screen_styles` is the script that makes the page print with its
         /// screen styles, or empty to print it with its print styles.
@@ -82,6 +95,7 @@ mod ffi {
             request: &QtPageRequest,
             options: &QtPrintOptions,
             screen_styles: &str,
+            files: &FileGuard,
         ) -> Result<QtPrintedPage>;
     }
 }

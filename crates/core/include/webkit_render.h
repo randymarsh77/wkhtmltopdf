@@ -81,6 +81,9 @@ typedef struct {
     /* The script screen_styles.js, for engines that have no setting for the
      * screen styles. */
     const char *screen_styles;
+    /* What the page may not load, as the rules of a content blocker in JSON, or
+     * NULL. */
+    const char *content_rules;
 } WkPdfOptions;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
@@ -118,6 +121,7 @@ int wk_render_pdf(const char *url,
  * @param smart_width      Widen the picture when the page does not fit.
  * @param js_delay_ms      Milliseconds to wait after page load.
  * @param enable_javascript  0 keeps the page from running scripts.
+ * @param content_rules    The same as in WkPdfOptions.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
  * @return                 WK_OK on success; negative WK_ERR_* on failure.
@@ -128,6 +132,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
+                  const char *content_rules,
                   unsigned char **out_data,
                   size_t *out_len);
 

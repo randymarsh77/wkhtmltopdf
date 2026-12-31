@@ -101,6 +101,42 @@ static NSURL *url_from_c_string(const char *url) {
 
 /* ── Web view configuration ──────────────────────────────────────────────── */
 
+/* Make WebKit follow the rules of a content blocker.  They are compiled into a
+ * file, which is not needed any more once the page has them. */
+static int add_content_rules(WKWebViewConfiguration *config,
+                             const char *rules) {
+    NSURL *directory = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
+        URLByAppendingPathComponent:
+            [NSString stringWithFormat:@"wkhtmltopdf-%@",
+                                       NSUUID.UUID.UUIDString]];
+    [NSFileManager.defaultManager createDirectoryAtURL:directory
+                           withIntermediateDirectories:YES
+                                            attributes:nil
+                                                 error:nil];
+    __block BOOL done = NO;
+    __block WKContentRuleList *list = nil;
+    __block NSError *failure = nil;
+    [[WKContentRuleListStore storeWithURL:directory]
+        compileContentRuleListForIdentifier:@"wkhtmltopdf"
+                     encodedContentRuleList:@(rules)
+                          completionHandler:^(WKContentRuleList *compiled,
+                                              NSError *error) {
+        list    = compiled;
+        failure = error;
+        done    = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    [NSFileManager.defaultManager removeItemAtURL:directory error:nil];
+    if (!list) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "could not block local files: %s",
+                 failure.localizedDescription.UTF8String ?: "timed out");
+        return WK_ERR_RENDER;
+    }
+    [config.userContentController addContentRuleList:list];
+    return WK_OK;
+}
+
 static WKWebViewConfiguration *new_configuration(int enable_javascript) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     if (@available(macOS 11.0, *)) {
@@ -269,6 +305,10 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
         WKWebViewConfiguration *config =
             new_configuration(opts->enable_javascript);
+        if (opts->content_rules) {
+            int rc = add_content_rules(config, opts->content_rules);
+            if (rc != WK_OK) return rc;
+        }
         if (@available(macOS 13.3, *)) {
             config.preferences.shouldPrintBackgrounds =
                 opts->print_backgrounds != 0;
@@ -484,6 +524,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   int js_delay_ms,
                   int enable_javascript,
+                  const char *content_rules,
                   unsigned char **out_data, size_t *out_len) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
@@ -502,6 +543,10 @@ int wk_render_png(const char *url,
 
         WKWebViewConfiguration *config =
             new_configuration(enable_javascript);
+        if (content_rules) {
+            int rc = add_content_rules(config, content_rules);
+            if (rc != WK_OK) return rc;
+        }
         WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
                                                 configuration:config];
 

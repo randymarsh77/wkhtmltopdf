@@ -20,7 +20,9 @@ use wkhtmltopdf_core::options::{
     refuse_lost_protection,
 };
 use wkhtmltopdf_core::ChromeRenderer;
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, Renderer};
+use wkhtmltopdf_core::{
+    ConvertError, Converter, FileAccess, HeadlessRenderer, PageWarnings, Renderer,
+};
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
 // ---------------------------------------------------------------------------
@@ -42,6 +44,7 @@ pub enum ImageError {
 pub struct ImageConverter {
     settings: ImageGlobal,
     backend: RenderBackend,
+    page_warnings: PageWarnings,
 }
 
 impl ImageConverter {
@@ -50,12 +53,17 @@ impl ImageConverter {
         Self {
             settings,
             backend: RenderBackend::default(),
+            page_warnings: PageWarnings::default(),
         }
     }
 
     /// Create a new `ImageConverter` that uses the specified rendering backend.
     pub fn with_backend(settings: ImageGlobal, backend: RenderBackend) -> Self {
-        Self { settings, backend }
+        Self {
+            settings,
+            backend,
+            page_warnings: PageWarnings::default(),
+        }
     }
 
     /// The engine that takes the picture.  printpdf has none to offer: Qt does
@@ -92,9 +100,11 @@ impl Converter for ImageConverter {
             )
         })?;
 
+        self.page_warnings.clear();
+
         // Render the HTML to a PNG screenshot via the headless browser,
         // passing through the JavaScript settings from the global config.
-        refuse_lost_protection(self.engine(), &self.settings.web, &self.settings.load_page)
+        refuse_lost_protection(self.engine(), &self.settings.web)
             .map_err(|e| ConvertError::Render(e.to_string()))?;
         let format = OutputFormat::of(&self.settings)?;
         let page = PageSource::open(page_src)?;
@@ -102,9 +112,11 @@ impl Converter for ImageConverter {
         let given = |side: Option<i32>| side.filter(|side| *side > 0);
         let width = given(self.settings.screen_width).unwrap_or(1024);
         let height = given(self.settings.screen_height).unwrap_or(0);
+        let files = FileAccess::from_settings(&self.settings.load_page);
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
+                renderer.files = files;
                 renderer.js_delay = self.settings.load_page.js_delay;
                 renderer.viewport_width = width;
                 renderer.viewport_height = height;
@@ -115,6 +127,7 @@ impl Converter for ImageConverter {
             }
             RenderBackend::Webkit => {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
+                renderer.files = files;
                 renderer.js_delay = self.settings.load_page.js_delay;
                 renderer.enable_javascript = self.settings.web.enable_javascript;
                 renderer.viewport_width = width;
@@ -137,6 +150,8 @@ impl Converter for ImageConverter {
             }
         };
 
+        self.page_warnings.add(&rendered.warnings);
+
         // Decode the PNG bytes returned by the renderer.
         let img = decode_image(&rendered.bytes)?;
 
@@ -156,6 +171,10 @@ impl Converter for ImageConverter {
             ("--use-xserver", s.use_graphics),
         ]));
         ignored_option_warnings(given, &[followed_page_options(self.engine())])
+    }
+
+    fn page_warnings(&self) -> Vec<String> {
+        self.page_warnings.to_vec()
     }
 }
 

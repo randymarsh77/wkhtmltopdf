@@ -48,9 +48,8 @@ The workspace is organised into focused crates under the `crates/` directory:
 | `printpdf` | None, pure Rust | Everywhere, PDF only. |
 
 No backend follows every option yet.  Each reports the ones it was given and
-does not follow, on stderr (`--quiet` turns that off).  It stops with an error
-for those that protect: `--disable-local-file-access`, and with `chrome` also
-`--disable-javascript`.
+does not follow, on stderr (`--quiet` turns that off).  `chrome` stops with an
+error for `--disable-javascript`, because ignoring that would not be safe.
 
 The browser engines print a page as large as the original does.  A CSS pixel is
 0.6 points on paper, and a page that is too wide then is shrunk to fit, down to
@@ -62,9 +61,23 @@ Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.
 
-With `qt`, the scripts of a local page can read other local files, and can send
-them to a server.  Do not convert local HTML from others with it.  With `webkit`
-and `chrome` scripts cannot read them, but the page can show them.
+### Local files
+
+A local page can use every file that you can read: pictures, style sheets, other
+pages in frames.  This differs from the original, which blocks them by default.
+**When you convert HTML from others, block them:**
+
+* `--disable-local-file-access` blocks every local file but the page itself.
+* `--allow <path>` allows a file, or a folder with all that is in it, and blocks
+  the others.  It can be given more than once.
+* `--enable-local-file-access` allows every file, also with `--allow`.
+
+`chrome` and `qt` name the files that they block, on stderr.  `webkit` cannot.
+It also follows a symbolic link in an allowed folder to a file outside of it,
+which `chrome`, `qt` and the original do not.
+
+With `qt`, the scripts of a local page can also read the files that it can use,
+and can send them to a server.  With `webkit` and `chrome` they cannot.
 
 ---
 

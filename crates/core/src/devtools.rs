@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::file_access::FileGuard;
 use crate::renderer::RenderError;
 
 /// How long Chrome may take for a step that does not load, print or
@@ -59,13 +60,18 @@ pub(crate) struct ChromePage {
     /// The page has fired its load event.
     is_loaded: bool,
     has_crashed: bool,
+    files: FileGuard,
     /// Chrome's profile and its messages.  Removed after Chrome has ended.
     directory: tempfile::TempDir,
 }
 
 impl ChromePage {
     /// Start Chrome and open an empty page.
-    pub(crate) fn open(chrome: &Path, no_sandbox: bool) -> Result<Self, RenderError> {
+    pub(crate) fn open(
+        chrome: &Path,
+        no_sandbox: bool,
+        files: FileGuard,
+    ) -> Result<Self, RenderError> {
         let directory = tempfile::tempdir()?;
         let mut args = vec![
             "--headless=new".to_string(),
@@ -112,6 +118,7 @@ impl ChromePage {
             blank_document: Value::Null,
             is_loaded: false,
             has_crashed: false,
+            files,
             directory,
         };
         let target = page.call("Target.createTarget", json!({ "url": "about:blank" }))?;
@@ -125,7 +132,17 @@ impl ChromePage {
         let frames = page.call("Page.getFrameTree", json!({}))?;
         page.blank_document = frames["frameTree"]["frame"]["loaderId"].clone();
         page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
+        if page.files.is_needed() {
+            for (method, parameters) in guard_files() {
+                page.call(method, parameters)?;
+            }
+        }
         Ok(page)
+    }
+
+    /// What it was not allowed to do, for the user.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.files.warnings()
     }
 
     /// Choose whose styles apply, `screen` or `print`, also when it prints.
@@ -269,10 +286,21 @@ impl ChromePage {
 
     /// Send a command, and return the id that its result will have.
     fn send(&mut self, method: &str, parameters: Value) -> Result<u64, RenderError> {
+        let session = Value::from(self.session.as_deref());
+        self.send_to(session, method, parameters)
+    }
+
+    /// Send a command to a session, or to the browser if that is null.
+    fn send_to(
+        &mut self,
+        session: Value,
+        method: &str,
+        parameters: Value,
+    ) -> Result<u64, RenderError> {
         self.last_id += 1;
         let mut message = json!({ "id": self.last_id, "method": method, "params": parameters });
-        if let Some(session) = &self.session {
-            message["sessionId"] = session.as_str().into();
+        if !session.is_null() {
+            message["sessionId"] = session;
         }
         let mut message = message.to_string().into_bytes();
         message.push(0);
@@ -308,6 +336,35 @@ impl ChromePage {
                 self.send("Page.handleJavaScriptDialog", answer)?;
             }
             Some("Inspector.targetCrashed") => self.has_crashed = true,
+            // It waits for an answer.
+            Some("Fetch.requestPaused") => {
+                let id = &parameters["requestId"];
+                let url = parameters["request"]["url"].as_str().unwrap_or_default();
+                let (method, answer) = if self.files.allows(url) {
+                    ("Fetch.continueRequest", json!({ "requestId": id }))
+                } else if parameters["resourceType"] == "Document" {
+                    // An empty page, as in the original.  An error would show a
+                    // page of Chrome's or, if aborted, never finish loading.
+                    let answer = json!({ "requestId": id, "responseCode": 200 });
+                    ("Fetch.fulfillRequest", answer)
+                } else {
+                    let answer = json!({ "requestId": id, "errorReason": "AccessDenied" });
+                    ("Fetch.failRequest", answer)
+                };
+                self.send_to(message["sessionId"].clone(), method, answer)?;
+            }
+            // A frame with a process of its own, which waits too.
+            Some("Target.attachedToTarget") if self.session.is_some() => {
+                let session = &parameters["sessionId"];
+                for (method, parameters) in guard_files() {
+                    self.send_to(session.clone(), method, parameters)?;
+                }
+                self.send_to(
+                    session.clone(),
+                    "Runtime.runIfWaitingForDebugger",
+                    json!({}),
+                )?;
+            }
             _ => {}
         }
         if self.has_crashed {
@@ -328,6 +385,21 @@ impl ChromePage {
         let last = lines[lines.len().saturating_sub(10)..].join("\n");
         failed(format!("Chrome ended unexpectedly: {last}"))
     }
+}
+
+/// The commands that make a page, or a frame of it with a process of its own,
+/// ask before it loads a local file.
+fn guard_files() -> [(&'static str, Value); 2] {
+    [
+        (
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "file:*" }] }),
+        ),
+        (
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+        ),
+    ]
 }
 
 impl Drop for ChromePage {

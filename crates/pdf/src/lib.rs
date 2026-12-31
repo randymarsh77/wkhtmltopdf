@@ -13,7 +13,6 @@
 mod scale;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lopdf::{dictionary, Bookmark as LopdfBookmark, Document, Object};
@@ -30,7 +29,7 @@ use wkhtmltopdf_core::options::{
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError};
 use wkhtmltopdf_core::{
     chrome_print_to_pdf, webkit_print_to_pdf, ChromePdfOptions, ConvertError, Converter,
-    HeadlessRenderer, PageGeometry, PrintScale, WebkitPdfOptions,
+    FileAccess, HeadlessRenderer, PageGeometry, PageWarnings, PrintScale, WebkitPdfOptions,
 };
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
@@ -57,7 +56,7 @@ pub struct PdfConverter {
     global: PdfGlobal,
     objects: Vec<PdfObject>,
     backend: wkhtmltopdf_settings::RenderBackend,
-    page_warnings: Mutex<Vec<String>>,
+    page_warnings: PageWarnings,
 }
 
 impl PdfConverter {
@@ -67,7 +66,7 @@ impl PdfConverter {
             global,
             objects: Vec::new(),
             backend: wkhtmltopdf_settings::RenderBackend::default(),
-            page_warnings: Mutex::default(),
+            page_warnings: PageWarnings::default(),
         }
     }
 
@@ -77,28 +76,13 @@ impl PdfConverter {
             global,
             objects: Vec::new(),
             backend,
-            page_warnings: Mutex::default(),
+            page_warnings: PageWarnings::default(),
         }
     }
 
     /// Add a page object (HTML source) to the conversion.
     pub fn add_object(&mut self, object: PdfObject) {
         self.objects.push(object);
-    }
-
-    /// What the last conversion could not do for a page as it was asked to.
-    ///
-    /// Unlike [`Converter::warnings`], which tells what is known before, these
-    /// depend on the pages.
-    pub fn page_warnings(&self) -> Vec<String> {
-        self.lock_page_warnings().clone()
-    }
-
-    fn lock_page_warnings(&self) -> MutexGuard<'_, Vec<String>> {
-        // A list is whole whatever happened to another thread.
-        self.page_warnings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Return the global settings.
@@ -122,7 +106,7 @@ impl PdfConverter {
             let printed = self
                 .print(page.input(), object, geometry)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
-            self.lock_page_warnings().extend(printed.warnings.clone());
+            self.page_warnings.add(&printed.warnings);
             parts.push(printed);
         }
         finish_document(parts, &geometry, &self.global)
@@ -136,12 +120,14 @@ impl PdfConverter {
     ) -> Result<PrintedPage, RenderError> {
         let (web, load) = (&object.web, &object.load);
         let scale = PrintScale::from_settings(web, load)?;
+        let files = FileAccess::from_settings(load);
         match self.backend {
             RenderBackend::Chrome => chrome_print_to_pdf(
                 input,
                 &ChromePdfOptions {
                     geometry,
                     scale,
+                    files,
                     js_delay: load.js_delay,
                     print_media_type: load.print_media_type,
                     ..Default::default()
@@ -152,6 +138,7 @@ impl PdfConverter {
                 &WebkitPdfOptions {
                     geometry,
                     scale,
+                    files,
                     js_delay_ms: load.js_delay,
                     enable_javascript: web.enable_javascript,
                     print_media_type: load.print_media_type,
@@ -438,6 +425,10 @@ impl Converter for PdfConverter {
         ignored_option_warnings(self.given_options(), &followed)
     }
 
+    fn page_warnings(&self) -> Vec<String> {
+        self.page_warnings.to_vec()
+    }
+
     /// Render all added page objects to a PDF and return the raw PDF bytes.
     ///
     /// Each [`PdfObject`] whose `page` field is `Some` is fetched (from a
@@ -447,9 +438,9 @@ impl Converter for PdfConverter {
     /// The resulting pages are assembled into a single document with the
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
-        self.lock_page_warnings().clear();
+        self.page_warnings.clear();
         for object in &self.objects {
-            refuse_lost_protection(self.backend, &object.web, &object.load)
+            refuse_lost_protection(self.backend, &object.web)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
         }
 
