@@ -13,7 +13,7 @@ namespace wkhtmltopdf {
 
 struct QtPageRequest;
 struct QtImageGeometry;
-struct QtPdfGeometry;
+struct QtPrintOptions;
 struct QtPrintedPage;
 
 /// Load a page and return a picture of it as PNG bytes.
@@ -30,7 +30,7 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 /// @throws std::runtime_error  when Qt WebEngine cannot be started, the page
 ///                             fails to load or cannot be printed.
 QtPrintedPage render_pdf(const QtPageRequest &request,
-                         const QtPdfGeometry &geometry,
+                         const QtPrintOptions &options,
                          rust::Str screen_styles);
 
 } // namespace wkhtmltopdf

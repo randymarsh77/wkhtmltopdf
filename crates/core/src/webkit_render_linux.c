@@ -130,6 +130,17 @@ static void on_resource_load_started(WebKitWebView *wv,
 /* Where scripts of ours run, so that the page cannot see them. */
 static const char *const kWorld = "wkhtmltopdf";
 
+static void add_style(WebKitUserContentManager *content, const char *css) {
+    /* In our world, which then lasts as long as the view.  Since WebKitGTK 2.52
+     * one that nothing belongs to is gone after a script, with all that the
+     * script has left in it. */
+    WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new_for_world(
+        css, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        WEBKIT_USER_STYLE_LEVEL_USER, kWorld, NULL, NULL);
+    webkit_user_content_manager_add_style_sheet(content, sheet);
+    webkit_user_style_sheet_unref(sheet);
+}
+
 /* The view gets its size from an off-screen window.
  * css is a style sheet to add to the page, or NULL.
  * resources gets the WebKitWebResources of the page by URL, or is NULL. */
@@ -144,16 +155,7 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     GMainLoop *loop = g_main_loop_new(NULL, FALSE);
 
     WebKitUserContentManager *content = webkit_user_content_manager_new();
-    if (css) {
-        /* In our world, which then lasts as long as the view.  Since
-         * WebKitGTK 2.52 one that nothing belongs to is gone after a script,
-         * with all that the script has left in it. */
-        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new_for_world(
-            css, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-            WEBKIT_USER_STYLE_LEVEL_USER, kWorld, NULL, NULL);
-        webkit_user_content_manager_add_style_sheet(content, sheet);
-        webkit_user_style_sheet_unref(sheet);
-    }
+    if (css) add_style(content, css);
     WebKitWebView *wv = WEBKIT_WEB_VIEW(
         webkit_web_view_new_with_user_content_manager(content));
     g_object_unref(content);
@@ -331,6 +333,117 @@ static char *use_screen_styles(WebKitWebView *wv, GMainLoop *loop,
 #endif
 }
 
+/* ── Size of the page ────────────────────────────────────────────────────── */
+
+typedef struct {
+    GMainLoop       *loop;
+    gboolean         done;
+    cairo_surface_t *surface;
+    char             msg[1024];
+} SnapCtx;
+
+static void on_snapshot_ready(GObject *src, GAsyncResult *res, gpointer data) {
+    SnapCtx *ctx = data;
+    GError  *err = NULL;
+    ctx->surface =
+        webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(src), res, &err);
+    if (err) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
+        g_error_free(err);
+    }
+    ctx->done = TRUE;
+    g_main_loop_quit(ctx->loop);
+}
+
+static gboolean snap_timeout(gpointer data) {
+    SnapCtx *ctx = data;
+    snprintf(ctx->msg, sizeof(ctx->msg), "snapshot timed out (30 s)");
+    ctx->done = TRUE;
+    g_main_loop_quit(ctx->loop);
+    return G_SOURCE_REMOVE;
+}
+
+/* Take a picture of the view or of all of the page.  NULL is an error. */
+static cairo_surface_t *take_snapshot(WebKitWebView *wv, GMainLoop *loop,
+                                      WebKitSnapshotRegion region) {
+    SnapCtx ctx = { .loop = loop, .done = FALSE, .surface = NULL };
+    ctx.msg[0] = '\0';
+
+    guint timer = g_timeout_add_seconds(30, snap_timeout, &ctx);
+    webkit_web_view_get_snapshot(wv, region, WEBKIT_SNAPSHOT_OPTIONS_NONE,
+                                 NULL /* cancellable */,
+                                 on_snapshot_ready, &ctx);
+    g_main_loop_run(loop);
+    g_source_remove(timer);
+
+    if (ctx.surface && cairo_surface_status(ctx.surface) != CAIRO_STATUS_SUCCESS) {
+        snprintf(ctx.msg, sizeof(ctx.msg), "%s",
+                 cairo_status_to_string(cairo_surface_status(ctx.surface)));
+        cairo_surface_destroy(ctx.surface);
+        ctx.surface = NULL;
+    }
+    if (!ctx.surface) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "snapshot failed: %s",
+                 ctx.msg[0] ? ctx.msg : "unknown error");
+    }
+    return ctx.surface;
+}
+
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+typedef struct {
+    GMainLoop *loop;
+    int        width;
+    int        height;
+} SizeCtx;
+
+static void on_size_ready(GObject *src, GAsyncResult *res, gpointer data) {
+    SizeCtx *ctx = data;
+    JSCValue *size = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, NULL);
+    if (size) {
+        JSCValue *width  = jsc_value_object_get_property_at_index(size, 0);
+        JSCValue *height = jsc_value_object_get_property_at_index(size, 1);
+        ctx->width  = jsc_value_to_int32(width);
+        ctx->height = jsc_value_to_int32(height);
+        g_object_unref(width);
+        g_object_unref(height);
+        g_object_unref(size);
+    }
+    g_main_loop_quit(ctx->loop);
+}
+#endif
+
+/* Width and height of all of the page, which is at least as large as the
+ * view. */
+static int page_size(WebKitWebView *wv, GMainLoop *loop,
+                     int *width, int *height) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    if (webkit_settings_get_enable_javascript(webkit_web_view_get_settings(wv))) {
+        SizeCtx ctx = { .loop = loop, .width = 0, .height = 0 };
+        webkit_web_view_evaluate_javascript(wv, WK_PAGE_SIZE_SCRIPT, -1, NULL,
+                                            NULL, NULL, on_size_ready, &ctx);
+        g_main_loop_run(loop);
+        if (ctx.width > 0 && ctx.height > 0) {
+            *width  = ctx.width;
+            *height = ctx.height;
+            return WK_OK;
+        }
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "WebKit did not say how large the page is");
+        return WK_ERR_RENDER;
+    }
+#endif
+    /* Without JavaScript our own scripts do not run either.  This does not
+     * tell whether the page can be scrolled sideways. */
+    cairo_surface_t *page =
+        take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
+    if (!page) return WK_ERR_RENDER;
+    *width  = cairo_image_surface_get_width(page);
+    *height = cairo_image_surface_get_height(page);
+    cairo_surface_destroy(page);
+    return WK_OK;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * wk_render_pdf — HTML → PDF via WebKitPrintOperation
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -370,25 +483,20 @@ static gboolean print_timeout(gpointer data) {
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  char **out_unread) {
+                  int *out_is_wide, char **out_unread) {
     wk_err_buf[0] = '\0';
+    *out_is_wide = 0;
     *out_unread = NULL;
-
-    /* On screen the page is as wide as it will be on paper.  Its scripts and
-     * media queries look at that, the latter also when it prints. */
-    const double mm2px = 96.0 / 25.4;
-    int width  = (int)((opts->page_width_mm - opts->margin_left_mm -
-                        opts->margin_right_mm) * mm2px);
-    int height = (int)((opts->page_height_mm - opts->margin_top_mm -
-                        opts->margin_bottom_mm) * mm2px);
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     GHashTable    *resources =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
-    int rc = load_page(url, MAX(width, 1), MAX(height, 1), opts->js_delay_ms,
-                       opts->enable_javascript, opts->css, resources, &wv,
-                       &loop);
+    /* On screen the page is as wide as it will be on paper.  Its scripts and
+     * media queries look at that, the latter also when it prints. */
+    int rc = load_page(url, opts->view_width, opts->view_height,
+                       opts->js_delay_ms, opts->enable_javascript,
+                       opts->paper.css, resources, &wv, &loop);
     char *unread = NULL;
     if (rc == WK_OK && !opts->print_media_type) {
         unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
@@ -396,6 +504,25 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     if (wv) g_signal_handlers_disconnect_by_data(wv, resources);
     g_hash_table_unref(resources);
     if (rc != WK_OK) return rc;
+
+    /* ── Paper ───────────────────────────────────────────────────────── */
+    const WkPaper *paper = &opts->paper;
+    if (opts->wide_from > 0) {
+        int page_width, page_height;
+        rc = page_size(wv, loop, &page_width, &page_height);
+        if (rc != WK_OK) {
+            free(unread);
+            close_page(wv, loop);
+            return rc;
+        }
+        if (page_width > opts->wide_from) {
+            paper = &opts->wide_paper;
+            *out_is_wide = 1;
+            WebKitUserContentManager *content =
+                webkit_web_view_get_user_content_manager(wv);
+            add_style(content, paper->css);
+        }
+    }
 
     /* Create temp file path for the PDF output. */
     char tmp_path[] = "/tmp/wk_pdf_XXXXXX";
@@ -419,18 +546,17 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
     /* Page setup. */
     GtkPageSetup *page_setup = gtk_page_setup_new();
-    GtkPaperSize *paper = gtk_paper_size_new_custom(
-        "custom", "Custom",
-        opts->page_width_mm, opts->page_height_mm, GTK_UNIT_MM);
-    gtk_page_setup_set_paper_size(page_setup, paper);
-    gtk_page_setup_set_top_margin(page_setup,
-                                  opts->margin_top_mm,    GTK_UNIT_MM);
-    gtk_page_setup_set_bottom_margin(page_setup,
-                                     opts->margin_bottom_mm, GTK_UNIT_MM);
-    gtk_page_setup_set_left_margin(page_setup,
-                                   opts->margin_left_mm,   GTK_UNIT_MM);
-    gtk_page_setup_set_right_margin(page_setup,
-                                    opts->margin_right_mm,  GTK_UNIT_MM);
+    GtkPaperSize *paper_size = gtk_paper_size_new_custom(
+        "custom", "Custom", paper->width_mm, paper->height_mm, GTK_UNIT_MM);
+    gtk_page_setup_set_paper_size(page_setup, paper_size);
+    gtk_page_setup_set_top_margin(page_setup, paper->margin_top_mm,
+                                  GTK_UNIT_MM);
+    gtk_page_setup_set_bottom_margin(page_setup, paper->margin_bottom_mm,
+                                     GTK_UNIT_MM);
+    gtk_page_setup_set_left_margin(page_setup, paper->margin_left_mm,
+                                   GTK_UNIT_MM);
+    gtk_page_setup_set_right_margin(page_setup, paper->margin_right_mm,
+                                    GTK_UNIT_MM);
 
     /* ── Print operation ─────────────────────────────────────────────── */
     WebKitPrintOperation *print_op = webkit_print_operation_new(wv);
@@ -489,7 +615,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     /* ── Cleanup ─────────────────────────────────────────────────────── */
     unlink(tmp_path);
     g_object_unref(print_op);
-    gtk_paper_size_free(paper);
+    gtk_paper_size_free(paper_size);
     g_object_unref(page_setup);
     g_object_unref(ps);
     close_page(wv, loop);
@@ -505,34 +631,6 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 /* ═══════════════════════════════════════════════════════════════════════════
  * wk_render_png — HTML → PNG via WebKit snapshot API
  * ═══════════════════════════════════════════════════════════════════════════ */
-
-typedef struct {
-    GMainLoop       *loop;
-    gboolean         done;
-    cairo_surface_t *surface;
-    char             msg[1024];
-} SnapCtx;
-
-static void on_snapshot_ready(GObject *src, GAsyncResult *res, gpointer data) {
-    SnapCtx *ctx = data;
-    GError  *err = NULL;
-    ctx->surface =
-        webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(src), res, &err);
-    if (err) {
-        snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
-        g_error_free(err);
-    }
-    ctx->done = TRUE;
-    g_main_loop_quit(ctx->loop);
-}
-
-static gboolean snap_timeout(gpointer data) {
-    SnapCtx *ctx = data;
-    snprintf(ctx->msg, sizeof(ctx->msg), "snapshot timed out (30 s)");
-    ctx->done = TRUE;
-    g_main_loop_quit(ctx->loop);
-    return G_SOURCE_REMOVE;
-}
 
 /* Cairo-write-to-buffer callback. */
 typedef struct {
@@ -558,32 +656,6 @@ static cairo_status_t png_write_cb(void *closure, const unsigned char *data,
     return CAIRO_STATUS_SUCCESS;
 }
 
-/* Take a picture of the view or of all of the page.  NULL is an error. */
-static cairo_surface_t *take_snapshot(WebKitWebView *wv, GMainLoop *loop,
-                                      WebKitSnapshotRegion region) {
-    SnapCtx ctx = { .loop = loop, .done = FALSE, .surface = NULL };
-    ctx.msg[0] = '\0';
-
-    guint timer = g_timeout_add_seconds(30, snap_timeout, &ctx);
-    webkit_web_view_get_snapshot(wv, region, WEBKIT_SNAPSHOT_OPTIONS_NONE,
-                                 NULL /* cancellable */,
-                                 on_snapshot_ready, &ctx);
-    g_main_loop_run(loop);
-    g_source_remove(timer);
-
-    if (ctx.surface && cairo_surface_status(ctx.surface) != CAIRO_STATUS_SUCCESS) {
-        snprintf(ctx.msg, sizeof(ctx.msg), "%s",
-                 cairo_status_to_string(cairo_surface_status(ctx.surface)));
-        cairo_surface_destroy(ctx.surface);
-        ctx.surface = NULL;
-    }
-    if (!ctx.surface) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf), "snapshot failed: %s",
-                 ctx.msg[0] ? ctx.msg : "unknown error");
-    }
-    return ctx.surface;
-}
-
 /* Resize the view, and wait until the page is laid out for it: that happens in
  * another process, which gets the size some time later. */
 static int resize_view(WebKitWebView *wv, GMainLoop *loop,
@@ -606,61 +678,6 @@ static int resize_view(WebKitWebView *wv, GMainLoop *loop,
              "WebKit did not lay the page out for %d x %d pixels",
              width, height);
     return WK_ERR_RENDER;
-}
-
-#if WEBKIT_CHECK_VERSION(2, 40, 0)
-typedef struct {
-    GMainLoop *loop;
-    int        width;
-    int        height;
-} SizeCtx;
-
-static void on_size_ready(GObject *src, GAsyncResult *res, gpointer data) {
-    SizeCtx *ctx = data;
-    JSCValue *size = webkit_web_view_evaluate_javascript_finish(
-        WEBKIT_WEB_VIEW(src), res, NULL);
-    if (size) {
-        JSCValue *width  = jsc_value_object_get_property_at_index(size, 0);
-        JSCValue *height = jsc_value_object_get_property_at_index(size, 1);
-        ctx->width  = jsc_value_to_int32(width);
-        ctx->height = jsc_value_to_int32(height);
-        g_object_unref(width);
-        g_object_unref(height);
-        g_object_unref(size);
-    }
-    g_main_loop_quit(ctx->loop);
-}
-#endif
-
-/* Width and height of all of the page, which is at least as large as the
- * view. */
-static int page_size(WebKitWebView *wv, GMainLoop *loop,
-                     int *width, int *height) {
-#if WEBKIT_CHECK_VERSION(2, 40, 0)
-    if (webkit_settings_get_enable_javascript(webkit_web_view_get_settings(wv))) {
-        SizeCtx ctx = { .loop = loop, .width = 0, .height = 0 };
-        webkit_web_view_evaluate_javascript(wv, WK_PAGE_SIZE_SCRIPT, -1, NULL,
-                                            NULL, NULL, on_size_ready, &ctx);
-        g_main_loop_run(loop);
-        if (ctx.width > 0 && ctx.height > 0) {
-            *width  = ctx.width;
-            *height = ctx.height;
-            return WK_OK;
-        }
-        snprintf(wk_err_buf, sizeof(wk_err_buf),
-                 "WebKit did not say how large the page is");
-        return WK_ERR_RENDER;
-    }
-#endif
-    /* Without JavaScript our own scripts do not run either.  This does not
-     * tell whether the page can be scrolled sideways. */
-    cairo_surface_t *page =
-        take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
-    if (!page) return WK_ERR_RENDER;
-    *width  = cairo_image_surface_get_width(page);
-    *height = cairo_image_surface_get_height(page);
-    cairo_surface_destroy(page);
-    return WK_OK;
 }
 
 /* Give the view the size of the picture, and say what that is. */

@@ -403,6 +403,19 @@ void resize(QWebEngineView &view, Page &page, const QSize &size) {
     }
 }
 
+/// Width and height of all of the page, which is at least as large as the view.
+QSize content_size(Page &page) {
+    const QVariantList size =
+        page.evaluate(QStringLiteral(WK_PAGE_SIZE_SCRIPT),
+                      QWebEngineScript::ApplicationWorld)
+            .toList();
+    if (size.size() != 2) {
+        throw std::runtime_error(
+            "Qt WebEngine: did not say how large the page is");
+    }
+    return QSize(size[0].toInt(), size[1].toInt());
+}
+
 /// Take a picture of the page as it is now.
 ///
 /// The view shows a frame some time after Chromium has drawn it, and does not
@@ -512,24 +525,13 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
         page.load_and_wait(request);
 
         QSize size = view.size();
-        const auto content = [&page] {
-            const QVariantList size =
-                page.evaluate(QStringLiteral(WK_PAGE_SIZE_SCRIPT),
-                              QWebEngineScript::ApplicationWorld)
-                    .toList();
-            if (size.size() != 2) {
-                throw std::runtime_error(
-                    "Qt WebEngine: did not say how large the page is");
-            }
-            return QSize(size[0].toInt(), size[1].toInt());
-        };
         resize(view, page, size);
-        if (geometry.smart_width && content().width() > size.width()) {
-            size.setWidth(content().width());
+        if (geometry.smart_width && content_size(page).width() > size.width()) {
+            size.setWidth(content_size(page).width());
             resize(view, page, size);
         }
         if (geometry.height <= 0) {
-            size.setHeight(content().height());
+            size.setHeight(content_size(page).height());
             resize(view, page, size);
         }
 
@@ -546,30 +548,11 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 }
 
 QtPrintedPage render_pdf(const QtPageRequest &request,
-                         const QtPdfGeometry &geometry,
+                         const QtPrintOptions &options,
                          rust::Str screen_styles) {
     QtPrintedPage printed;
+    printed.is_wide = false;
     printed.pdf = render_on_qt_thread(request.sandbox, [&] {
-        // In whole points, as the original writes them.  Chromium rounds down,
-        // and Qt replaces a size within half a point of one it knows, such as
-        // A4, by its own, which is a fraction less than that.  So stay more than
-        // half a point above.
-        const auto inches = [](double mm) {
-            return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
-        };
-        const QPageSize size(QSizeF(inches(geometry.page_width_mm),
-                                    inches(geometry.page_height_mm)),
-                             QPageSize::Inch, QString(), QPageSize::ExactMatch);
-        const QMarginsF margins(geometry.margin_left_mm, geometry.margin_top_mm,
-                                geometry.margin_right_mm,
-                                geometry.margin_bottom_mm);
-        QPageLayout layout(size, QPageLayout::Portrait, QMarginsF(),
-                           QPageLayout::Millimeter);
-        if (!layout.isValid() || !layout.setMargins(margins) ||
-            layout.paintRect().isEmpty()) {
-            throw std::runtime_error("the margins leave no room on the page");
-        }
-
         QWebEngineProfile profile; // off the record
         Page page(&profile, request.debug_javascript);
         apply_settings(*page.settings(), request);
@@ -579,7 +562,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         QWebEngineView view;
         view.setPage(&page);
         view.setAttribute(Qt::WA_DontShowOnScreen);
-        view.resize((layout.paintRect(QPageLayout::Inch).size() * 96).toSize());
+        view.resize(options.view_width, options.view_height);
         view.show();
         page.load_and_wait(request);
 
@@ -591,6 +574,29 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
             }
         }
 
+        printed.is_wide = options.wide_from > 0 &&
+                          content_size(page).width() > options.wide_from;
+        const QtPdfGeometry &paper =
+            printed.is_wide ? options.wide_paper : options.paper;
+
+        // Chromium rounds down to whole points, and Qt replaces a size within
+        // half a point of one it knows, such as A4, by its own, which is a
+        // fraction less than that.  So stay more than half a point above.
+        const auto inches = [](double mm) {
+            return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
+        };
+        const QPageSize size(QSizeF(inches(paper.page_width_mm),
+                                    inches(paper.page_height_mm)),
+                             QPageSize::Inch, QString(), QPageSize::ExactMatch);
+        const QMarginsF margins(paper.margin_left_mm, paper.margin_top_mm,
+                                paper.margin_right_mm, paper.margin_bottom_mm);
+        QPageLayout layout(size, QPageLayout::Portrait, QMarginsF(),
+                           QPageLayout::Millimeter);
+        if (!layout.isValid() || !layout.setMargins(margins) ||
+            layout.paintRect().isEmpty()) {
+            throw std::runtime_error("the margins leave no room on the page");
+        }
+
         // Otherwise the page's own @page rules win over the options.  Not an
         // element, which its content security policy could forbid.
         page.evaluate(
@@ -600,12 +606,12 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
                 "  margin: %3mm %4mm %5mm %6mm !important }');"
                 "  document.adoptedStyleSheets ="
                 "    [...document.adoptedStyleSheets, sheet] }")
-                .arg(inches(geometry.page_width_mm))
-                .arg(inches(geometry.page_height_mm))
-                .arg(geometry.margin_top_mm)
-                .arg(geometry.margin_right_mm)
-                .arg(geometry.margin_bottom_mm)
-                .arg(geometry.margin_left_mm),
+                .arg(inches(paper.page_width_mm))
+                .arg(inches(paper.page_height_mm))
+                .arg(paper.margin_top_mm)
+                .arg(paper.margin_right_mm)
+                .arg(paper.margin_bottom_mm)
+                .arg(paper.margin_left_mm),
             QWebEngineScript::ApplicationWorld);
 
         // Shared for the same reason as in `evaluate`.

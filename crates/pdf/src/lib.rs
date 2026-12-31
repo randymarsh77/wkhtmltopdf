@@ -10,6 +10,8 @@
 //! with the size, orientation, margins, compression, and metadata specified
 //! in the [`PdfGlobal`] settings.
 
+mod scale;
+
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +27,11 @@ use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
     refuse_lost_protection,
 };
-use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, PageGeometry};
+use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError};
+use wkhtmltopdf_core::{
+    chrome_print_to_pdf, webkit_print_to_pdf, ChromePdfOptions, ConvertError, Converter,
+    HeadlessRenderer, PageGeometry, PrintScale, WebkitPdfOptions,
+};
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
     PdfObject, PrintResolution, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
@@ -102,153 +108,63 @@ impl PdfConverter {
 }
 
 // ---------------------------------------------------------------------------
-// Chrome headless backend
+// Browser engines
 // ---------------------------------------------------------------------------
 
 impl PdfConverter {
-    /// Render all page objects using Chrome and merge them.
-    fn convert_chrome(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{chrome_print_to_pdf, ChromePdfOptions};
-
-        let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
-        let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
-        let margin_bottom_mm = unit_real_to_mm(&self.global.margin.bottom);
-        let margin_left_mm = unit_real_to_mm(&self.global.margin.left);
-        let margin_right_mm = unit_real_to_mm(&self.global.margin.right);
-
-        // Convert mm → inches for Chrome (1 inch = 25.4 mm).
-        let mm_to_in = |mm: f32| mm as f64 / 25.4;
-
-        let mut opts = ChromePdfOptions {
-            page_width_inches: mm_to_in(page_w_mm),
-            page_height_inches: mm_to_in(page_h_mm),
-            margin_top_inches: mm_to_in(margin_top_mm),
-            margin_bottom_inches: mm_to_in(margin_bottom_mm),
-            margin_left_inches: mm_to_in(margin_left_mm),
-            margin_right_inches: mm_to_in(margin_right_mm),
-            print_background: true,
-            ..Default::default()
-        };
-
-        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
-
-        for object in &self.objects {
-            // Skip TOC objects for Chrome backend (Chrome renders real HTML).
-            if object.is_table_of_content {
-                continue;
-            }
-
-            let Some(page) = &object.page else { continue };
-            let page = PageSource::open(page)?;
-
-            opts.js_delay = object.load.js_delay;
-            opts.print_media_type = object.load.print_media_type;
-            let pdf_bytes = chrome_print_to_pdf(page.input(), &opts)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
-
-            pdf_parts.push(pdf_bytes);
-        }
-
-        if pdf_parts.is_empty() {
-            return Err(ConvertError::Render(
-                "no pages to convert: add at least one PdfObject with a page URL".into(),
-            ));
-        }
-
-        set_metadata(merge_pdfs(pdf_parts)?, &self.global)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// WebKit native backend
-// ---------------------------------------------------------------------------
-
-impl PdfConverter {
-    /// Render all page objects using the native WebKit engine.
-    fn convert_webkit(&self) -> Result<Vec<u8>, ConvertError> {
-        use wkhtmltopdf_core::{webkit_print_to_pdf, WebkitPdfOptions};
-
-        let (page_w_mm, page_h_mm) = page_dimensions_mm(&self.global);
-        let margin_top_mm = unit_real_to_mm(&self.global.margin.top);
-        let margin_bottom_mm = unit_real_to_mm(&self.global.margin.bottom);
-        let margin_left_mm = unit_real_to_mm(&self.global.margin.left);
-        let margin_right_mm = unit_real_to_mm(&self.global.margin.right);
-
-        let mut opts = WebkitPdfOptions {
-            page_width_mm: page_w_mm as f64,
-            page_height_mm: page_h_mm as f64,
-            margin_top_mm: margin_top_mm as f64,
-            margin_bottom_mm: margin_bottom_mm as f64,
-            margin_left_mm: margin_left_mm as f64,
-            margin_right_mm: margin_right_mm as f64,
-            print_backgrounds: true,
-            ..Default::default()
-        };
-
-        let mut pdf_parts: Vec<Vec<u8>> = Vec::new();
-
-        for object in &self.objects {
-            if object.is_table_of_content {
-                continue;
-            }
-
-            let Some(page) = &object.page else { continue };
-            let page = PageSource::open(page)?;
-
-            opts.js_delay_ms = object.load.js_delay;
-            opts.enable_javascript = object.web.enable_javascript;
-            opts.print_media_type = object.load.print_media_type;
-            let printed = webkit_print_to_pdf(page.input(), &opts)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
-
-            self.lock_page_warnings().extend(printed.warnings);
-            pdf_parts.push(printed.pdf);
-        }
-
-        if pdf_parts.is_empty() {
-            return Err(ConvertError::Render(
-                "no pages to convert: add at least one PdfObject with a page URL".into(),
-            ));
-        }
-
-        set_metadata(merge_pdfs(pdf_parts)?, &self.global)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Qt WebEngine backend
-// ---------------------------------------------------------------------------
-
-impl PdfConverter {
-    /// Render all page objects using Qt WebEngine and merge them.
-    fn convert_qt(&self) -> Result<Vec<u8>, ConvertError> {
-        let (page_width, page_height) = page_dimensions_mm(&self.global);
-        let margin = &self.global.margin;
-        let geometry = PageGeometry {
-            page_width_mm: page_width.into(),
-            page_height_mm: page_height.into(),
-            margin_top_mm: unit_real_to_mm(&margin.top).into(),
-            margin_right_mm: unit_real_to_mm(&margin.right).into(),
-            margin_bottom_mm: unit_real_to_mm(&margin.bottom).into(),
-            margin_left_mm: unit_real_to_mm(&margin.left).into(),
-        };
-
+    /// Print every page with a browser engine, and make one document of them.
+    fn convert_with_browser(&self) -> Result<Vec<u8>, ConvertError> {
+        let geometry = page_geometry(&self.global);
         let mut parts = Vec::new();
         for object in self.objects.iter().filter(|o| !o.is_table_of_content) {
             let Some(page) = &object.page else { continue };
             let page = PageSource::open(page)?;
-            let printed = HeadlessRenderer::from_settings(&object.web, &object.load)
-                .and_then(|renderer| renderer.print_to_pdf(page.input(), &geometry))
+            let printed = self
+                .print(page.input(), object, geometry)
                 .map_err(|e| ConvertError::Render(e.to_string()))?;
-            self.lock_page_warnings().extend(printed.warnings);
-            parts.push(printed.pdf);
+            self.lock_page_warnings().extend(printed.warnings.clone());
+            parts.push(printed);
         }
-        if parts.is_empty() {
-            return Err(ConvertError::Render(
-                "no pages to convert: add at least one PdfObject with a page URL".into(),
-            ));
+        finish_document(parts, &geometry, &self.global)
+    }
+
+    fn print(
+        &self,
+        input: &HtmlInput,
+        object: &PdfObject,
+        geometry: PageGeometry,
+    ) -> Result<PrintedPage, RenderError> {
+        let (web, load) = (&object.web, &object.load);
+        let scale = PrintScale::from_settings(web, load)?;
+        match self.backend {
+            RenderBackend::Chrome => chrome_print_to_pdf(
+                input,
+                &ChromePdfOptions {
+                    geometry,
+                    scale,
+                    js_delay: load.js_delay,
+                    print_media_type: load.print_media_type,
+                    ..Default::default()
+                },
+            ),
+            RenderBackend::Webkit => webkit_print_to_pdf(
+                input,
+                &WebkitPdfOptions {
+                    geometry,
+                    scale,
+                    js_delay_ms: load.js_delay,
+                    enable_javascript: web.enable_javascript,
+                    print_media_type: load.print_media_type,
+                    ..Default::default()
+                },
+            ),
+            RenderBackend::Qt => {
+                HeadlessRenderer::from_settings(web, load)?.print_to_pdf(input, &geometry)
+            }
+            RenderBackend::Printpdf => Err(RenderError::BackendUnavailable(
+                "printpdf is not a browser engine".into(),
+            )),
         }
-        set_metadata(merge_pdfs(parts)?, &self.global)
     }
 }
 
@@ -263,10 +179,12 @@ const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
 fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
         RenderBackend::Chrome | RenderBackend::Qt | RenderBackend::Webkit => &[
+            "--disable-smart-shrinking",
             "--margin-*",
             "--orientation",
             PAPER_SIZE,
             "--print-media-type",
+            "--zoom",
         ],
         RenderBackend::Printpdf => &[
             "--dump-outline",
@@ -365,8 +283,48 @@ impl PdfConverter {
     }
 }
 
+/// Make one document of what an engine printed, on the paper asked for.
+fn finish_document(
+    mut parts: Vec<PrintedPage>,
+    geometry: &PageGeometry,
+    global: &PdfGlobal,
+) -> Result<Vec<u8>, ConvertError> {
+    if parts.is_empty() {
+        return Err(ConvertError::Render(
+            "no pages to convert: add at least one PdfObject with a page URL".into(),
+        ));
+    }
+    let fits = |part: &PrintedPage| (part.scale - 1.0).abs() < 1e-6;
+    let has_metadata =
+        global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
+    if parts.len() == 1 && fits(&parts[0]) && !has_metadata {
+        return Ok(parts.remove(0).pdf);
+    }
+
+    let failed = |e| ConvertError::Render(format!("failed to put the PDF together: {e}"));
+    // In whole points, as the original writes them.
+    let points = |mm: f64| (mm * 72.0 / 25.4).round();
+    let size = (
+        points(geometry.page_width_mm),
+        points(geometry.page_height_mm),
+    );
+    let mut documents = Vec::new();
+    for part in parts {
+        let mut doc = Document::load_mem(&part.pdf).map_err(failed)?;
+        if !fits(&part) {
+            scale::scale_pages(&mut doc, part.scale, size).map_err(failed)?;
+        }
+        documents.push(doc);
+    }
+    let mut doc = merge_documents(documents).map_err(failed)?;
+    set_metadata(&mut doc, global);
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf).map_err(ConvertError::Io)?;
+    Ok(pdf)
+}
+
 /// Write the title, author and subject that were given into a document.
-fn set_metadata(pdf: Vec<u8>, global: &PdfGlobal) -> Result<Vec<u8>, ConvertError> {
+fn set_metadata(doc: &mut Document, global: &PdfGlobal) {
     let entries: Vec<(&str, &String)> = [
         ("Title", &global.document_title),
         ("Author", &global.author),
@@ -376,11 +334,8 @@ fn set_metadata(pdf: Vec<u8>, global: &PdfGlobal) -> Result<Vec<u8>, ConvertErro
     .filter_map(|(key, value)| Some((key, value.as_ref()?)))
     .collect();
     if entries.is_empty() {
-        return Ok(pdf);
+        return;
     }
-
-    let mut doc = Document::load_mem(&pdf)
-        .map_err(|e| ConvertError::Render(format!("failed to read the printed PDF: {e}")))?;
     let mut info = doc
         .trailer
         .get(b"Info")
@@ -393,35 +348,23 @@ fn set_metadata(pdf: Vec<u8>, global: &PdfGlobal) -> Result<Vec<u8>, ConvertErro
     }
     let info = doc.add_object(info);
     doc.trailer.set("Info", info);
-
-    let mut buf = Vec::new();
-    doc.save_to(&mut buf).map_err(ConvertError::Io)?;
-    Ok(buf)
 }
 
 /// Append the pages of all documents to the first one, in order.
-fn merge_pdfs(parts: Vec<Vec<u8>>) -> Result<Vec<u8>, ConvertError> {
-    if parts.len() == 1 {
-        return Ok(parts.into_iter().next().unwrap_or_default());
+fn merge_documents(mut documents: Vec<Document>) -> Result<Document, lopdf::Error> {
+    if documents.len() == 1 {
+        return Ok(documents.remove(0));
     }
-    let failed = |e: lopdf::Error| ConvertError::Render(format!("failed to merge PDFs: {e}"));
-
     let mut merged: Option<Document> = None;
     let mut page_trees = Vec::new();
     let mut page_count = 0;
-    for part in &parts {
-        let mut doc = Document::load_mem(part).map_err(failed)?;
+    for mut doc in documents {
         page_count += doc.get_pages().len() as i64;
         if let Some(merged) = &merged {
             doc.renumber_objects_with(merged.max_id + 1);
         }
-        resolve_named_destinations(&mut doc).map_err(failed)?;
-        page_trees.push(
-            doc.catalog()
-                .and_then(|catalog| catalog.get(b"Pages"))
-                .and_then(Object::as_reference)
-                .map_err(failed)?,
-        );
+        resolve_named_destinations(&mut doc)?;
+        page_trees.push(doc.catalog()?.get(b"Pages")?.as_reference()?);
         match &mut merged {
             None => merged = Some(doc),
             Some(merged) => {
@@ -430,9 +373,7 @@ fn merge_pdfs(parts: Vec<Vec<u8>>) -> Result<Vec<u8>, ConvertError> {
             }
         }
     }
-    let Some(mut merged) = merged else {
-        return Err(ConvertError::Render("no pages to convert".into()));
-    };
+    let mut merged = merged.unwrap_or_default();
 
     // A new root above the page trees, so that what pages inherit from their
     // own tree stays theirs.
@@ -444,16 +385,12 @@ fn merge_pdfs(parts: Vec<Vec<u8>>) -> Result<Vec<u8>, ConvertError> {
     });
     for id in page_trees {
         merged
-            .get_object_mut(id)
-            .and_then(Object::as_dict_mut)
-            .map_err(failed)?
+            .get_object_mut(id)?
+            .as_dict_mut()?
             .set("Parent", root);
     }
-    merged.catalog_mut().map_err(failed)?.set("Pages", root);
-
-    let mut buf = Vec::new();
-    merged.save_to(&mut buf).map_err(ConvertError::Io)?;
-    Ok(buf)
+    merged.catalog_mut()?.set("Pages", root);
+    Ok(merged)
 }
 
 /// Point links at their destination instead of naming it.  Names belong to one
@@ -519,14 +456,8 @@ impl Converter for PdfConverter {
         // -----------------------------------------------------------------------
         // Browser-based backends: delegate PDF generation to an external engine.
         // -----------------------------------------------------------------------
-        if self.backend == wkhtmltopdf_settings::RenderBackend::Chrome {
-            return self.convert_chrome();
-        }
-        if self.backend == wkhtmltopdf_settings::RenderBackend::Webkit {
-            return self.convert_webkit();
-        }
-        if self.backend == wkhtmltopdf_settings::RenderBackend::Qt {
-            return self.convert_qt();
+        if self.backend != RenderBackend::Printpdf {
+            return self.convert_with_browser();
         }
 
         // -----------------------------------------------------------------------
@@ -814,6 +745,20 @@ fn build_http_agent(load: &LoadPage) -> Result<ureq::Agent, ConvertError> {
     }
 
     Ok(builder.build().new_agent())
+}
+
+/// The paper and its margins.
+fn page_geometry(global: &PdfGlobal) -> PageGeometry {
+    let (page_width, page_height) = page_dimensions_mm(global);
+    let margin = &global.margin;
+    PageGeometry {
+        page_width_mm: page_width.into(),
+        page_height_mm: page_height.into(),
+        margin_top_mm: unit_real_to_mm(&margin.top).into(),
+        margin_right_mm: unit_real_to_mm(&margin.right).into(),
+        margin_bottom_mm: unit_real_to_mm(&margin.bottom).into(),
+        margin_left_mm: unit_real_to_mm(&margin.left).into(),
+    }
 }
 
 /// Return the page width and height in millimetres, swapping the axes when

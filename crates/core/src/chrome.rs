@@ -12,7 +12,10 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::devtools::ChromePage;
-use crate::renderer::{HtmlInput, RenderError, RenderedPage, Renderer, SCREEN_HEIGHT};
+use crate::renderer::{
+    HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer, SCREEN_HEIGHT,
+};
+use crate::scale::{EngineScale, PrintScale};
 
 /// Locate the Chrome / Chromium binary.
 ///
@@ -162,14 +165,10 @@ impl Renderer for ChromeRenderer {
 
 /// How [`chrome_print_to_pdf`] prints.
 pub struct ChromePdfOptions {
-    /// Page width/height in inches (Chrome uses inches for print dimensions).
-    pub page_width_inches: f64,
-    pub page_height_inches: f64,
-    /// Margins in inches.
-    pub margin_top_inches: f64,
-    pub margin_bottom_inches: f64,
-    pub margin_left_inches: f64,
-    pub margin_right_inches: f64,
+    /// The paper and its margins.
+    pub geometry: PageGeometry,
+    /// How large the page is on it.
+    pub scale: PrintScale,
     /// Whether to print background graphics.
     pub print_background: bool,
     /// Milliseconds to wait after the page has loaded.
@@ -184,14 +183,9 @@ pub struct ChromePdfOptions {
 
 impl Default for ChromePdfOptions {
     fn default() -> Self {
-        // A4 in inches: 8.27 × 11.69
         Self {
-            page_width_inches: 8.27,
-            page_height_inches: 11.69,
-            margin_top_inches: 0.39, // ~10mm
-            margin_bottom_inches: 0.39,
-            margin_left_inches: 0.39,
-            margin_right_inches: 0.39,
+            geometry: PageGeometry::default(),
+            scale: PrintScale::default(),
             print_background: true,
             js_delay: 200,
             no_sandbox: false,
@@ -201,11 +195,14 @@ impl Default for ChromePdfOptions {
     }
 }
 
+/// The scales that `Page.printToPDF` takes.
+const CHROME_SCALES: (f64, f64) = (0.1, 2.0);
+
 /// Print an HTML page to PDF with Chrome.
 pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
-) -> Result<Vec<u8>, RenderError> {
+) -> Result<PrintedPage, RenderError> {
     let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox)?;
     // Before it loads, because its scripts can ask.
     page.set_media_type(if opts.print_media_type {
@@ -213,31 +210,39 @@ pub fn chrome_print_to_pdf(
     } else {
         "screen"
     })?;
+    let (width, height) = opts.scale.view(&opts.geometry);
+    page.set_view(width, height)?;
     page.load(
         &input.to_url_string(),
         Duration::from_millis(opts.js_delay.into()),
     )?;
+
+    let page_width = f64::from(page.size()?.0);
+    let scale = opts
+        .scale
+        .paper(&opts.geometry, EngineScale::CHROMIUM)
+        .for_width(page_width);
+    // Chrome scales the page itself, within limits.
+    let chrome_scale = scale.clamp(CHROME_SCALES.0, CHROME_SCALES.1);
+    let scale = scale / chrome_scale;
+    let paper = opts.geometry.before_scaling(scale);
+
     // Without this Chrome lets the page's own @page rules win: their margins, and
     // their orientation even though `preferCSSPageSize` is off.
-    page.add_style(&format!(
-        "@page {{ size: {}in {}in !important; margin: {}in {}in {}in {}in !important }}",
-        opts.page_width_inches,
-        opts.page_height_inches,
-        opts.margin_top_inches,
-        opts.margin_right_inches,
-        opts.margin_bottom_inches,
-        opts.margin_left_inches,
-    ))?;
-    page.print(json!({
-        "paperWidth": opts.page_width_inches,
-        "paperHeight": opts.page_height_inches,
-        "marginTop": opts.margin_top_inches,
-        "marginBottom": opts.margin_bottom_inches,
-        "marginLeft": opts.margin_left_inches,
-        "marginRight": opts.margin_right_inches,
+    page.add_style(&paper.css())?;
+    let inches = |mm: f64| mm / 25.4;
+    let pdf = page.print(json!({
+        "scale": chrome_scale,
+        "paperWidth": inches(paper.page_width_mm),
+        "paperHeight": inches(paper.page_height_mm),
+        "marginTop": inches(paper.margin_top_mm),
+        "marginBottom": inches(paper.margin_bottom_mm),
+        "marginLeft": inches(paper.margin_left_mm),
+        "marginRight": inches(paper.margin_right_mm),
         "printBackground": opts.print_background,
         "generateTaggedPDF": opts.generate_tagged_pdf,
-    }))
+    }))?;
+    Ok(PrintedPage::new(pdf, scale, []))
 }
 
 // ---------------------------------------------------------------------------
@@ -247,13 +252,6 @@ pub fn chrome_print_to_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn chrome_pdf_options_default_is_a4() {
-        let opts = ChromePdfOptions::default();
-        assert!((opts.page_width_inches - 8.27).abs() < 0.01);
-        assert!((opts.page_height_inches - 11.69).abs() < 0.01);
-    }
 
     #[test]
     fn find_chrome_returns_error_when_not_installed() {

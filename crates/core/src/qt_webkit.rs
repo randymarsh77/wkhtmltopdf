@@ -51,8 +51,22 @@ mod ffi {
         margin_left_mm: f64,
     }
 
+    /// How to print: see `scale.rs`.
+    struct QtPrintOptions {
+        paper: QtPdfGeometry,
+        /// The paper for pages that are wider than `wide_from` CSS pixels.
+        /// Zero is no limit.
+        wide_paper: QtPdfGeometry,
+        wide_from: i32,
+        /// The view to load the page in, in CSS pixels.
+        view_width: i32,
+        view_height: i32,
+    }
+
     struct QtPrintedPage {
         pdf: Vec<u8>,
+        /// Whether it is on `wide_paper`.
+        is_wide: bool,
         /// The URLs of what may still apply its print styles.
         unread: Vec<String>,
     }
@@ -66,10 +80,12 @@ mod ffi {
         /// screen styles, or empty to print it with its print styles.
         fn render_pdf(
             request: &QtPageRequest,
-            geometry: &QtPdfGeometry,
+            options: &QtPrintOptions,
             screen_styles: &str,
         ) -> Result<QtPrintedPage>;
     }
 }
 
-pub use ffi::{render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry};
+pub use ffi::{
+    render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions,
+};
