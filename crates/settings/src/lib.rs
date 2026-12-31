@@ -393,7 +393,8 @@ pub struct TableOfContent {
     pub indentation: String,
     /// Font scale factor applied per TOC nesting level.
     pub font_scale: f32,
-    /// Maximum heading depth to include in the TOC (1–6).
+    /// The deepest headings in the TOC, such as 2 for `<h2>`.  The original has no
+    /// such setting, and all headings in it.
     pub depth: u32,
 }
 
@@ -406,7 +407,7 @@ impl Default for TableOfContent {
             back_links: true,
             indentation: "1em".into(),
             font_scale: 0.8,
-            depth: 3,
+            depth: 9,
         }
     }
 }
@@ -1132,7 +1133,7 @@ mod tests {
         assert!(toc.back_links);
         assert_eq!(toc.indentation, "1em");
         assert!((toc.font_scale - 0.8).abs() < 1e-6);
-        assert_eq!(toc.depth, 3);
+        assert_eq!(toc.depth, 9);
     }
 
     #[test]

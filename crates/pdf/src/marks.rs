@@ -8,7 +8,7 @@ use wkhtmltopdf_core::renderer::{MARK_OPACITY, MARK_SCHEME};
 use crate::scale::inherited;
 
 /// Where something is in a document.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Place {
     /// Counted from 0.
     pub(crate) page: usize,

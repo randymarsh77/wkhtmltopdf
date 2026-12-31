@@ -353,7 +353,9 @@ impl PdfConverter {
         let page_count: usize = objects.iter().map(counted).sum();
         let offset = i64::from(self.global.page_offset);
         let title = self.global.document_title.clone().unwrap_or_default();
-        let titles = std::iter::once(&title).chain(objects.iter().map(|printed| &printed.title));
+        // As in the original, a table of contents does not name the document.
+        let pages = objects.iter().filter(|p| !p.object.is_table_of_content);
+        let titles = std::iter::once(&title).chain(pages.map(|printed| &printed.title));
         let document_title = titles.into_iter().find(|title| !title.is_empty());
         let document_title = document_title.cloned().unwrap_or_default();
 

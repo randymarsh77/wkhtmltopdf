@@ -7,14 +7,15 @@ use crate::marks::{self, place, Area};
 use crate::scale::inherited;
 
 /// Write the links of a page into the PDF that was printed of it, and give the
-/// areas of its headings.
+/// areas of its headings, and then of its anchors.
 pub(crate) fn add_links(doc: &mut Document, facts: &PageFacts) -> Result<Vec<Vec<Area>>, Error> {
-    let (headings, links) = (facts.headings.len(), facts.links.len());
-    let mut headings = marks::take(doc, headings + links + facts.element_count)?;
-    let mut links = headings.split_off(facts.headings.len());
+    let headings = facts.headings.len() + facts.anchors.len();
+    let count = headings + facts.links.len() + facts.element_count;
+    let mut areas = marks::take(doc, count)?;
+    let mut links = areas.split_off(headings);
     let elements = links.split_off(facts.links.len());
     write(doc, &facts.links, &links, &elements)?;
-    Ok(headings)
+    Ok(areas)
 }
 
 /// `areas` are those of the links, and `elements` those of the elements that
@@ -103,7 +104,7 @@ fn target(
     Some(("Dest", [place, vec![Object::Null]].concat().into()))
 }
 
-fn annotations(doc: &Document, page: ObjectId) -> Option<Vec<Object>> {
+pub(crate) fn annotations(doc: &Document, page: ObjectId) -> Option<Vec<Object>> {
     let annotations = doc.get_dictionary(page).ok()?.get(b"Annots").ok()?;
     let (_, annotations) = doc.dereference(annotations).ok()?;
     Some(annotations.as_array().ok()?.clone())

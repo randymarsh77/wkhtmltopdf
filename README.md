@@ -91,6 +91,28 @@ As in the original, the PDF has an outline of the headings of its pages, unless
   gives wrong page numbers in the file of `--dump-outline`, and the wrong
   `[section]`.  Here they are right.
 
+### Table of contents
+
+`toc` works as in the original with the browser engines: the headings with their
+page numbers, links to them, and links back from the headings.  So do its options,
+such as `--toc-header-text` and `--disable-dotted-lines`.  `--toc-depth`, which the
+original does not have, leaves out headings below a level.
+
+`--xsl-style-sheet` takes a style sheet of your own.  `--dump-default-toc-xsl`
+writes the one to start from, which is that of the original.  Most of what works
+there works here as well:
+
+* The instructions `apply-templates`, `attribute`, `call-template`, `choose`,
+  `comment`, `copy`, `copy-of`, `element`, `for-each`, `if`, `message`, `sequence`,
+  `sort`, `text`, `value-of` and `variable`, with modes, priorities and parameters.
+* XPath 1.0, and of 2.0 `if`, `for`, sequences and the functions for text, but not
+  those with regular expressions or dates.
+* Everything else, such as `xsl:number`, `xsl:import` or `format-number()`, is an
+  error that names it.  The original does not know these three either, and prints an
+  empty page.
+
+`printpdf` has a table of contents without page numbers, and only its own style.
+
 ### Links
 
 As in the original, links work in the PDF with the browser engines, to other
@@ -232,8 +254,8 @@ wkhtmltopdf \
 wkhtmltopdf --header-left "[page]" \
   cover cover.html chapter1.html chapter2.html --zoom 1.5 book.pdf
 
-# A table of contents (only with printpdf so far)
-wkhtmltopdf --backend printpdf cover cover.html toc page.html output.pdf
+# A table of contents after the cover
+wkhtmltopdf cover cover.html toc page.html output.pdf
 ```
 
 A document consists of one or more objects: `page <input file>`, where `page` can

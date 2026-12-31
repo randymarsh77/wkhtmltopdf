@@ -151,6 +151,9 @@ pub struct PageFacts {
     /// Its headings with text, in the order of the document, if they were asked
     /// for.  Some may not be visible, and then have no mark in the PDF.
     pub headings: Vec<Heading>,
+    /// The names of its anchors that start with [`ANCHOR_PREFIX`], if headings were
+    /// asked for.
+    pub anchors: Vec<String>,
     /// Its links, from engines that do not write all of them into the PDF.
     pub links: Vec<LinkTarget>,
     /// How many elements [`LinkTarget::Element`] counts.
@@ -163,6 +166,9 @@ pub struct Heading {
     /// 1 for `<h1>`.
     pub level: u32,
     pub text: String,
+    /// Where its box is, in points: how far it starts to the right of its mark and
+    /// below it, how wide and how high it is.
+    pub area: [f64; 4],
 }
 
 /// Where a link leads.
@@ -185,18 +191,24 @@ pub enum LinkTarget {
 /// engines print as a picture.
 #[derive(Clone, Copy)]
 pub(crate) enum Marks {
-    /// Links to [`MARK_SCHEME`] and the index of the heading.  For Chromium.
+    /// Links to [`MARK_SCHEME`] and the index of the heading, or of the anchor
+    /// after all of these.  For Chromium.
     Links,
     /// Areas, or lines around them, of the colour that is one more than the
     /// number of the mark, and of the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
     /// writes no links, and on macOS they are lost where a page has layers.
     ///
-    /// So the links are marked too.  First come the headings, a square each, then
-    /// all boxes of each of [`PageFacts::links`], and then the elements that
-    /// [`LinkTarget::Element`] counts.
+    /// So the links are marked too.  First come the headings and then
+    /// [`PageFacts::anchors`], a square each, then all boxes of each of
+    /// [`PageFacts::links`], and then the elements that [`LinkTarget::Element`]
+    /// counts.
     #[cfg_attr(not(has_webkit), allow(dead_code))]
     Areas,
 }
+
+/// How the names start that the original gives to headings and to their entries in
+/// the table of contents, for links between them.
+pub const ANCHOR_PREFIX: &str = "__WKANCHOR_";
 
 /// The scheme of the links that mark headings.
 pub const MARK_SCHEME: &str = "wkhtmltopdf-heading";
@@ -215,7 +227,8 @@ pub(crate) fn page_facts_script(marks: Marks, find_headings: bool) -> String {
     };
     include_str!("page_facts.js")
         .replace("MARK_COLOUR;", &format!("{mark_colour};"))
-        .replace("(FIND_HEADINGS)", &format!("({find_headings})"))
+        .replace("FIND_HEADINGS;", &format!("{find_headings};"))
+        .replace("ANCHOR_PREFIX", ANCHOR_PREFIX)
         .replace("MARK_SCHEME", MARK_SCHEME)
         .replace("PAGE_SIZE", PAGE_SIZE_SCRIPT)
 }
@@ -229,19 +242,24 @@ impl PageFacts {
             width: f64,
             body_end: f64,
             title: String,
-            headings: Vec<(u32, String)>,
+            headings: Vec<(u32, String, [f64; 4])>,
+            anchors: Vec<String>,
             links: Vec<LinkTarget>,
             element_count: usize,
         }
         let answer: Answer = serde_json::from_str(answer).ok()?;
-        let points = answer.body_end * scale.points_per_pixel(geometry, answer.width);
+        let pixel = scale.points_per_pixel(geometry, answer.width);
         let headings = answer.headings.into_iter();
+        let headings = headings.map(|(level, text, area)| Heading {
+            level,
+            text,
+            area: area.map(|pixels| pixels * pixel),
+        });
         Some(Self {
             title: answer.title,
-            body_end_mm: points * 25.4 / 72.0,
-            headings: headings
-                .map(|(level, text)| Heading { level, text })
-                .collect(),
+            body_end_mm: answer.body_end * pixel * 25.4 / 72.0,
+            headings: headings.collect(),
+            anchors: answer.anchors,
             links: answer.links,
             element_count: answer.element_count,
         })
@@ -713,16 +731,19 @@ mod tests {
     fn what_a_page_says_is_read() {
         let read = |answer| PageFacts::read(answer, &PrintScale::default(), &A4);
         let answer = r#"{"width": 1000, "bodyEnd": 100.5, "title": "A \"title\"",
-                         "headings": [[2, "One"]],
+                         "headings": [[2, "One", [-10, 0, 100, 50]]], "anchors": ["a"],
                          "links": [{"url": "http://a/"}, "top", {"element": 0}],
                          "elementCount": 1}"#;
         let facts = read(answer).expect("facts");
         assert_eq!(facts.title, "A \"title\"");
-        let heading = Heading {
-            level: 2,
-            text: "One".into(),
+        let [heading] = &facts.headings[..] else {
+            panic!("{facts:?}");
         };
-        assert_eq!(facts.headings, [heading]);
+        assert_eq!((heading.level, &heading.text[..]), (2, "One"));
+        assert_eq!(heading.area[1], 0.0);
+        assert!((heading.area[0] + 5.3775).abs() < 0.01, "{heading:?}");
+        assert!((heading.area[2] - 53.775).abs() < 0.1, "{heading:?}");
+        assert_eq!(facts.anchors, ["a"]);
         let url = LinkTarget::Url("http://a/".into());
         assert_eq!(facts.links, [url, LinkTarget::Top, LinkTarget::Element(0)]);
         assert_eq!(facts.element_count, 1);

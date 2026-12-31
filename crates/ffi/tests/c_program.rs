@@ -506,3 +506,23 @@ fn local_files_can_be_blocked() {
         }
     }
 }
+
+#[test]
+fn a_table_of_contents_is_an_object_without_a_page() {
+    for backend in browsers() {
+        let files = Files::new();
+        let settings = [
+            ("backend", backend.as_str()),
+            ("object.isTableOfContent", "true"),
+            ("object.toc.captionText", "Index"),
+        ];
+        let output = run("pdf", Path::new(""), &files.path("output"), &settings);
+        assert!(output.status.success(), "{backend}: {output:?}");
+        let document = Document::load_mem(&files.read("output")).expect("a PDF");
+        let text = document.extract_text(&[1]).expect("page text");
+        // As in the original, it lists itself.
+        let mut characters: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        characters.sort_unstable();
+        assert_eq!(String::from_iter(characters), "1IIddeennxx", "{backend}");
+    }
+}

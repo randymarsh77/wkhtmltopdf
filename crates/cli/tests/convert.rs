@@ -1074,7 +1074,7 @@ fn covers_and_pages_have_options_of_their_own() {
 
 #[test]
 fn a_toc_is_where_it_is_asked_for() {
-    // printpdf is in every build, and the only one with a table of contents.
+    // printpdf is in every build.
     let pages = Pages::new();
     let mut files = Vec::new();
     for name in ["Cover", "First", "Second"] {
@@ -1096,7 +1096,11 @@ fn a_toc_is_where_it_is_asked_for() {
         second,
         &pages.output("out.pdf"),
     ];
-    let doc = pdf(&["--backend", "printpdf"], &files);
+    let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+    let output = succeed(binary, &["--backend", "printpdf"], &files);
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(messages.contains("no page numbers"), "{messages}");
+    let doc = Document::load(files[7]).expect("a PDF");
     let words: Vec<String> = doc.get_pages().keys().map(|p| text(&doc, *p)).collect();
     assert_eq!(words[..2], ["Cover", "First"]);
     assert_eq!(words[3], "Second");
@@ -1580,6 +1584,262 @@ fn links_in_html_footers_are_in_the_pdf() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Table of contents
+// ---------------------------------------------------------------------------
+
+/// Convert files in the folder of `pages`, which `args` name.
+fn pdf_in(pages: &Pages, backend: &str, args: &[&str]) -> Document {
+    println!("{backend} {args:?}");
+    let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+        .current_dir(pages.0.path())
+        .args(["--backend", backend])
+        .args(args)
+        .arg("out.pdf")
+        .output()
+        .expect("run the binary");
+    assert!(output.status.success(), "{output:?}");
+    // Nothing in it is left out without a word, and nothing is said without need.
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(!messages.contains("Warning"), "{messages}");
+    Document::load(pages.output("out.pdf")).expect("a PDF")
+}
+
+/// The characters of a page in a fixed order.  An engine may draw the numbers,
+/// which float, before the titles.
+fn characters(text: &str) -> Vec<char> {
+    let mut characters: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    characters.sort_unstable();
+    characters
+}
+
+#[test]
+fn the_toc_leads_to_the_headings_and_back() {
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_headings(&pages);
+        let doc = pdf_in(
+            &pages,
+            &backend,
+            &[
+                "--dump-outline",
+                "outline.xml",
+                "--header-left",
+                "[page]/[toPage]|[title]|[section]|[doctitle]",
+                "cover",
+                "b.html",
+                "a.html",
+                "toc",
+                "b.html",
+            ],
+        );
+        assert_eq!(doc.get_pages().len(), 5, "{backend}");
+        assert_page_size(&doc, A4);
+
+        // The page numbers are those in the headers, and the table is in itself.
+        let lines = [
+            ("One & é", 2),
+            ("First", 2),
+            ("Deep", 2),
+            ("Two", 3),
+            ("Second", 3),
+            ("Table of Contents", 4),
+            ("Three", 5),
+        ];
+        let expected = lines.iter().map(|(title, page)| format!("{title}{page}"));
+        let expected = "Table of Contents".to_owned() + &expected.collect::<String>();
+        let header = "4/5|TableofContents|TableofContents|b.html";
+        assert_eq!(bands(&doc, 4), [header], "{backend}");
+        let found = text(&doc, 4);
+        assert_eq!(characters(&found), characters(&expected), "{backend}");
+
+        let outline = outline(&doc);
+        let entries = outline.iter().map(|(_, title, page)| (&title[..], *page));
+        assert_eq!(entries.collect::<Vec<_>>(), lines, "{backend}");
+
+        // Each entry leads to its heading, and is below the one before.
+        let forward = links(&doc, 4);
+        let targets = forward.iter().map(|(_, target)| match target {
+            Err((page, _)) => *page,
+            Ok(url) => panic!("{backend}: {url}"),
+        });
+        assert_eq!(targets.collect::<Vec<_>>(), [2, 2, 2, 3, 3, 4, 5]);
+        let tops: Vec<f32> = forward.iter().map(|(area, _)| area[1]).collect();
+        assert!(tops.is_sorted(), "{backend}: {tops:?}");
+
+        // And each heading leads back to its entry.
+        for (page, entries) in [(2, &forward[..3]), (3, &forward[3..5]), (5, &forward[6..])] {
+            let back = links(&doc, page);
+            assert_eq!(back.len(), entries.len(), "{backend}: {back:?}");
+            for ((heading, back), (entry, forward)) in back.iter().zip(entries) {
+                let (page, top) = back.clone().expect_err("a place in the document");
+                assert_eq!(page, 4, "{backend}");
+                assert!((top - entry[1]).abs() < 4.0, "{backend}: {top} {entry:?}");
+                let (_, top) = forward.clone().expect_err("a place in the document");
+                assert!(
+                    (top - heading[1]).abs() < 2.0,
+                    "{backend}: {top} {heading:?}"
+                );
+                // As wide as the page between its margins of 10 mm and 8 pixels.
+                assert!((heading[2] - 528.9).abs() < 3.0, "{backend}: {heading:?}");
+            }
+        }
+        assert_eq!(links(&doc, 1), [], "{backend}");
+        // Nothing is left of the links as the engine wrote them.
+        let anchor = b"__WKANCHOR_";
+        let pdf = std::fs::read(pages.output("out.pdf")).expect("the PDF");
+        assert!(!pdf.windows(anchor.len()).any(|part| part == anchor));
+
+        // Written by wkhtmltopdf 0.12.6.1.
+        let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<outline xmlns="http://wkhtmltopdf.org/outline">
+  <item title="" page="0" link="" backLink=""/>
+  <item title="a.html" page="1" link="__WKANCHOR_0" backLink="__WKANCHOR_1">
+    <item title="One &amp; é" page="2" link="__WKANCHOR_2" backLink="__WKANCHOR_3">
+      <item title="First" page="2" link="__WKANCHOR_4" backLink="__WKANCHOR_5">
+        <item title="Deep" page="2" link="__WKANCHOR_6" backLink="__WKANCHOR_7"/>
+      </item>
+    </item>
+    <item title="Two" page="3" link="__WKANCHOR_8" backLink="__WKANCHOR_9">
+      <item title="Second" page="3" link="__WKANCHOR_a" backLink="__WKANCHOR_b"/>
+    </item>
+  </item>
+  <item title="Table of Contents" page="3" link="__WKANCHOR_g" backLink="__WKANCHOR_g">
+    <item title="Table of Contents" page="4" link="__WKANCHOR_i" backLink="__WKANCHOR_i"/>
+  </item>
+  <item title="b.html" page="4" link="__WKANCHOR_c" backLink="__WKANCHOR_d">
+    <item title="Three" page="5" link="__WKANCHOR_e" backLink="__WKANCHOR_f"/>
+  </item>
+</outline>
+"#;
+        let dump = std::fs::read_to_string(pages.output("outline.xml"));
+        assert_eq!(dump.expect("the dump"), expected, "{backend}");
+    }
+}
+
+#[test]
+fn the_options_of_the_toc_are_followed() {
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_headings(&pages);
+        let convert = |args: &[&str]| pdf_in(&pages, &backend, args);
+        let number_of_links = |doc: &Document| [1, 2].map(|page| links(doc, page).len());
+
+        let doc = convert(&["--header-left", "[doctitle]", "toc", "a.html"]);
+        assert_eq!(number_of_links(&doc), [6, 3], "{backend}");
+        // Not the caption of the table.
+        assert_eq!(bands(&doc, 1), ["a.html"], "{backend}");
+        let doc = convert(&["toc", "--disable-toc-links", "a.html"]);
+        assert_eq!(number_of_links(&doc), [0, 3], "{backend}");
+        let doc = convert(&["toc", "a.html", "--disable-toc-back-links"]);
+        assert_eq!(number_of_links(&doc), [6, 0], "{backend}");
+        // Without a toc there is nothing to link to.
+        assert_eq!(links(&convert(&["a.html"]), 1), [], "{backend}");
+
+        // Not <i>: without an italic font, WebKitGTK writes slanted letters in a way
+        // that this reader does not follow.
+        let args = ["toc", "--toc-depth", "1", "--toc-header-text"];
+        let doc = convert(&[&args[..], &["A & <span>é</span>", "a.html", "b.html"]].concat());
+        let expected = "A & <span>é</span> A & <span>é</span>1 One & é2 Two3 Three4";
+        assert_eq!(characters(&text(&doc, 1)), characters(expected));
+        let expected = "A&éA&é1One&é2First2Deep2Two3Second3";
+        let doc = convert(&[
+            "toc",
+            "--toc-header-text",
+            "A &amp; <span>é</span>",
+            "a.html",
+        ]);
+        assert_eq!(characters(&text(&doc, 1)), characters(expected));
+
+        // What is not in the outline is not in the table, but has pages.
+        let doc = convert(&["b.html", "--exclude-from-outline", "toc", "b.html"]);
+        let expected = "Table of Contents Table of Contents2Three3";
+        assert_eq!(characters(&text(&doc, 2)), characters(expected));
+    }
+}
+
+#[test]
+fn a_toc_can_have_its_own_style_sheet() {
+    let style = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+            xmlns:outline="http://wkhtmltopdf.org/outline" xmlns="http://www.w3.org/1999/xhtml">
+          <xsl:template match="outline:outline"><html>
+            <head><style>p > a { background: #0a0 } p { break-inside: avoid }</style></head>
+            <body><xsl:apply-templates select="//outline:item[@title and outline:item]"/></body>
+          </html></xsl:template>
+          <xsl:template match="outline:item"><xsl:for-each select="outline:item">
+            <p>(<a href="{@link}" name="{@backLink}"><xsl:value-of select="@title"/></a>
+            <xsl:value-of select="@page"/>)</p>
+          </xsl:for-each></xsl:template>
+        </xsl:stylesheet>"#;
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_headings(&pages);
+        std::fs::write(pages.output("toc.xsl"), style).expect("write the style sheet");
+        let args = ["toc", "--xsl-style-sheet", "toc.xsl", "--page-offset", "7"];
+        let doc = pdf_in(&pages, &backend, &[&args[..], &["a.html"]].concat());
+        // It has no heading of its own.
+        let expected = "(One&é9)(Two10)(First9)(Deep9)(Second10)";
+        assert_eq!(text(&doc, 1), expected, "{backend}");
+        let found = links(&doc, 1);
+        assert_eq!(found.len(), 5, "{backend}");
+        let green = green_box(&doc, 1);
+        assert_near(
+            [found[0].0[0], found[0].0[1], 0.0, 0.0],
+            [green[0], green[1], 0.0, 0.0],
+        );
+        assert_eq!(links(&doc, 2).len(), 3, "{backend}");
+
+        let page = pages.output("a.html");
+        for (style, message) in [("none.xsl", "none.xsl"), ("a.html", "not an XSLT")] {
+            let style = pages.output(style);
+            let args = ["--backend", &backend, "toc", "--xsl-style-sheet"];
+            let args = [&args[..], &[style.to_str().expect("UTF-8")]].concat();
+            let out = pages.output("none.pdf");
+            let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+            assert_eq!(output.status.code(), Some(1), "{backend}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(message), "{backend}: {stderr}");
+            assert!(!out.exists(), "{backend}");
+        }
+    }
+}
+
+#[test]
+fn a_long_toc_has_the_right_page_numbers() {
+    let style = r#"<xsl:stylesheet version="2.0" xmlns="http://www.w3.org/1999/xhtml"
+            xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="/"><html><body>
+            <xsl:for-each select="*/*/*"><div style="line-height: 40px">
+              <a href="{@link}">[<xsl:value-of select="@title"/>:<xsl:value-of select="@page"/>]</a>
+            </div></xsl:for-each>
+          </body></html></xsl:template>
+        </xsl:stylesheet>"#;
+    let headings = (0..100).map(|n| format!("<h1>H{n}</h1><p>Text</p>"));
+    let headings: String = headings.collect();
+    for backend in backends() {
+        let pages = Pages::new();
+        pages.add("long.html", &headings);
+        std::fs::write(pages.output("toc.xsl"), style).expect("write the style sheet");
+        let args = ["toc", "--xsl-style-sheet", "toc.xsl", "long.html"];
+        let doc = pdf_in(&pages, &backend, &args);
+        let outline = outline(&doc);
+        assert_eq!(outline.len(), 100, "{backend}");
+        let expected = outline
+            .iter()
+            .map(|(_, title, page)| format!("[{title}:{page}]"));
+        let first = outline[0].2;
+        assert!(first > 3, "{backend}: the table has {} pages", first - 1);
+        let found: String = (1..first).map(|page| text(&doc, page)).collect();
+        assert_eq!(found, expected.collect::<String>(), "{backend}");
+
+        let links = (1..first).flat_map(|page| links(&doc, page));
+        let targets = links.map(|(_, target)| target.expect_err("a place in the document").0);
+        let expected: Vec<u32> = outline.iter().map(|(_, _, page)| *page).collect();
+        assert_eq!(targets.collect::<Vec<_>>(), expected, "{backend}");
+    }
+}
+
 #[test]
 fn headers_and_footers_know_their_section() {
     for backend in backends() {
@@ -1705,7 +1965,6 @@ fn pdf_options_without_effect_are_reported() {
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--replace", "a", "b"], "--replace"),
         (&["--run-script", "1"], "--run-script"),
-        (&["--toc"], "toc, --toc"),
         (&["--use-xserver"], "--use-xserver"),
         (&["--zoom", "2"], "--zoom"),
     ];
@@ -1755,7 +2014,6 @@ fn pdf_options_without_effect_are_reported() {
                 "--outline-depth",
                 PAPER_SIZE,
                 "--proxy",
-                "toc, --toc",
             ],
             other => panic!("what does {other} follow?"),
         };
