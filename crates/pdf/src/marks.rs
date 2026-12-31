@@ -142,24 +142,35 @@ fn common(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     (both[0] < both[2] && both[1] < both[3]).then_some(both)
 }
 
-/// What decides how a rectangle is filled, and where.
+/// What a shape is painted with.
 #[derive(Clone, Copy)]
-struct State {
-    matrix: [f64; 6],
-    /// What is outside of these sides is not shown.  `None` if nothing is.
-    clip: Option<[f64; 4]>,
+struct Paint {
     opacity: f64,
     /// `None` if it is not three numbers.
     colour: Option<[f64; 3]>,
 }
 
+/// What decides how a shape is painted, and where.
+#[derive(Clone, Copy)]
+struct State {
+    matrix: [f64; 6],
+    /// What is outside of these sides is not shown.  `None` if nothing is.
+    clip: Option<[f64; 4]>,
+    fill: Paint,
+    line: Paint,
+}
+
 impl Default for State {
     fn default() -> Self {
+        let paint = Paint {
+            opacity: 1.0,
+            colour: None,
+        };
         Self {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             clip: Some([f64::MIN, f64::MIN, f64::MAX, f64::MAX]),
-            opacity: 1.0,
-            colour: None,
+            fill: paint,
+            line: paint,
         }
     }
 }
@@ -182,8 +193,10 @@ impl State {
         let [a, b, c, d, e, f] = self.matrix;
         (a * x + c * y + e, b * x + d * y + f)
     }
+}
 
-    /// The number of the mark that is filled like this.
+impl Paint {
+    /// The number of the mark that is painted like this.
     fn mark(&self) -> Option<usize> {
         if (self.opacity - MARK_OPACITY).abs() > MARK_OPACITY / 4.0 {
             return None;
@@ -229,15 +242,18 @@ impl Search<'_> {
                 ("q", _) => saved.push(state),
                 ("Q", _) => state = saved.pop().unwrap_or(state),
                 ("cm", _) => state.concat(&floats(operands)),
-                ("rg" | "sc" | "scn", _) => state.colour = floats(operands).try_into().ok(),
-                ("g" | "k" | "cs", _) => state.colour = None,
+                ("rg" | "sc" | "scn", _) => state.fill.colour = floats(operands).try_into().ok(),
+                ("RG" | "SC" | "SCN", _) => state.line.colour = floats(operands).try_into().ok(),
+                ("g" | "k" | "cs", _) => state.fill.colour = None,
+                ("G" | "K" | "CS", _) => state.line.colour = None,
                 ("gs", [name]) => {
                     let settings = resource(b"ExtGState", name);
-                    let opacity = settings.and_then(|settings| {
-                        let opacity = settings.as_dict().ok()?.get(b"ca").ok()?;
-                        opacity.as_float().ok()
-                    });
-                    state.opacity = opacity.map_or(state.opacity, f64::from);
+                    let settings = settings.and_then(|settings| settings.as_dict().ok());
+                    for (paint, key) in [(&mut state.fill, b"ca"), (&mut state.line, b"CA")] {
+                        let opacity = settings.and_then(|settings| settings.get(key).ok());
+                        let opacity = opacity.and_then(|opacity| opacity.as_float().ok());
+                        paint.opacity = opacity.map_or(paint.opacity, f64::from);
+                    }
                 }
                 ("re", _) => {
                     if let [x, y, width, height] = floats(operands)[..] {
@@ -262,9 +278,12 @@ impl Search<'_> {
                     let sides = around(&path);
                     path.clear();
                     let visible = state.clip.and_then(|clip| common(clip, sides));
-                    if let ("f" | "F" | "f*", Some(mark), Some(sides)) =
-                        (paint, state.mark(), visible)
-                    {
+                    let mark = match paint {
+                        "f" | "F" | "f*" => state.fill.mark(),
+                        "S" | "s" => state.line.mark(),
+                        _ => None,
+                    };
+                    if let (Some(mark), Some(sides)) = (mark, visible) {
                         let page = self.page;
                         found.push((mark, Area { page, sides }));
                     }
@@ -294,6 +313,10 @@ impl Search<'_> {
         for (form, mut state) in forms {
             if let Ok(matrix) = form.dict.get(b"Matrix").and_then(Object::as_array) {
                 state.concat(&floats(matrix));
+            }
+            // A group is painted as a picture is, and lines in it as it is.
+            if form.dict.has(b"Group") {
+                state.line.opacity = state.fill.opacity;
             }
             let own = self.doc.get_dict_in_dict(&form.dict, b"Resources").ok();
             if let Ok(content) = form.get_plain_content() {
@@ -379,10 +402,16 @@ mod tests {
         };
         let mut form = dictionary! {
             "Subtype" => "Form",
+            "Group" => dictionary! { "S" => "Transparency" },
             "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 5.into(), 0.into()],
         };
         form.set("Resources", resources.clone());
-        let form = Stream::new(form, b"/M gs 0 .0039 .0039 rg 0 0 1 1 re f".to_vec());
+        let form = Stream::new(
+            form,
+            b"/M gs 0 .0039 .0039 rg 0 0 1 1 re f \
+                                      0 0 .0275 RG 0 0 m 4 0 l 4 4 l s"
+                .to_vec(),
+        );
         let content = "0 0 .0039 rg 9 9 1 1 re f \
                        q .5 0 0 -.5 100 200 cm /M gs 0 0 .0039 rg 8 20 1 1 re f \
                        0 0 .0078 rg 0 0 1 1 re f /F Do Q q 7 7 9 9 re W n Q \
@@ -408,6 +437,7 @@ mod tests {
         expected[5] = [[5.0, 5.0, 7.0, 7.0], [9.0, 9.0, 11.0, 11.0]]
             .map(|sides| area(sides)[0])
             .to_vec();
+        expected[6] = area([102.5, 198.0, 104.5, 200.0]);
         // 0x000101 is 257.
         expected[256] = area([102.5, 199.5, 103.0, 200.0]);
         assert_near(&take(&mut doc, 300).expect("areas"), &expected);

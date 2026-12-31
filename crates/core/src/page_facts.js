@@ -49,16 +49,12 @@
             set('transition', 'none');
             if (!hasBackground) {
                 set('background-color', colour);
-                continue;
+            } else if (style.outlineStyle === 'none') {
+                // Just inside of the box, or around all of its boxes.  A shadow that
+                // fills the box would do as well, but WebKitGTK 2.50 draws none.
+                set('outline', `1px solid ${colour}`);
+                set('outline-offset', '-1px');
             }
-            // A shadow inside of the box is over the background and below the
-            // content.  Where the box goes on in another line, WebKit draws more
-            // of it than the box, by its size.
-            const heights = [...element.getClientRects()].map(box => box.height);
-            const size = heights.length > 1 ? Math.max(...heights) / 2 + 1 : 99999;
-            const shadow = `inset 0 0 0 ${size}px ${colour}`;
-            const others = style.boxShadow;
-            set('box-shadow', others && others !== 'none' ? `${shadow}, ${others}` : shadow);
         }
     };
 

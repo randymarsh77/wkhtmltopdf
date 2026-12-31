@@ -187,8 +187,8 @@ pub enum LinkTarget {
 pub(crate) enum Marks {
     /// Links to [`MARK_SCHEME`] and the index of the heading.  For Chromium.
     Links,
-    /// Areas of the colour that is one more than the number of the mark, and of
-    /// the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
+    /// Areas, or lines around them, of the colour that is one more than the
+    /// number of the mark, and of the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
     /// writes no links, and on macOS they are lost where a page has layers.
     ///
     /// So the links are marked too.  First come the headings, a square each, then

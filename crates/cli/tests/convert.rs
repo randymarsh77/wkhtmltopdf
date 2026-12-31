@@ -1491,6 +1491,7 @@ fn assert_near(actual: [f32; 4], expected: [f32; 4]) {
 #[test]
 fn links_are_in_the_pdf() {
     let next = "<div style='break-before: page'></div>";
+    let space = "<div style='height: 100px'></div>";
     let text = "a link that goes on in the next line";
     let body = format!(
         "<style>a {{ transition: all 1s }} .green {{ background: #0a0; color: #000 }}</style>\
@@ -1501,8 +1502,8 @@ fn links_are_in_the_pdf() {
          <img class=green width=100 height=60 src=\"data:image/svg+xml,\
          <svg xmlns='http://www.w3.org/2000/svg'/>\"></a>\
          <p><a href='#name'>To the last page</a>\
-         {next}<p>Text<table><tr id=id><td>Row</table>\
-         {next}<p>Text<p>Text <a name=name></a>"
+         {next}{space}<p>Text<table><tr id=id><td>Row</table>\
+         {next}{space}<p>Text<p>Text <a name=name></a>"
     );
     // Without layers WebKit writes links on macOS, and with them it does not.
     for style in ["", "mix-blend-mode: multiply"] {
@@ -1517,8 +1518,8 @@ fn links_are_in_the_pdf() {
             assert_near(*place, green_box(&doc, 1));
             let (page, top) = inner.clone().expect_err("a place in the document");
             assert_eq!(page, 3, "{backend} {style}");
-            // The row is below the margin and a paragraph.
-            assert!((35.0..80.0).contains(&top), "{backend} {style}: {top}");
+            // Below the margin of 28 points, the space of 60 and a paragraph.
+            assert!((90.0..140.0).contains(&top), "{backend} {style}: {top}");
 
             let [(place, url), (_, inner)] = &links(&doc, 2)[..] else {
                 panic!("{backend} {style}: {:?}", links(&doc, 2));
@@ -1530,7 +1531,25 @@ fn links_are_in_the_pdf() {
             assert!((0.0..9.0).contains(&(place[3] - picture[3])), "{backend}");
             let (page, top) = inner.clone().expect_err("a place in the document");
             assert_eq!(page, 4, "{backend} {style}");
-            assert!((45.0..90.0).contains(&top), "{backend} {style}: {top}");
+            assert!((90.0..140.0).contains(&top), "{backend} {style}: {top}");
+        }
+    }
+}
+
+#[test]
+fn links_with_a_background_are_in_the_pdf() {
+    let link = "<div style='width: 150px; margin-left: 200px'>Text <a href='http://example.com/' \
+                style='background: #0a0; color: #000; border-radius: 5px; padding: 3px'>\
+                a link that goes on in the next line</a></div>";
+    for style in ["", "mix-blend-mode: multiply"] {
+        let body = format!("{link}<p style='{style}'>Text");
+        for backend in backends() {
+            let doc = page_pdf(&backend, &[], &body);
+            let [(place, url)] = &links(&doc, 1)[..] else {
+                panic!("{backend} {style}: {:?}", links(&doc, 1));
+            };
+            assert_eq!(url.as_deref(), Ok("http://example.com/"));
+            assert_near(*place, green_box(&doc, 1));
         }
     }
 }
