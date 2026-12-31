@@ -600,6 +600,9 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         profile.setUrlRequestInterceptor(&interceptor);
         Page page(&profile, interceptor, request.debug_javascript);
         apply_settings(*page.settings(), request);
+        // The paper is white already.  Headers and footers are printed on
+        // their own, and would cover the page.
+        page.setBackgroundColor(Qt::transparent);
 
         // On screen the page is as wide as it will be on paper.  Without a view
         // its scripts see a width of 0.
