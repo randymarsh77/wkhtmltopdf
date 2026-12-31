@@ -17,8 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        way: [plain, blocked]
-        part: [1, 2]
+        way: [blocked]
+        part: [suite, load, cold]
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -44,10 +44,25 @@ jobs:
           }
           export -f one
           ulimit -c unlimited
-          end=$((SECONDS + 900)); n=0
-          while [ $SECONDS -lt $end ] && [ $(ls cores | wc -l) -lt 4 ]; do
-            seq $n $((n + 79)) | xargs -P 6 -I{} bash -c 'one {} $(( ({} % 3) * 250 ))'
-            n=$((n + 80))
+          part=${{ matrix.part }}
+          if [ $part = suite ]; then
+            (cd ..; WKHTMLTOPDF_TEST_BACKENDS=qt cargo test -p wkhtmltopdf-cli --features qt-webkit --test convert --no-run)
+          fi
+          end=$((SECONDS + 1200)); n=0
+          while [ $SECONDS -lt $end ] && [ $(ls cores | wc -l) -lt 3 ]; do
+            case $part in
+              suite)
+                sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+                (cd ..; WKHTMLTOPDF_TEST_BACKENDS=qt cargo test -p wkhtmltopdf-cli --features qt-webkit --test convert 2>&1 | grep -E "FAILED|panicked|ended with|pure virtual" || true)
+                n=$((n + 1));;
+              load)
+                seq $n $((n + 239)) | xargs -P 40 -I{} bash -c 'one {} $(( ({} % 3) * 250 ))'
+                n=$((n + 240));;
+              cold)
+                sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+                seq $n $((n + 7)) | xargs -P 8 -I{} bash -c 'one {} $(( ({} % 2) * 500 ))'
+                n=$((n + 8));;
+            esac
           done
           echo "$n runs, $(ls cores | wc -l) cores"
           ls -la cores
