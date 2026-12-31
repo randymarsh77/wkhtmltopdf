@@ -264,9 +264,12 @@ fn find_filled(
 /// drawings of their own: first the texts, then an HTML header and footer.
 fn bands(doc: &Document, page: u32) -> Vec<String> {
     let id = doc.get_pages()[&page];
-    let (resources, _) = doc.get_page_resources(id).expect("resources");
-    let forms = doc.get_dict_in_dict(resources.expect("resources"), b"XObject");
-    let forms = forms.expect("drawings");
+    // A page without headers and footers may have neither.
+    let resources = doc.get_page_resources(id).expect("resources").0;
+    let forms = resources.and_then(|own| doc.get_dict_in_dict(own, b"XObject").ok());
+    let Some(forms) = forms else {
+        return Vec::new();
+    };
     let stamps = (0..).map_while(|index| forms.get(format!("WkStamp{index}").as_bytes()).ok());
     let stamps = stamps.map(|form| {
         let form = doc.dereference(form).expect("a drawing").1;
@@ -1023,6 +1026,91 @@ fn headers_and_footers_know_their_page() {
 }
 
 #[test]
+fn covers_and_pages_have_options_of_their_own() {
+    // As in the original, a cover counts and only has no header itself.
+    for backend in backends() {
+        let pages = Pages::new();
+        let square = "<div style='width:100px;height:100px;background:#0a0'></div>";
+        let add = |name: &str| pages.add(&format!("{name}.html"), &format!("{name}{square}"));
+        let (cover, first, second) = (add("Cover"), add("First"), add("Second"));
+        let out = pages.output("out.pdf");
+        let path = |path: &Path| path.to_str().expect("UTF-8").to_owned();
+        let args = [
+            "--backend",
+            &backend,
+            "--header-left",
+            "[page]/[toPage]",
+            "--footer-html",
+            &path(&pages.add("footer.html", "Footer")),
+            "--margin-bottom",
+            "20mm",
+            "cover",
+            &path(&cover),
+            "--zoom",
+            "2",
+            &path(&first),
+            "--header-left",
+            "- [page] -",
+            "page",
+            &path(&second),
+            "--zoom",
+            "3",
+        ];
+        let doc = pdf(&args, &[&out]);
+        assert_eq!(doc.get_pages().len(), 3, "{backend}");
+        for (page, (body, header, zoom)) in (1..).zip([
+            ("Cover", None, 2.0),
+            ("First", Some("-2-"), 1.0),
+            ("Second", Some("3/3"), 3.0),
+        ]) {
+            assert_eq!(text(&doc, page), body, "{backend}");
+            let expected = header.map(|header| vec![header, "Footer"]);
+            assert_eq!(bands(&doc, page), expected.unwrap_or_default(), "{backend}");
+            let [_, _, width, _] = green_box(&doc, page);
+            assert!((width - 60.0 * zoom).abs() < 1.0, "{backend}: {width}");
+        }
+    }
+}
+
+#[test]
+fn a_toc_is_where_it_is_asked_for() {
+    // printpdf is in every build, and the only one with a table of contents.
+    let pages = Pages::new();
+    let mut files = Vec::new();
+    for name in ["Cover", "First", "Second"] {
+        let page = pages.output(&format!("{name}.html"));
+        let html = format!("<html><body><h1>{name}</h1></body></html>");
+        std::fs::write(&page, html).expect("write page");
+        files.push(page);
+    }
+    let [cover, first, second] = &files[..] else {
+        unreachable!()
+    };
+    let files: [&Path; 8] = [
+        Path::new("cover"),
+        cover,
+        first,
+        Path::new("toc"),
+        Path::new("--toc-header-text"),
+        Path::new("Contents"),
+        second,
+        &pages.output("out.pdf"),
+    ];
+    let doc = pdf(&["--backend", "printpdf"], &files);
+    let words: Vec<String> = doc.get_pages().keys().map(|p| text(&doc, *p)).collect();
+    assert_eq!(words[..2], ["Cover", "First"]);
+    assert_eq!(words[3], "Second");
+    for (word, is_there) in [
+        ("Contents", true),
+        ("First", true),
+        ("Second", true),
+        ("Cover", false),
+    ] {
+        assert_eq!(words[2].contains(word), is_there, "{word}: {}", words[2]);
+    }
+}
+
+#[test]
 fn html_headers_and_footers_get_the_names_in_their_url() {
     const SCRIPT: &str = "<p id=p></p><script>\
                           const [, page] = /[?&]page=([^&]*)/.exec(location.search);\
@@ -1254,7 +1342,7 @@ fn pdf_options_without_effect_are_reported() {
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--replace", "a", "b"], "--replace"),
         (&["--run-script", "1"], "--run-script"),
-        (&["--toc"], "--toc"),
+        (&["--toc"], "toc, --toc"),
         (&["--use-xserver"], "--use-xserver"),
         (&["--zoom", "2"], "--zoom"),
     ];
@@ -1301,7 +1389,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--orientation",
                 PAPER_SIZE,
                 "--proxy",
-                "--toc",
+                "toc, --toc",
             ],
             other => panic!("what does {other} follow?"),
         };

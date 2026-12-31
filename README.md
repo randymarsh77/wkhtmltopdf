@@ -200,9 +200,20 @@ wkhtmltopdf \
   --margin-top 20mm \
   page.html output.pdf
 
-# Generate a table of contents
-wkhtmltopdf --toc --toc-depth 3 page.html output.pdf
+# A cover without the header of the other pages, and one page larger than the others
+wkhtmltopdf --header-left "[page]" \
+  cover cover.html chapter1.html chapter2.html --zoom 1.5 book.pdf
+
+# A table of contents (only with printpdf so far)
+wkhtmltopdf --backend printpdf cover cover.html toc page.html output.pdf
 ```
+
+A document consists of one or more objects: `page <input file>`, where `page` can
+be left out, `cover <input file>` and `toc`.  As in the original, options before
+the first object are for all of them, and those after an object for that object
+only.  Options for the whole document, such as `--margin-top`, can also be after
+an object, which the original refuses.  The output file is always the last
+argument.  `--toc` is short for `toc` before all other objects.
 
 ### wkhtmltoimage
 
