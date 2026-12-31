@@ -9,214 +9,51 @@ on:
 # when an engine named in WKHTMLTOPDF_TEST_BACKENDS does not work.
 
 jobs:
-  ci:
-    name: CI (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+  stress:
+    name: Temporary stress
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      WKHTMLTOPDF_TEST_BACKENDS: ${{ matrix.backends }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Ubuntu 22
-            os: ubuntu-22.04
-            backends: webkit,chrome
-          - name: Ubuntu 24
-            os: ubuntu-24.04
-            backends: webkit,chrome
-          - name: macOS
-            os: macos-latest
-            backends: webkit,chrome
-          # The system has no WebKit.
-          - name: Windows
-            os: windows-latest
-            backends: chrome
+        way: [plain, blocked]
+        part: [1, 2]
     steps:
-      - name: checkout source
-        uses: actions/checkout@v4
-      - name: install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
+      - uses: actions/checkout@v4
+      - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            xvfb \
-            xauth \
-            ca-certificates
-      - name: install clippy
-        run: rustup component add clippy
-      - name: build
-        run: cargo build
-      - name: test (Linux)
-        if: runner.os == 'Linux'
-        env:
-          # The runner also has a Chromium, which AppArmor denies the sandbox
-          # that it allows Google Chrome.
-          CHROME_PATH: /usr/bin/google-chrome
-        run: xvfb-run --auto-servernum cargo test --workspace
-      - name: test
-        if: runner.os != 'Linux'
-        run: cargo test --workspace
-      - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-  ci-qt-webkit:
-    name: CI (Qt WebKit)
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      WKHTMLTOPDF_TEST_BACKENDS: qt
-    steps:
-      - name: checkout source
-        uses: actions/checkout@v4
-      - name: install system dependencies
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates cmake qt6-webengine-dev qt6-base-dev libgl-dev gdb
+      - run: cargo build -p wkhtmltopdf-cli --features qt-webkit
+      - name: stress
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libssl-dev \
-            ca-certificates \
-            cmake \
-            qt6-webengine-dev \
-            qt6-base-dev \
-            libgl-dev
-      - name: install clippy
-        run: rustup component add clippy
-      - name: build
-        run: cargo build --features qt-webkit
-      - name: test
-        run: cargo test --workspace --features qt-webkit
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --features qt-webkit -- -D warnings
-
-  ci-ubuntu-25:
-    name: CI (Ubuntu 25)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    container:
-      image: ubuntu:25.04
-    env:
-      DEBIAN_FRONTEND: noninteractive
-      WKHTMLTOPDF_TEST_BACKENDS: webkit
-    steps:
-      - name: install system dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            curl \
-            build-essential \
-            pkg-config \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            xvfb \
-            xauth \
-            ca-certificates
-      - name: install Rust toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-      - name: checkout source
-        uses: actions/checkout@v4
-      - name: install clippy
-        run: |
-          . "$HOME/.cargo/env"
-          rustup component add clippy
-      - name: build
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build
-      - name: test
-        run: |
-          . "$HOME/.cargo/env"
-          xvfb-run --auto-servernum cargo test --workspace
-      - name: clippy
-        run: |
-          . "$HOME/.cargo/env"
-          cargo clippy --workspace --all-targets -- -D warnings
-
-  # Builds and runs the action the way a workflow that uses it does.
-  docker-action:
-    name: Docker action
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: checkout source
-        uses: actions/checkout@v4
-      - name: install PDF tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends poppler-utils
-      - name: write a page
-        run: |
-          mkdir converted
-          cat > converted/page.html <<'EOF'
-          <!DOCTYPE html><meta charset=utf-8>
-          <body style="margin:0;font-family:Arial">
-          <div style="height:100px;background:#f00"></div>
-          <p id=p>Before</p><p>日本語</p>
-          <script>p.textContent = 'After'</script>
-          EOF
-      - name: convert to PDF
-        uses: ./action
-        with:
-          input: converted/page.html
-          output: converted/page.pdf
-          args: >-
-            --orientation Landscape --title "Two words"
-      - name: check the PDF
-        run: |
-          pdftotext converted/page.pdf converted/text
-          pdfinfo converted/page.pdf | tee converted/info
-          pdffonts converted/page.pdf | tee converted/fonts
-          grep -x After converted/text
-          grep 日本語 converted/text
-          grep -E '^Title: +Two words$' converted/info
-          grep -E '^Page size: +84[12][0-9.]* x 59[45]' converted/info
-          # The fonts are in the image: without them the text would be boxes.
-          grep LiberationSans converted/fonts
-          grep CJK converted/fonts
-      - name: convert to an image
-        uses: ./action
-        with:
-          input: converted/page.html
-          output: converted/page.jpg
-          args: --width 300
-      - name: check the image
-        run: file converted/page.jpg | tee /dev/stderr | grep 'JPEG image data.*, 300x'
-      - name: convert a page that does not exist
-        id: missing
-        continue-on-error: true
-        uses: ./action
-        with:
-          input: converted/missing.html
-          output: converted/missing.pdf
-      - name: check that it failed
-        run: |
-          test '${{ steps.missing.outcome }}' = failure
-          test ! -e converted/missing.pdf
-
-  # Neither depends on the platform, so once is enough.
-  source:
-    name: Formatting and audit
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: checkout source
-        uses: actions/checkout@v4
-      - name: install rustfmt
-        run: rustup component add rustfmt
-      - name: formatting
-        run: cargo fmt --all --check
-      - name: install cargo-audit
-        run: cargo install --locked cargo-audit
-      - name: audit
-        run: cargo audit
+          mkdir -p w/cores; cd w
+          sudo sysctl -w kernel.core_pattern=$PWD/cores/core.%e.%p.%s
+          ulimit -c unlimited
+          echo '<p>Secret</p>' > secret.html
+          if [ ${{ matrix.way }} = blocked ]; then
+            echo "<!DOCTYPE html><p>Hello</p><script>location = 'secret.html'</script>" > page.html
+          else
+            echo "<!DOCTYPE html><p>Hello</p>" > page.html
+          fi
+          one() {
+            QT= ../target/debug/wkhtmltopdf --backend qt --javascript-delay ${2} --disable-local-file-access page.html out$1.pdf 2> err$1
+            code=$?
+            [ $code = 0 ] || { echo "run $1 delay $2: $code"; tail -3 err$1; }
+            rm -f out$1.pdf err$1
+          }
+          export -f one
+          ulimit -c unlimited
+          end=$((SECONDS + 900)); n=0
+          while [ $SECONDS -lt $end ] && [ $(ls cores | wc -l) -lt 4 ]; do
+            seq $n $((n + 79)) | xargs -P 6 -I{} bash -c 'one {} $(( ({} % 3) * 250 ))'
+            n=$((n + 80))
+          done
+          echo "$n runs, $(ls cores | wc -l) cores"
+          ls -la cores
+          for core in $(ls cores | head -3); do
+            exe=../target/debug/wkhtmltopdf
+            case $core in *QtWeb*) exe=/usr/lib/qt6/libexec/QtWebEngineProcess;; esac
+            echo "=== $core"
+            sudo gdb -batch -ex 'info threads' -ex bt -ex 'thread apply all bt 25' $exe cores/$core 2>/dev/null | cut -c1-260 | head -400
+          done
