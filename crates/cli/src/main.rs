@@ -1,4 +1,7 @@
+mod objects;
+
 use clap::Parser;
+use objects::{Kind, ObjectArgs, TOC_OPTIONS};
 use wkhtmltopdf_settings::{LogLevel, Orientation, PageSize, Proxy, UnitReal};
 
 /// Builds with Qt WebEngine use it unless told otherwise.
@@ -10,19 +13,32 @@ const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
 
 /// Convert one or more HTML pages into a PDF document.
 ///
-/// Usage: wkhtmltopdf \[GLOBAL OPTION\]... \[PAGE_URL\]... \<output file\>
+/// Usage: wkhtmltopdf \[OPTION\]... \[OBJECT \[OPTION\]...\]... \<output file\>
 ///
 /// Any option that is not explicitly provided keeps its built-in default.
-/// Boolean flags with a --no-* variant respect the last flag given on the
-/// command line.
+/// The last one counts of an option that is given again, also as its --no-*
+/// variant.  Which object an option is for is found out in [`objects`].
 #[derive(Parser, Debug)]
 #[command(
     name = "wkhtmltopdf",
     version,
     about = "Convert HTML to PDF using Webkit",
+    args_override_self = true,
+    override_usage = "wkhtmltopdf [OPTION]... [OBJECT [OPTION]...]... <output file>",
     long_about = "Converts one or more HTML pages into a PDF document.\n\
                   \n\
-                  Usage: wkhtmltopdf [GLOBAL OPTION]... [PAGE_URL]... <output file>"
+                  The document consists of one or more objects, in this order:\n\
+                  \n  \
+                  [page] <input file>  a page\n  \
+                  cover <input file>   a page without header and footer, that is not\n                       \
+                  in the table of contents and the outline\n  \
+                  toc                  a table of contents\n\
+                  \n\
+                  Options before the first object are for all objects, and those after \
+                  an object are for that object only. Options for the whole document, \
+                  such as the paper size and the margins, can be in both places. The \
+                  output file comes last. An input file or the output file can be -, \
+                  for stdin or stdout."
 )]
 pub struct Cli {
     // -----------------------------------------------------------------------
@@ -511,44 +527,44 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // TOC options
     // -----------------------------------------------------------------------
-    /// Insert a Table of Contents before the first page.
+    /// Insert a Table of Contents before the first object; toc puts it anywhere.
     #[arg(long)]
     pub toc: bool,
 
     /// Maximum heading depth to include in the TOC [default: 3].
-    #[arg(long, value_name = "level")]
+    #[arg(long, value_name = "level", help_heading = TOC_OPTIONS)]
     pub toc_depth: Option<u32>,
 
     /// Use dotted lines in the toc [default: enabled].
-    #[arg(long, overrides_with = "disable_dotted_lines")]
+    #[arg(long, overrides_with = "disable_dotted_lines", help_heading = TOC_OPTIONS)]
     pub enable_dotted_lines: bool,
 
     /// Do not use dotted lines in the toc.
-    #[arg(long, overrides_with = "enable_dotted_lines")]
+    #[arg(long, overrides_with = "enable_dotted_lines", help_heading = TOC_OPTIONS)]
     pub disable_dotted_lines: bool,
 
     /// The header text of the toc [default: "Table of Contents"].
-    #[arg(long, value_name = "text")]
+    #[arg(long, value_name = "text", help_heading = TOC_OPTIONS)]
     pub toc_header_text: Option<String>,
 
     /// Do not link from the toc to sections.
-    #[arg(long = "disable-toc-links", overrides_with = "enable_toc_links")]
+    #[arg(long = "disable-toc-links", overrides_with = "enable_toc_links", help_heading = TOC_OPTIONS)]
     pub disable_toc_links: bool,
 
     /// Link from toc to sections [default: enabled].
-    #[arg(long = "enable-toc-links", overrides_with = "disable_toc_links")]
+    #[arg(long = "enable-toc-links", overrides_with = "disable_toc_links", help_heading = TOC_OPTIONS)]
     pub enable_toc_links: bool,
 
     /// For each level of headings in the toc indent by this amount [default: 1em].
-    #[arg(long, value_name = "indentation")]
+    #[arg(long, value_name = "indentation", help_heading = TOC_OPTIONS)]
     pub toc_level_indentation: Option<String>,
 
     /// For each level of headings in the toc the font is scaled by this factor [default: 0.8].
-    #[arg(long, value_name = "shrink")]
+    #[arg(long, value_name = "shrink", help_heading = TOC_OPTIONS)]
     pub toc_text_size_shrink: Option<f32>,
 
     /// Use the supplied xsl style sheet for printing the table of contents.
-    #[arg(long, value_name = "file")]
+    #[arg(long, value_name = "file", help_heading = TOC_OPTIONS)]
     pub xsl_style_sheet: Option<String>,
 
     // -----------------------------------------------------------------------
@@ -559,21 +575,17 @@ pub struct Cli {
     pub replace: Vec<String>,
 
     // -----------------------------------------------------------------------
-    // Positional arguments: one or more input URLs/files, then output path
+    // Positional arguments
     // -----------------------------------------------------------------------
-    /// One or more input HTML URLs or file paths followed by the output PDF path.
-    /// `-` is stdin as an input and stdout as the output.
-    #[arg(
-        required = true,
-        num_args = 2..,
-        value_name = "URL|file",
-        help = "Input URL(s)/file(s) followed by the output PDF path; - for stdin or stdout"
-    )]
-    pub inputs_and_output: Vec<String>,
+    /// The objects, and then the output file.
+    #[arg(value_name = "OBJECT|file")]
+    pub names: Vec<String>,
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let args: Vec<_> = std::env::args_os().collect();
+    // The options for the whole document can be anywhere.
+    let cli = objects::parse_all(&args).unwrap_or_else(|e| e.exit());
 
     // --dump-default-toc-xsl: print the default XSL stylesheet and exit.
     if cli.dump_default_toc_xsl {
@@ -581,9 +593,8 @@ fn main() {
         return;
     }
 
-    let args = &cli.inputs_and_output;
-    let output = args.last().unwrap().clone();
-    let inputs = &args[..args.len() - 1];
+    let objects = objects::parse_objects(&args).unwrap_or_else(|e| e.exit());
+    let output = objects.output;
 
     // Build global settings from CLI flags.
     let global = build_global(&cli);
@@ -592,18 +603,9 @@ fn main() {
     let backend =
         wkhtmltopdf_settings::RenderBackend::from_name(&cli.backend).expect("clap knows the names");
 
-    // Build the converter and add one PdfObject per input.
     let mut converter = wkhtmltopdf_pdf::PdfConverter::with_backend(global, backend);
-
-    // If --toc was specified, prepend a TOC page object before the first input.
-    if cli.toc {
-        let toc_obj = build_toc_object(&cli);
-        converter.add_object(toc_obj);
-    }
-
-    for input in inputs {
-        let object = build_object(&cli, input);
-        converter.add_object(object);
+    for object in &objects.objects {
+        converter.add_object(build_object(object));
     }
 
     // Run the conversion.
@@ -746,13 +748,31 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     g
 }
 
-/// Build a [`wkhtmltopdf_settings::PdfObject`] for one input URL/file, applying all per-page CLI
-/// options (including header/footer).
-fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
+/// Build the [`wkhtmltopdf_settings::PdfObject`] of an object on the command line.
+fn build_object(object: &ObjectArgs) -> wkhtmltopdf_settings::PdfObject {
+    use wkhtmltopdf_settings::HeaderFooter;
+
+    let mut obj = build_options(&object.options);
+    match &object.kind {
+        Kind::Page(page) => obj.page = Some(page.clone()),
+        Kind::Cover(page) => {
+            obj.page = Some(page.clone());
+            // As in the original, whatever its options say.
+            obj.header = HeaderFooter::default();
+            obj.footer = HeaderFooter::default();
+            obj.include_in_outline = false;
+        }
+        // The converter makes its page from the headings of the others.
+        Kind::Toc => obj.is_table_of_content = true,
+    }
+    obj
+}
+
+/// The settings of an object that follow from its options.
+fn build_options(cli: &Cli) -> wkhtmltopdf_settings::PdfObject {
     use wkhtmltopdf_settings::{LoadErrorHandling, PdfObject, PostItem};
 
     let mut obj = PdfObject {
-        page: Some(input.to_string()),
         header: build_header_footer(
             cli.header_left.as_deref(),
             cli.header_center.as_deref(),
@@ -953,46 +973,6 @@ fn build_object(cli: &Cli, input: &str) -> wkhtmltopdf_settings::PdfObject {
     obj
 }
 
-/// Build a [`wkhtmltopdf_settings::PdfObject`] that represents a generated Table of Contents page.
-///
-/// This object has no source URL; the HTML is auto-generated by
-/// [`wkhtmltopdf_pdf::PdfConverter`] from the headings found in the other page objects.
-fn build_toc_object(cli: &Cli) -> wkhtmltopdf_settings::PdfObject {
-    use wkhtmltopdf_settings::PdfObject;
-    let mut obj = PdfObject {
-        is_table_of_content: true,
-        ..Default::default()
-    };
-
-    // Apply the same TOC settings that build_object() applies.
-    if cli.disable_dotted_lines {
-        obj.toc.use_dotted_lines = false;
-    }
-    if let Some(ref t) = cli.toc_header_text {
-        obj.toc.caption_text = t.clone();
-    }
-    if cli.disable_toc_links {
-        obj.toc.forward_links = false;
-    }
-    if cli.disable_toc_back_links {
-        obj.toc.back_links = false;
-    }
-    if let Some(ref i) = cli.toc_level_indentation {
-        obj.toc.indentation = i.clone();
-    }
-    if let Some(s) = cli.toc_text_size_shrink {
-        obj.toc.font_scale = s;
-    }
-    if let Some(d) = cli.toc_depth {
-        obj.toc.depth = d;
-    }
-    if let Some(ref x) = cli.xsl_style_sheet {
-        obj.toc_xsl = Some(x.clone());
-    }
-
-    obj
-}
-
 /// Construct a [`wkhtmltopdf_settings::HeaderFooter`] value from the individual CLI header/footer
 /// option values.
 #[allow(clippy::too_many_arguments)]
@@ -1069,14 +1049,14 @@ mod tests {
     #[test]
     fn minimal_invocation_single_input() {
         let cli = parse(&["wkhtmltopdf", "input.html", "output.pdf"]);
-        assert_eq!(cli.inputs_and_output, vec!["input.html", "output.pdf"]);
+        assert_eq!(cli.names, vec!["input.html", "output.pdf"]);
     }
 
     #[test]
     fn multiple_inputs() {
         let cli = parse(&["wkhtmltopdf", "a.html", "b.html", "out.pdf"]);
-        assert_eq!(cli.inputs_and_output.len(), 3);
-        assert_eq!(cli.inputs_and_output.last().unwrap(), "out.pdf");
+        assert_eq!(cli.names.len(), 3);
+        assert_eq!(cli.names.last().unwrap(), "out.pdf");
     }
 
     #[test]
@@ -1303,11 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_output_fails() {
-        assert!(Cli::try_parse_from(["wkhtmltopdf", "input.html"]).is_err());
-    }
-
-    #[test]
     fn invalid_orientation_fails() {
         assert!(Cli::try_parse_from([
             "wkhtmltopdf",
@@ -1389,27 +1364,46 @@ mod tests {
         assert!(cli.dump_default_toc_xsl);
     }
 
+    fn object(kind: Kind, args: &[&str]) -> wkhtmltopdf_settings::PdfObject {
+        let options = parse(&[&["wkhtmltopdf"], args].concat());
+        build_object(&ObjectArgs { kind, options })
+    }
+
     #[test]
-    fn build_toc_object_sets_is_toc() {
-        let cli = parse(&[
-            "wkhtmltopdf",
-            "--toc",
-            "--toc-depth",
-            "5",
-            "in.html",
-            "out.pdf",
-        ]);
-        let obj = build_toc_object(&cli);
+    fn a_toc_has_its_options_and_no_page() {
+        let obj = object(Kind::Toc, &["--toc-depth", "5", "--header-left", "x"]);
         assert!(obj.is_table_of_content);
         assert!(obj.page.is_none());
         assert_eq!(obj.toc.depth, 5);
+        assert_eq!(obj.header.left.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_cover_has_no_header_and_footer() {
+        let args = [
+            "--header-left",
+            "x",
+            "--header-line",
+            "--footer-html",
+            "f.html",
+            "--include-in-outline",
+            "--zoom",
+            "2",
+        ];
+        let obj = object(Kind::Cover("c.html".into()), &args);
+        assert_eq!(obj.page.as_deref(), Some("c.html"));
+        assert_eq!(obj.header.left, None);
+        assert!(!obj.header.line);
+        assert_eq!(obj.footer.html_url, None);
+        assert!(!obj.include_in_outline);
+        assert_eq!(obj.load.zoom, 2.0);
     }
 
     #[test]
     fn no_ssl_verify_peer_flag() {
         let cli = parse(&["wkhtmltopdf", "--no-ssl-verify-peer", "in.html", "out.pdf"]);
         assert!(cli.no_ssl_verify_peer);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.load.ssl_verify_peer);
     }
 
@@ -1417,7 +1411,7 @@ mod tests {
     fn no_ssl_verify_host_flag() {
         let cli = parse(&["wkhtmltopdf", "--no-ssl-verify-host", "in.html", "out.pdf"]);
         assert!(cli.no_ssl_verify_host);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.load.ssl_verify_host);
     }
 
@@ -1430,7 +1424,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         use wkhtmltopdf_settings::ProxyType;
         assert!(matches!(obj.load.proxy.proxy_type, ProxyType::Http));
         assert_eq!(obj.load.proxy.host.as_deref(), Some("proxy.example.com"));
@@ -1690,29 +1684,29 @@ mod tests {
 
     #[test]
     fn build_object_page_is_set() {
-        let cli = parse(&["wkhtmltopdf", "input.html", "out.pdf"]);
-        let obj = build_object(&cli, "input.html");
+        let obj = object(Kind::Page("input.html".into()), &[]);
         assert_eq!(obj.page.as_deref(), Some("input.html"));
+        assert!(obj.include_in_outline);
     }
 
     #[test]
     fn build_object_no_background() {
         let cli = parse(&["wkhtmltopdf", "--no-background", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.web.background);
     }
 
     #[test]
     fn build_object_no_images() {
         let cli = parse(&["wkhtmltopdf", "--no-images", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.web.load_images);
     }
 
     #[test]
     fn build_object_disable_javascript() {
         let cli = parse(&["wkhtmltopdf", "--disable-javascript", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.web.enable_javascript);
     }
 
@@ -1724,7 +1718,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.web.enable_intelligent_shrinking);
     }
 
@@ -1737,14 +1731,14 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.web.minimum_font_size, Some(10));
     }
 
     #[test]
     fn build_object_encoding() {
         let cli = parse(&["wkhtmltopdf", "--encoding", "utf-8", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.web.default_encoding.as_deref(), Some("utf-8"));
     }
 
@@ -1757,14 +1751,14 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.web.user_style_sheet.as_deref(), Some("style.css"));
     }
 
     #[test]
     fn build_object_enable_plugins() {
         let cli = parse(&["wkhtmltopdf", "--enable-plugins", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.web.enable_plugins);
     }
 
@@ -1778,7 +1772,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(matches!(
             obj.load.load_error_handling,
             LoadErrorHandling::Skip
@@ -1795,7 +1789,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(matches!(
             obj.load.load_error_handling,
             LoadErrorHandling::Ignore
@@ -1812,7 +1806,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(matches!(
             obj.load.media_load_error_handling,
             LoadErrorHandling::Abort
@@ -1822,14 +1816,14 @@ mod tests {
     #[test]
     fn build_object_print_media_type() {
         let cli = parse(&["wkhtmltopdf", "--print-media-type", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.print_media_type);
     }
 
     #[test]
     fn build_object_debug_javascript() {
         let cli = parse(&["wkhtmltopdf", "--debug-javascript", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.debug_javascript);
     }
 
@@ -1841,7 +1835,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.proxy_hostname_lookup);
     }
 
@@ -1853,7 +1847,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.block_local_file_access);
     }
 
@@ -1866,7 +1860,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.cache_dir.as_deref(), Some("/tmp/cache"));
     }
 
@@ -1883,7 +1877,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(
             obj.load.client_ssl_key_path.as_deref(),
             Some("/path/to/key.pem")
@@ -1903,7 +1897,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.repeat_custom_headers);
     }
 
@@ -1918,7 +1912,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.username.as_deref(), Some("admin"));
         assert_eq!(obj.load.password.as_deref(), Some("secret"));
     }
@@ -1932,14 +1926,14 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.js_delay, 500);
     }
 
     #[test]
     fn build_object_zoom() {
         let cli = parse(&["wkhtmltopdf", "--zoom", "1.5", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!((obj.load.zoom - 1.5).abs() < f64::EPSILON);
     }
 
@@ -1952,7 +1946,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.window_status.as_deref(), Some("ready"));
     }
 
@@ -1969,7 +1963,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.custom_headers.len(), 2);
         assert_eq!(obj.load.custom_headers[0], ("X-Foo".into(), "bar".into()));
         assert_eq!(obj.load.custom_headers[1], ("X-Baz".into(), "qux".into()));
@@ -1985,7 +1979,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.cookies.len(), 1);
         assert_eq!(obj.load.cookies[0], ("session".into(), "abc123".into()));
     }
@@ -1999,7 +1993,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.load.run_script.len(), 1);
         assert_eq!(obj.load.run_script[0], "console.log('ok');");
     }
@@ -2007,7 +2001,7 @@ mod tests {
     #[test]
     fn build_object_allow_paths() {
         let cli = parse(&["wkhtmltopdf", "--allow", "/tmp/data", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.load.allowed.contains(&"/tmp/data".to_string()));
         assert!(obj.load.block_local_file_access);
     }
@@ -2021,7 +2015,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj
             .load
             .bypass_proxy_for_hosts
@@ -2036,7 +2030,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.use_external_links);
     }
 
@@ -2048,14 +2042,14 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.use_local_links);
     }
 
     #[test]
     fn build_object_enable_forms() {
         let cli = parse(&["wkhtmltopdf", "--enable-forms", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(obj.produce_forms);
     }
 
@@ -2067,7 +2061,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.include_in_outline);
     }
 
@@ -2084,7 +2078,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.replacements.len(), 2);
         assert_eq!(obj.replacements[0], ("FOO".into(), "bar".into()));
         assert_eq!(obj.replacements[1], ("BAZ".into(), "qux".into()));
@@ -2108,7 +2102,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.toc.use_dotted_lines);
         assert_eq!(obj.toc.caption_text, "Index");
         assert_eq!(obj.toc.depth, 2);
@@ -2120,7 +2114,7 @@ mod tests {
     #[test]
     fn build_object_disable_toc_links() {
         let cli = parse(&["wkhtmltopdf", "--disable-toc-links", "in.html", "out.pdf"]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.toc.forward_links);
     }
 
@@ -2132,7 +2126,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert!(!obj.toc.back_links);
     }
 
@@ -2156,7 +2150,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.header.left.as_deref(), Some("Left"));
         assert_eq!(obj.header.center.as_deref(), Some("Center"));
         assert_eq!(obj.header.right.as_deref(), Some("Right"));
@@ -2179,7 +2173,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        let obj = build_object(&cli, "in.html");
+        let obj = build_options(&cli);
         assert_eq!(obj.footer.html_url.as_deref(), Some("footer.html"));
         assert!((obj.footer.spacing - 3.0).abs() < 1e-6);
         assert_eq!(obj.footer.center.as_deref(), Some("Page [page]"));

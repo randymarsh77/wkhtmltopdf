@@ -258,7 +258,7 @@ fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
             "--orientation",
             "--outline-depth",
             PAPER_SIZE,
-            "--toc",
+            "toc, --toc",
             "pdf_a_conformance",
         ],
     }
@@ -320,7 +320,7 @@ impl PdfConverter {
 
         for o in &self.objects {
             if o.is_table_of_content {
-                given.push("--toc");
+                given.push("toc, --toc");
                 given.extend(o.toc_xsl.is_some().then_some("--xsl-style-sheet"));
                 continue;
             }
@@ -533,9 +533,11 @@ impl Converter for PdfConverter {
 
         // Collect headings from all non-TOC pages.
         let all_headings: Vec<HeadingEntry> = if has_toc {
-            fetched
+            self.objects
                 .iter()
-                .filter_map(|h| h.as_ref())
+                .zip(&fetched)
+                .filter(|(object, _)| object.include_in_outline)
+                .filter_map(|(_, html)| html.as_ref())
                 .flat_map(|html| extract_headings(html, toc_depth))
                 .collect()
         } else {
@@ -554,7 +556,7 @@ impl Converter for PdfConverter {
             } else {
                 match pre_html {
                     Some(h) => {
-                        if has_toc && needs_back_links {
+                        if has_toc && needs_back_links && object.include_in_outline {
                             inject_heading_anchors(h, &all_headings, toc_depth)
                         } else {
                             h.clone()
