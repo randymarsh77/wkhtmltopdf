@@ -374,6 +374,10 @@ void apply_settings(QWebEngineSettings &settings, const QtPageRequest &request) 
     settings.setAttribute(QWebEngineSettings::PluginsEnabled,
                           request.enable_plugins);
     settings.setAttribute(QWebEngineSettings::ShowScrollBars, false);
+    // Otherwise local pages get no style sheets, images or scripts from a
+    // server.  What their scripts may read of it is still up to the server.
+    settings.setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls,
+                          true);
     // A page that does not load is an error, not a picture of an error page.
     settings.setAttribute(QWebEngineSettings::ErrorPageEnabled, false);
     if (request.minimum_font_size > 0) {
@@ -458,12 +462,6 @@ QImage take_picture(QWebEngineView &view, Page &page) {
 /// The answer to a page that asks for a style sheet: see screen_styles.js.
 QString load_style_sheet(Page &page, QNetworkAccessManager &network,
                          const QUrl &url) {
-    // Qt keeps local pages from loading it, so it has no part in the page.
-    if (page.url().isLocalFile() && url.scheme().startsWith(QLatin1String("http")) &&
-        !page.settings()->testAttribute(
-            QWebEngineSettings::LocalContentCanAccessRemoteUrls)) {
-        return QStringLiteral("screenStyles(null)");
-    }
     QNetworkRequest request(url);
     // Some servers send every browser something else.
     request.setHeader(QNetworkRequest::UserAgentHeader,
