@@ -15,6 +15,7 @@ use wkhtmltopdf_core::{ConvertError, PageGeometry};
 use wkhtmltopdf_settings::{HeaderFooter, LoadPage, PdfObject, Web};
 
 use crate::dates::Now;
+use crate::outline::SECTION_LEVELS;
 use crate::stamp::{put_on_page, Sheet, Stamp};
 use crate::PdfConverter;
 
@@ -26,8 +27,8 @@ const ROOM: f64 = 4.0 / 3.0;
 /// millimetres.  No rounding then starts another page.
 const REST: f64 = 1.0;
 
-/// What a header or footer can be asked for although no engine knows it.
-const SECTIONS: [&str; 3] = ["section", "subsection", "subsubsection"];
+/// The names of the headings that a page belongs to.
+const SECTIONS: [&str; SECTION_LEVELS] = ["section", "subsection", "subsubsection"];
 
 /// What the original leaves alone in the values of a query.
 const NOT_IN_A_QUERY: &AsciiSet = &CONTROLS
@@ -162,7 +163,7 @@ impl HtmlBand {
             margin_bottom_mm: 0.0,
             ..*geometry
         };
-        let printed = converter.print(input, object, geometry)?;
+        let printed = converter.print(input, object, geometry, false)?;
         if self.is_constant {
             self.printed = Some(printed.clone());
         }
@@ -275,6 +276,7 @@ impl PdfConverter {
         doc: &mut Document,
         geometry: &PageGeometry,
         objects: &[Printed],
+        sections: &[[&str; SECTION_LEVELS]],
         bands: &mut [HtmlBands],
     ) -> Result<(), ConvertError> {
         let failed = |e| ConvertError::Render(format!("failed to add headers and footers: {e}"));
@@ -283,7 +285,7 @@ impl PdfConverter {
         // Each with the place of its top.
         let mut stamps: Vec<Vec<(Stamp, f64)>> = pages.iter().map(|_| Vec::new()).collect();
 
-        let texts = self.print_texts(geometry, objects)?;
+        let texts = self.print_texts(geometry, objects, sections)?;
         if let Some((mut sheet, on_pages)) = texts {
             for (index, page) in on_pages.into_iter().enumerate() {
                 let stamp = sheet.stamp(index, doc).map_err(failed)?;
@@ -292,7 +294,7 @@ impl PdfConverter {
         }
 
         let mut constant: Vec<[Option<Sheet>; 2]> = bands.iter().map(|_| [None, None]).collect();
-        self.each_page(objects, |page, at, names| {
+        self.each_page(objects, sections, |page, at, names| {
             let object = objects[at].object;
             if !object.pages_count {
                 return Ok(());
@@ -333,10 +335,11 @@ impl PdfConverter {
     }
 
     /// Call `visit` for each page with its index in the document, the index of
-    /// its object and the names for it.
+    /// its object and the names for it.  `sections` has the headings of each page.
     fn each_page(
         &self,
         objects: &[Printed],
+        sections: &[[&str; SECTION_LEVELS]],
         mut visit: impl FnMut(usize, usize, &Names) -> Result<(), ConvertError>,
     ) -> Result<(), ConvertError> {
         let now = Now::new();
@@ -372,8 +375,12 @@ impl PdfConverter {
                     ("sitepages", counted(printed).to_string()),
                 ];
                 let known = known.map(|(name, value)| (name.to_owned(), value));
-                let sections = SECTIONS.map(|name| (name.to_owned(), String::new()));
-                let mut names = Names([known.as_slice(), &sections].concat());
+                let headings = sections.get(page).copied().unwrap_or_default();
+                let headings = SECTIONS.into_iter().zip(headings);
+                let mut names = Names(known.into());
+                names
+                    .0
+                    .extend(headings.map(|(name, heading)| (name.into(), heading.into())));
                 for (name, value) in &printed.object.replacements {
                     if names.get(name).is_none() {
                         names.0.push((name.clone(), value.clone()));
@@ -393,10 +400,11 @@ impl PdfConverter {
         &self,
         geometry: &PageGeometry,
         objects: &[Printed],
+        sections: &[[&str; SECTION_LEVELS]],
     ) -> Result<Option<(Sheet, Vec<usize>)>, ConvertError> {
         let mut html = text_style(geometry);
         let mut on_pages = Vec::new();
-        self.each_page(objects, |page, at, names| {
+        self.each_page(objects, sections, |page, at, names| {
             let PdfObject { header, footer, .. } = objects[at].object;
             if has_text(header) || has_text(footer) {
                 html += "<section>";
@@ -432,7 +440,7 @@ impl PdfConverter {
             margin_left_mm: 0.0,
         };
         let file = temporary_page(&mut html.as_bytes())?;
-        let printed = self.print(&HtmlInput::File(file.to_path_buf()), &object, paper)?;
+        let printed = self.print(&HtmlInput::File(file.to_path_buf()), &object, paper, false)?;
         let failed = |e: String| ConvertError::Render(format!("could not print headers: {e}"));
         let sheet = Sheet::load(&printed.pdf, printed.scale).map_err(|e| failed(e.to_string()))?;
         if sheet.page_count() != on_pages.len() {

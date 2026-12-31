@@ -14,7 +14,7 @@
 
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
-use crate::renderer::{page_facts_script, PageFacts, SCREEN_STYLES_SCRIPT};
+use crate::renderer::{page_facts_script, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
 #[cfg(has_webkit)]
 use crate::scale::EngineScale;
@@ -150,6 +150,8 @@ pub struct WebkitPdfOptions {
     pub enable_javascript: bool,
     /// Use the page's print styles instead of its screen styles.
     pub print_media_type: bool,
+    /// Find the headings: see [`crate::renderer::PageFacts::headings`].
+    pub find_headings: bool,
     /// The local files that the page may use.
     pub files: FileAccess,
 }
@@ -163,6 +165,7 @@ impl Default for WebkitPdfOptions {
             js_delay_ms: 200,
             enable_javascript: true,
             print_media_type: false,
+            find_headings: false,
             files: FileAccess::default(),
         }
     }
@@ -208,8 +211,10 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
-    let page_facts =
-        CString::new(page_facts_script()).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let page_facts = CString::new(page_facts_script(
+        opts.find_headings.then_some(Marks::Squares),
+    ))
+    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let content_rules = content_rules(&opts.files, input)?;
 
