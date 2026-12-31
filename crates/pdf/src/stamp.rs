@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 use lopdf::{dictionary, Dictionary, Document, Error, Object, ObjectId, Stream};
 
+use wkhtmltopdf_core::renderer::PrintedPage;
+
+use crate::links::add_links;
 use crate::scale::{inherited, Transform};
 
 /// A document whose pages become stamps for another one.
@@ -26,13 +29,16 @@ pub(crate) struct Stamp {
 }
 
 impl Sheet {
-    pub(crate) fn load(pdf: &[u8], scale: f64) -> Result<Self, Error> {
-        let doc = Document::load_mem(pdf)?;
+    pub(crate) fn load(printed: &PrintedPage) -> Result<Self, Error> {
+        let mut doc = Document::load_mem(&printed.pdf)?;
+        if let Some(facts) = &printed.facts {
+            add_links(&mut doc, facts)?;
+        }
         let pages = doc.page_iter().collect();
         Ok(Self {
             doc,
             pages,
-            scale,
+            scale: printed.scale,
             copies: BTreeMap::new(),
         })
     }
@@ -257,7 +263,13 @@ mod tests {
         sheet.save_to(&mut pdf).expect("saved");
 
         let (mut doc, page) = document("q 2 0 0 2 0 0 cm", Dictionary::new());
-        let mut sheet = Sheet::load(&pdf, 0.5).expect("a PDF");
+        let printed = PrintedPage {
+            pdf,
+            scale: 0.5,
+            facts: None,
+            warnings: Vec::new(),
+        };
+        let mut sheet = Sheet::load(&printed).expect("a PDF");
         assert_eq!(sheet.page_count(), 1);
         let stamp = sheet.stamp(0, &mut doc).expect("a stamp");
         assert!(sheet.stamp(1, &mut doc).is_err());

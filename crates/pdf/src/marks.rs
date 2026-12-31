@@ -1,5 +1,5 @@
-//! Finds the marks that an engine has put at the headings of a page: see
-//! [`wkhtmltopdf_core::renderer::PageFacts::headings`].
+//! Finds the marks that an engine has put into a PDF to say where the headings
+//! and links of a page are: see [`wkhtmltopdf_core::renderer::PageFacts`].
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Error, Object, ObjectId};
@@ -17,10 +17,27 @@ pub(crate) struct Place {
     pub(crate) top: f64,
 }
 
-/// The places of `count` marks, and `None` for those that are not there.  Those
-/// that are links are removed from the document, and the others are invisible.
-pub(crate) fn take(doc: &mut Document, count: usize) -> Result<Vec<Option<Place>>, Error> {
-    let mut places = vec![None; count];
+/// A part of a page that has a mark.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Area {
+    /// Counted from 0.
+    pub(crate) page: usize,
+    /// Left, bottom, right and top in points, as the document counts them.
+    pub(crate) sides: [f64; 4],
+}
+
+/// The first of the areas of a mark, from its top left.
+pub(crate) fn place(areas: &[Area]) -> Option<Place> {
+    let &Area { page, sides } = areas.first()?;
+    let [left, _, _, top] = sides;
+    Some(Place { page, left, top })
+}
+
+/// The areas of each of `count` marks, in the order of the pages, and none for
+/// those that are not there.  Those that are links are removed from the document,
+/// and the others are invisible.
+pub(crate) fn take(doc: &mut Document, count: usize) -> Result<Vec<Vec<Area>>, Error> {
+    let mut places = vec![Vec::new(); count];
     if count == 0 {
         return Ok(places);
     }
@@ -28,7 +45,7 @@ pub(crate) fn take(doc: &mut Document, count: usize) -> Result<Vec<Option<Place>
     for (index, page) in pages.iter().enumerate() {
         take_links(doc, index, *page, &mut places)?;
     }
-    if places.iter().all(Option::is_none) {
+    if places.iter().all(Vec::is_empty) {
         for (page, id) in pages.into_iter().enumerate() {
             let resources = inherited(doc, id, b"Resources");
             let mut search = Search {
@@ -48,7 +65,7 @@ fn take_links(
     doc: &mut Document,
     index: usize,
     page: ObjectId,
-    places: &mut [Option<Place>],
+    places: &mut [Vec<Area>],
 ) -> Result<(), Error> {
     let Ok(annotations) = doc.get_dictionary(page)?.get(b"Annots") else {
         return Ok(());
@@ -62,11 +79,8 @@ fn take_links(
         };
         objects.extend(parts);
         if let Some(place) = places.get_mut(mark) {
-            place.get_or_insert(Place {
-                page: index,
-                left: rect[0].min(rect[2]),
-                top: rect[1].max(rect[3]),
-            });
+            let sides = around(&[(rect[0], rect[1]), (rect[2], rect[3])]);
+            place.push(Area { page: index, sides });
         }
     }
     if objects.is_empty() {
@@ -107,21 +121,56 @@ fn floats(values: &[Object]) -> Vec<f64> {
     values.map(f64::from).collect()
 }
 
-/// What decides how a rectangle is filled, and where.
+/// The smallest area that has all these points.
+fn around(points: &[(f64, f64)]) -> [f64; 4] {
+    let first = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    points
+        .iter()
+        .fold(first, |[left, bottom, right, top], (x, y)| {
+            [left.min(*x), bottom.min(*y), right.max(*x), top.max(*y)]
+        })
+}
+
+/// What two areas have in common, if anything.
+fn common(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    let both = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (both[0] < both[2] && both[1] < both[3]).then_some(both)
+}
+
+/// What a shape is painted with.
 #[derive(Clone, Copy)]
-struct State {
-    matrix: [f64; 6],
+struct Paint {
     opacity: f64,
     /// `None` if it is not three numbers.
     colour: Option<[f64; 3]>,
 }
 
+/// What decides how a shape is painted, and where.
+#[derive(Clone, Copy)]
+struct State {
+    matrix: [f64; 6],
+    /// What is outside of these sides is not shown.  `None` if nothing is.
+    clip: Option<[f64; 4]>,
+    fill: Paint,
+    line: Paint,
+}
+
 impl Default for State {
     fn default() -> Self {
-        Self {
-            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        let paint = Paint {
             opacity: 1.0,
             colour: None,
+        };
+        Self {
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            clip: Some([f64::MIN, f64::MIN, f64::MAX, f64::MAX]),
+            fill: paint,
+            line: paint,
         }
     }
 }
@@ -144,8 +193,10 @@ impl State {
         let [a, b, c, d, e, f] = self.matrix;
         (a * x + c * y + e, b * x + d * y + f)
     }
+}
 
-    /// The number of the mark that is filled like this.
+impl Paint {
+    /// The number of the mark that is painted like this.
     fn mark(&self) -> Option<usize> {
         if (self.opacity - MARK_OPACITY).abs() > MARK_OPACITY / 4.0 {
             return None;
@@ -156,11 +207,11 @@ impl State {
     }
 }
 
-/// Looks for squares on a page.
+/// Looks for areas on a page.
 struct Search<'a> {
     doc: &'a Document,
     page: usize,
-    places: &'a mut [Option<Place>],
+    places: &'a mut [Vec<Area>],
 }
 
 impl Search<'_> {
@@ -182,6 +233,7 @@ impl Search<'_> {
         };
         let mut found = Vec::new();
         let mut path = Vec::new();
+        let mut is_clip = false;
         let mut forms = Vec::new();
         let mut saved = Vec::new();
         for operation in &content.operations {
@@ -190,15 +242,18 @@ impl Search<'_> {
                 ("q", _) => saved.push(state),
                 ("Q", _) => state = saved.pop().unwrap_or(state),
                 ("cm", _) => state.concat(&floats(operands)),
-                ("rg" | "sc" | "scn", _) => state.colour = floats(operands).try_into().ok(),
-                ("g" | "k" | "cs", _) => state.colour = None,
+                ("rg" | "sc" | "scn", _) => state.fill.colour = floats(operands).try_into().ok(),
+                ("RG" | "SC" | "SCN", _) => state.line.colour = floats(operands).try_into().ok(),
+                ("g" | "k" | "cs", _) => state.fill.colour = None,
+                ("G" | "K" | "CS", _) => state.line.colour = None,
                 ("gs", [name]) => {
                     let settings = resource(b"ExtGState", name);
-                    let opacity = settings.and_then(|settings| {
-                        let opacity = settings.as_dict().ok()?.get(b"ca").ok()?;
-                        opacity.as_float().ok()
-                    });
-                    state.opacity = opacity.map_or(state.opacity, f64::from);
+                    let settings = settings.and_then(|settings| settings.as_dict().ok());
+                    for (paint, key) in [(&mut state.fill, b"ca"), (&mut state.line, b"CA")] {
+                        let opacity = settings.and_then(|settings| settings.get(key).ok());
+                        let opacity = opacity.and_then(|opacity| opacity.as_float().ok());
+                        paint.opacity = opacity.map_or(paint.opacity, f64::from);
+                    }
                 }
                 ("re", _) => {
                     if let [x, y, width, height] = floats(operands)[..] {
@@ -212,18 +267,30 @@ impl Search<'_> {
                         path.push(state.point(x, y));
                     }
                 }
-                ("f" | "F" | "f*", _) => {
-                    if let Some(mark) = state.mark().filter(|_| !path.is_empty()) {
-                        let place = Place {
-                            page: self.page,
-                            left: path.iter().map(|point| point.0).fold(f64::MAX, f64::min),
-                            top: path.iter().map(|point| point.1).fold(f64::MIN, f64::max),
-                        };
-                        found.push((mark, place));
+                // Of rounded corners, which end at the sides.
+                ("c" | "v" | "y", _) => {
+                    if let [.., x, y] = floats(operands)[..] {
+                        path.push(state.point(x, y));
                     }
-                    path.clear();
                 }
-                ("n" | "S" | "s" | "B" | "B*" | "b" | "b*", _) => path.clear(),
+                ("W" | "W*", _) => is_clip = true,
+                (paint @ ("f" | "F" | "f*" | "n" | "S" | "s" | "B" | "B*" | "b" | "b*"), _) => {
+                    let sides = around(&path);
+                    path.clear();
+                    let visible = state.clip.and_then(|clip| common(clip, sides));
+                    let mark = match paint {
+                        "f" | "F" | "f*" => state.fill.mark(),
+                        "S" | "s" => state.line.mark(),
+                        _ => None,
+                    };
+                    if let (Some(mark), Some(sides)) = (mark, visible) {
+                        let page = self.page;
+                        found.push((mark, Area { page, sides }));
+                    }
+                    if std::mem::take(&mut is_clip) {
+                        state.clip = visible;
+                    }
+                }
                 ("Do", [name]) => {
                     let form = resource(b"XObject", name).and_then(|form| form.as_stream().ok());
                     let kind = form.and_then(|form| form.dict.get(b"Subtype").ok()?.as_name().ok());
@@ -236,7 +303,7 @@ impl Search<'_> {
         }
         for (mark, place) in found {
             if let Some(known) = self.places.get_mut(mark) {
-                known.get_or_insert(place);
+                known.push(place);
             }
         }
         // Deeper than any real one, so that one that contains itself ends.
@@ -246,6 +313,10 @@ impl Search<'_> {
         for (form, mut state) in forms {
             if let Ok(matrix) = form.dict.get(b"Matrix").and_then(Object::as_array) {
                 state.concat(&floats(matrix));
+            }
+            // A group is painted as a picture is, and lines in it as it is.
+            if form.dict.has(b"Group") {
+                state.line.opacity = state.fill.opacity;
             }
             let own = self.doc.get_dict_in_dict(&form.dict, b"Resources").ok();
             if let Ok(content) = form.get_plain_content() {
@@ -277,9 +348,17 @@ mod tests {
         (doc, page)
     }
 
-    fn place(left: f64, top: f64) -> Option<Place> {
-        let page = 0;
-        Some(Place { page, left, top })
+    fn area(sides: [f64; 4]) -> Vec<Area> {
+        vec![Area { page: 0, sides }]
+    }
+
+    fn assert_near(areas: &[Vec<Area>], expected: &[Vec<Area>]) {
+        let round = |areas: &[Vec<Area>]| -> Vec<_> {
+            let sides = |area: &Area| area.sides.map(|side| (side * 1000.0).round());
+            let areas = areas.iter().map(|areas| areas.iter().map(sides).collect());
+            areas.collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(round(areas), round(expected));
     }
 
     #[test]
@@ -305,7 +384,7 @@ mod tests {
 
         let before = doc.objects.len();
         let places = take(&mut doc, 3).expect("places");
-        assert_eq!(places, [None, place(10.0, 40.0), None]);
+        assert_eq!(places, [vec![], area([10.0, 20.0, 30.0, 40.0]), vec![]]);
         let page = doc.get_dictionary(page).expect("page");
         let left = page.get(b"Annots").and_then(Object::as_array);
         assert_eq!(left.expect("links"), &[other.into()]);
@@ -314,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn squares_are_found_where_they_are_drawn() {
+    fn areas_are_found_where_they_are_drawn() {
         let resources = dictionary! {
             "ExtGState" => dictionary! {
                 "M" => dictionary! { "ca" => 0.0039 },
@@ -323,14 +402,23 @@ mod tests {
         };
         let mut form = dictionary! {
             "Subtype" => "Form",
+            "Group" => dictionary! { "S" => "Transparency" },
             "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 5.into(), 0.into()],
         };
         form.set("Resources", resources.clone());
-        let form = Stream::new(form, b"/M gs 0 .0039 .0039 rg 0 0 1 1 re f".to_vec());
+        let form = Stream::new(
+            form,
+            b"/M gs 0 .0039 .0039 rg 0 0 1 1 re f \
+                                      0 0 .0275 RG 0 0 m 4 0 l 4 4 l s"
+                .to_vec(),
+        );
         let content = "0 0 .0039 rg 9 9 1 1 re f \
                        q .5 0 0 -.5 100 200 cm /M gs 0 0 .0039 rg 8 20 1 1 re f \
-                       0 0 .0078 rg 0 0 1 1 re f /F Do Q 7 7 9 9 re W n \
+                       0 0 .0078 rg 0 0 1 1 re f /F Do Q q 7 7 9 9 re W n Q \
                        q /M gs 0 0 .0157 rg 50 60 m 51 61 l 52 60 l h f Q \
+                       q 0 0 20 20 re W n 5 5 90 90 re W n /M gs 0 0 .0196 rg \
+                       10 0 m 40 0 l 50 0 50 10 50 10 c 50 30 l f \
+                       0 0 .0235 rg 30 5 9 9 re f 5 5 2 2 re f 9 9 2 2 re f Q \
                        /N gs 0 0 .0118 rg 0 0 1 1 re f";
         let (mut doc, page) = document(content, Dictionary::new());
         let mut resources = resources;
@@ -340,12 +428,18 @@ mod tests {
             .expect("page")
             .set("Resources", resources);
 
-        let mut expected = vec![None; 300];
-        expected[0] = place(104.0, 190.0);
-        expected[1] = place(100.0, 200.0);
-        expected[3] = place(50.0, 61.0);
+        let mut expected = vec![Vec::new(); 300];
+        expected[0] = area([104.0, 189.5, 104.5, 190.0]);
+        expected[1] = area([100.0, 199.5, 100.5, 200.0]);
+        expected[3] = area([50.0, 60.0, 52.0, 61.0]);
+        // Only what is shown of them, if anything is.
+        expected[4] = area([10.0, 5.0, 20.0, 20.0]);
+        expected[5] = [[5.0, 5.0, 7.0, 7.0], [9.0, 9.0, 11.0, 11.0]]
+            .map(|sides| area(sides)[0])
+            .to_vec();
+        expected[6] = area([102.5, 198.0, 104.5, 200.0]);
         // 0x000101 is 257.
-        expected[256] = place(102.5, 200.0);
-        assert_eq!(take(&mut doc, 300).expect("places"), expected);
+        expected[256] = area([102.5, 199.5, 103.0, 200.0]);
+        assert_near(&take(&mut doc, 300).expect("areas"), &expected);
     }
 }

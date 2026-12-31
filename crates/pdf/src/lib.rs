@@ -12,6 +12,7 @@
 
 mod bands;
 mod dates;
+mod links;
 mod marks;
 mod outline;
 mod scale;
@@ -42,7 +43,8 @@ use wkhtmltopdf_settings::{
 };
 
 use bands::{has_band, wants_section, HtmlBands, Printed};
-use marks::Place;
+use links::add_links;
+use marks::{place, Place};
 use outline::Outline;
 
 // ---------------------------------------------------------------------------
@@ -216,11 +218,11 @@ impl PdfConverter {
             global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
         let has_bands = |o: &&PdfObject| has_band(&o.header) || has_band(&o.footer);
         let has_bands = objects.iter().any(has_bands);
-        let has_headings = |part: &PrintedPage| {
-            let headings = part.facts.as_ref().map(|facts| &facts.headings);
-            headings.is_some_and(|headings| !headings.is_empty())
+        let has_marks = |part: &PrintedPage| {
+            let facts = part.facts.as_ref();
+            facts.is_some_and(|facts| !facts.headings.is_empty() || !facts.links.is_empty())
         };
-        let is_ready = |part: &PrintedPage| fits(part) && !has_headings(part);
+        let is_ready = |part: &PrintedPage| fits(part) && !has_marks(part);
         let has_extras = has_metadata || has_bands || global.dump_outline.is_some();
         if parts.len() == 1 && is_ready(&parts[0]) && !has_extras {
             return Ok(parts.remove(0).pdf);
@@ -242,12 +244,15 @@ impl PdfConverter {
                 scale::scale_pages(&mut doc, part.scale, size).map_err(failed)?;
             }
             let pages = doc.page_iter().count();
-            let (title, headings) = match part.facts {
-                Some(facts) => (facts.title, facts.headings),
+            let (title, headings, places) = match part.facts {
+                Some(facts) => {
+                    let areas = add_links(&mut doc, &facts).map_err(failed)?;
+                    let places: Vec<_> = areas.iter().map(|areas| place(areas)).collect();
+                    (facts.title, facts.headings, places)
+                }
                 None => Default::default(),
             };
             if object.include_in_outline {
-                let places = marks::take(&mut doc, headings.len()).map_err(failed)?;
                 let headings = headings.into_iter().map(|h| (h.level, h.text));
                 outline.add(title.clone(), headings.zip(places), pages);
             } else {
@@ -715,9 +720,8 @@ impl Converter for PdfConverter {
         }
         let failed = |e| ConvertError::Render(format!("failed to read the PDF again: {e}"));
         let mut doc = Document::load_mem(&pdf_bytes).map_err(failed)?;
-        let mut places = marks::take(&mut doc, heading_count)
-            .map_err(failed)?
-            .into_iter();
+        let areas = marks::take(&mut doc, heading_count).map_err(failed)?;
+        let mut places = areas.iter().map(|areas| place(areas));
         let mut outline = Outline::default();
         let mut first_page = 0;
         for (object, title, headings, pages) in rendered {

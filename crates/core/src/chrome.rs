@@ -229,9 +229,7 @@ pub fn chrome_print_to_pdf(
         Duration::from_millis(opts.js_delay.into()),
     )?;
 
-    let facts = page.evaluate(&page_facts_script(
-        opts.find_headings.then_some(Marks::Links),
-    ))?;
+    let facts = page.evaluate(&page_facts_script(Marks::Links, opts.find_headings))?;
     let facts = PageFacts::read(
         facts.as_str().unwrap_or_default(),
         &opts.scale,

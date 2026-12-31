@@ -211,10 +211,8 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
-    let page_facts = CString::new(page_facts_script(
-        opts.find_headings.then_some(Marks::Squares),
-    ))
-    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let page_facts = CString::new(page_facts_script(Marks::Areas, opts.find_headings))
+        .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let content_rules = content_rules(&opts.files, input)?;
 
