@@ -1538,18 +1538,26 @@ fn links_are_in_the_pdf() {
 
 #[test]
 fn links_with_a_background_are_in_the_pdf() {
-    let link = "<div style='width: 150px; margin-left: 200px'>Text <a href='http://example.com/' \
-                style='background: #0a0; color: #000; border-radius: 5px; padding: 3px'>\
-                a link that goes on in the next line</a></div>";
-    for style in ["", "mix-blend-mode: multiply"] {
-        let body = format!("{link}<p style='{style}'>Text");
-        for backend in backends() {
-            let doc = page_pdf(&backend, &[], &body);
-            let [(place, url)] = &links(&doc, 1)[..] else {
-                panic!("{backend} {style}: {:?}", links(&doc, 1));
-            };
-            assert_eq!(url.as_deref(), Ok("http://example.com/"));
-            assert_near(*place, green_box(&doc, 1));
+    let body = |link: &str, layer: &str| {
+        format!(
+            "<div style='width: 150px; margin-left: 200px'>Text <a href='http://example.com/' \
+             style='background: #0a0; color: #000; padding: 0 3px; {link}'>\
+             a link that goes on in the next line</a></div><p style='{layer}'>Text"
+        )
+    };
+    for backend in backends() {
+        // Chromium cuts round corners out of something larger, which `green_box`
+        // does not know.  They are in the same place.
+        let green = green_box(&page_pdf(&backend, &[], &body("", "")), 1);
+        for link in ["", "border-radius: 5px"] {
+            for layer in ["", "mix-blend-mode: multiply"] {
+                let doc = page_pdf(&backend, &[], &body(link, layer));
+                let [(place, url)] = &links(&doc, 1)[..] else {
+                    panic!("{backend} {link} {layer}: {:?}", links(&doc, 1));
+                };
+                assert_eq!(url.as_deref(), Ok("http://example.com/"));
+                assert_near(*place, green);
+            }
         }
     }
 }
