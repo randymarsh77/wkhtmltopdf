@@ -32,7 +32,7 @@ extern "C" {
 
 /* Gives the width and height of all of the page.  A page that cannot be
  * scrolled sideways is as wide as its view, whatever sticks out of it.
- * The same as PAGE_SIZE_SCRIPT in devtools.rs. */
+ * The same as PAGE_SIZE_SCRIPT in renderer.rs. */
 #define WK_PAGE_SIZE_SCRIPT                                                 \
     "(() => {"                                                              \
     "  const root = document.documentElement;"                              \
@@ -84,6 +84,8 @@ typedef struct {
     /* What the page may not load, as the rules of a content blocker in JSON, or
      * NULL. */
     const char *content_rules;
+    /* A script that returns a string, to evaluate before the page prints. */
+    const char *page_facts;
 } WkPdfOptions;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
@@ -98,6 +100,9 @@ typedef struct {
  *                   bytes.  The caller must free it with wk_free().
  * @param out_len    On success, receives the length of *out_data.
  * @param out_is_wide On success, says whether it is on opts->wide_paper.
+ * @param out_facts  On success, receives what opts->page_facts returned, as a
+ *                   malloc'd string to free with wk_free(), or NULL if it
+ *                   returned none.
  * @param out_unread On success, receives NULL or a malloc'd string to free
  *                   with wk_free(): a line for each URL that may still apply
  *                   its print styles although they were not asked for.
@@ -109,6 +114,7 @@ int wk_render_pdf(const char *url,
                   unsigned char **out_data,
                   size_t *out_len,
                   int *out_is_wide,
+                  char **out_facts,
                   char **out_unread);
 
 /**

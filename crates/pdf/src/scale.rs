@@ -6,10 +6,10 @@ use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
 /// Where a point of an engine's page is on the page asked for.
 #[derive(Clone, Copy)]
-struct Transform {
-    scale: f64,
-    dx: f64,
-    dy: f64,
+pub(crate) struct Transform {
+    pub(crate) scale: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
 }
 
 impl Transform {
@@ -55,7 +55,7 @@ impl Transform {
     }
 
     /// Everything in an object that is a place on a page.
-    fn object(&self, object: &mut Object) {
+    pub(crate) fn object(&self, object: &mut Object) {
         match object {
             Object::Array(array) => {
                 self.destination(array);
@@ -82,7 +82,7 @@ fn real(value: f64) -> Object {
 }
 
 /// A value that a page has or inherits from the page tree.
-fn inherited(doc: &Document, page: ObjectId, key: &[u8]) -> Option<Object> {
+pub(crate) fn inherited(doc: &Document, page: ObjectId, key: &[u8]) -> Option<Object> {
     let mut node = doc.get_dictionary(page).ok()?;
     // Deeper than any real tree, so that a loop in a broken one ends.
     for _ in 0..100 {

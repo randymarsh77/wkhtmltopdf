@@ -590,7 +590,8 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 
 QtPrintedPage render_pdf(const QtPageRequest &request,
                          const QtPrintOptions &options,
-                         rust::Str screen_styles, const FileGuard &files) {
+                         rust::Str screen_styles, rust::Str page_facts,
+                         const FileGuard &files) {
     QtPrintedPage printed;
     printed.is_wide = false;
     printed.pdf = render_on_qt_thread(request.sandbox, [&] {
@@ -599,6 +600,9 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         profile.setUrlRequestInterceptor(&interceptor);
         Page page(&profile, interceptor, request.debug_javascript);
         apply_settings(*page.settings(), request);
+        // The paper is white already.  Headers and footers are printed on
+        // their own, and would cover the page.
+        page.setBackgroundColor(Qt::transparent);
 
         // On screen the page is as wide as it will be on paper.  Without a view
         // its scripts see a width of 0.
@@ -616,6 +620,13 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
                 printed.unread.push_back(url.toStdString());
             }
         }
+
+        printed.facts =
+            page.evaluate(QString::fromUtf8(page_facts.data(),
+                                            static_cast<int>(page_facts.size())),
+                          QWebEngineScript::ApplicationWorld)
+                .toString()
+                .toStdString();
 
         printed.is_wide = options.wide_from > 0 &&
                           content_size(page).width() > options.wide_from;

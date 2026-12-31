@@ -401,6 +401,25 @@ fn margins_are_those_of_the_original_by_default() {
 }
 
 #[test]
+fn headers_and_footers_are_on_every_page() {
+    let body = "<p>One</p><p style=\"break-before:page\">Two</p>";
+    for backend in browsers() {
+        let settings = [
+            ("pageOffset", "5"),
+            ("object.header.left", "[page]/[topage]"),
+        ];
+        let document = pdf_of(&backend, body, &settings);
+        let pages = document.get_pages();
+        assert_eq!(pages.len(), 2, "{backend}");
+        for page in pages.values() {
+            let content = document.get_page_content(*page);
+            let content = String::from_utf8_lossy(&content);
+            assert!(content.contains("/WkStamp0 Do"), "{backend}: {content}");
+        }
+    }
+}
+
+#[test]
 fn settings_without_effect_are_warnings() {
     let mut runs = Vec::new();
     for backend in backends() {

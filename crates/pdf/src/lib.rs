@@ -10,7 +10,10 @@
 //! with the size, orientation, margins, compression, and metadata specified
 //! in the [`PdfGlobal`] settings.
 
+mod bands;
+mod dates;
 mod scale;
+mod stamp;
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +38,8 @@ use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
     PdfObject, PrintResolution, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
 };
+
+use bands::{has_band, wants_section, HtmlBands, Printed};
 
 // ---------------------------------------------------------------------------
 // Public error type
@@ -98,21 +103,33 @@ impl PdfConverter {
 impl PdfConverter {
     /// Print every page with a browser engine, and make one document of them.
     fn convert_with_browser(&self) -> Result<Vec<u8>, ConvertError> {
-        let geometry = page_geometry(&self.global);
+        let pages = self.objects.iter().filter(|o| !o.is_table_of_content);
+        let objects: Vec<&PdfObject> = pages.filter(|o| o.page.is_some()).collect();
+        let bands = objects.iter().map(|object| HtmlBands::open(object));
+        let mut bands = bands.collect::<Result<Vec<_>, _>>()?;
+        let geometry = self.make_room(page_geometry(&self.global), &objects, &mut bands)?;
+
         let mut parts = Vec::new();
-        for object in self.objects.iter().filter(|o| !o.is_table_of_content) {
-            let Some(page) = &object.page else { continue };
-            let page = PageSource::open(page)?;
-            let printed = self
-                .print(page.input(), object, geometry)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
+        for object in &objects {
+            let page = PageSource::open(object.page.as_deref().unwrap_or_default())?;
+            let printed = self.print(page.input(), object, geometry)?;
             self.page_warnings.add(&printed.warnings);
             parts.push(printed);
         }
-        finish_document(parts, &geometry, &self.global)
+        self.finish_document(parts, &geometry, &objects, &mut bands)
     }
 
     fn print(
+        &self,
+        input: &HtmlInput,
+        object: &PdfObject,
+        geometry: PageGeometry,
+    ) -> Result<PrintedPage, ConvertError> {
+        self.print_with_engine(input, object, geometry)
+            .map_err(|e| ConvertError::Render(e.to_string()))
+    }
+
+    fn print_with_engine(
         &self,
         input: &HtmlInput,
         object: &PdfObject,
@@ -153,6 +170,61 @@ impl PdfConverter {
             )),
         }
     }
+
+    /// Make one document of what an engine printed for each object, on the paper
+    /// asked for.
+    fn finish_document(
+        &self,
+        mut parts: Vec<PrintedPage>,
+        geometry: &PageGeometry,
+        objects: &[&PdfObject],
+        bands: &mut [HtmlBands],
+    ) -> Result<Vec<u8>, ConvertError> {
+        if parts.is_empty() {
+            return Err(ConvertError::Render(
+                "no pages to convert: add at least one PdfObject with a page URL".into(),
+            ));
+        }
+        let global = &self.global;
+        let fits = |part: &PrintedPage| (part.scale - 1.0).abs() < 1e-6;
+        let has_metadata =
+            global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
+        let has_bands = |o: &&PdfObject| has_band(&o.header) || has_band(&o.footer);
+        let has_bands = objects.iter().any(has_bands);
+        if parts.len() == 1 && fits(&parts[0]) && !has_metadata && !has_bands {
+            return Ok(parts.remove(0).pdf);
+        }
+
+        let failed = |e| ConvertError::Render(format!("failed to put the PDF together: {e}"));
+        // In whole points, as the original writes them.
+        let points = |mm: f64| (mm * 72.0 / 25.4).round();
+        let size = (
+            points(geometry.page_width_mm),
+            points(geometry.page_height_mm),
+        );
+        let mut documents = Vec::new();
+        let mut printed = Vec::new();
+        for (part, object) in parts.into_iter().zip(objects) {
+            let mut doc = Document::load_mem(&part.pdf).map_err(failed)?;
+            if !fits(&part) {
+                scale::scale_pages(&mut doc, part.scale, size).map_err(failed)?;
+            }
+            printed.push(Printed {
+                object,
+                title: part.facts.map(|facts| facts.title).unwrap_or_default(),
+                pages: doc.page_iter().count(),
+            });
+            documents.push(doc);
+        }
+        let mut doc = merge_documents(documents).map_err(failed)?;
+        if has_bands {
+            self.add_bands(&mut doc, geometry, &printed, bands)?;
+        }
+        set_metadata(&mut doc, global);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).map_err(ConvertError::Io)?;
+        Ok(pdf)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -167,10 +239,14 @@ fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
         RenderBackend::Chrome | RenderBackend::Qt | RenderBackend::Webkit => &[
             "--disable-smart-shrinking",
+            "--footer-*",
+            "--header-*",
             "--margin-*",
             "--orientation",
+            "--page-offset",
             PAPER_SIZE,
             "--print-media-type",
+            "--replace",
             "--zoom",
         ],
         RenderBackend::Printpdf => &[
@@ -197,13 +273,12 @@ impl PdfConverter {
     fn given_options(&self) -> Vec<&'static str> {
         let g = &self.global;
         let defaults = PdfGlobal::default();
-        // The binaries' default.
         let is_default = |margin: &UnitReal| (unit_real_to_mm(margin) - 10.0).abs() < 0.01;
         let margins = [
-            &g.margin.top,
-            &g.margin.right,
-            &g.margin.bottom,
-            &g.margin.left,
+            g.margin.top.as_ref(),
+            Some(&g.margin.right),
+            g.margin.bottom.as_ref(),
+            Some(&g.margin.left),
         ];
         let mut given = given_options([
             ("--cookie-jar", g.load.cookie_jar.is_some()),
@@ -217,7 +292,7 @@ impl PdfConverter {
                 "--lowquality",
                 g.resolution == PrintResolution::ScreenResolution,
             ),
-            ("--margin-*", !margins.into_iter().all(is_default)),
+            ("--margin-*", !margins.into_iter().flatten().all(is_default)),
             ("--no-collate", !g.collate && g.copies > 1),
             ("--no-pdf-compression", !g.use_compression),
             ("--no-resolve-relative-links", !g.resolve_relative_links),
@@ -243,13 +318,6 @@ impl PdfConverter {
             ),
         ]);
 
-        let has_band = |band: &HeaderFooter| {
-            band.left.is_some()
-                || band.center.is_some()
-                || band.right.is_some()
-                || band.html_url.is_some()
-                || band.line
-        };
         for o in &self.objects {
             if o.is_table_of_content {
                 given.push("--toc");
@@ -264,50 +332,14 @@ impl PdfConverter {
                 ("--footer-*", has_band(&o.footer)),
                 ("--header-*", has_band(&o.header)),
                 ("--replace", !o.replacements.is_empty()),
+                (
+                    "[section], [subsection]",
+                    wants_section(&o.header) || wants_section(&o.footer),
+                ),
             ]));
         }
         given
     }
-}
-
-/// Make one document of what an engine printed, on the paper asked for.
-fn finish_document(
-    mut parts: Vec<PrintedPage>,
-    geometry: &PageGeometry,
-    global: &PdfGlobal,
-) -> Result<Vec<u8>, ConvertError> {
-    if parts.is_empty() {
-        return Err(ConvertError::Render(
-            "no pages to convert: add at least one PdfObject with a page URL".into(),
-        ));
-    }
-    let fits = |part: &PrintedPage| (part.scale - 1.0).abs() < 1e-6;
-    let has_metadata =
-        global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
-    if parts.len() == 1 && fits(&parts[0]) && !has_metadata {
-        return Ok(parts.remove(0).pdf);
-    }
-
-    let failed = |e| ConvertError::Render(format!("failed to put the PDF together: {e}"));
-    // In whole points, as the original writes them.
-    let points = |mm: f64| (mm * 72.0 / 25.4).round();
-    let size = (
-        points(geometry.page_width_mm),
-        points(geometry.page_height_mm),
-    );
-    let mut documents = Vec::new();
-    for part in parts {
-        let mut doc = Document::load_mem(&part.pdf).map_err(failed)?;
-        if !fits(&part) {
-            scale::scale_pages(&mut doc, part.scale, size).map_err(failed)?;
-        }
-        documents.push(doc);
-    }
-    let mut doc = merge_documents(documents).map_err(failed)?;
-    set_metadata(&mut doc, global);
-    let mut pdf = Vec::new();
-    doc.save_to(&mut pdf).map_err(ConvertError::Io)?;
-    Ok(pdf)
 }
 
 /// Write the title, author and subject that were given into a document.
@@ -462,9 +494,9 @@ impl Converter for PdfConverter {
         let opts = GeneratePdfOptions {
             page_width: Some(page_w),
             page_height: Some(page_h),
-            margin_top: Some(unit_real_to_mm(&self.global.margin.top)),
+            margin_top: Some(margin_mm(&self.global.margin.top)),
             margin_right: Some(unit_real_to_mm(&self.global.margin.right)),
-            margin_bottom: Some(unit_real_to_mm(&self.global.margin.bottom)),
+            margin_bottom: Some(margin_mm(&self.global.margin.bottom)),
             margin_left: Some(unit_real_to_mm(&self.global.margin.left)),
             ..Default::default()
         };
@@ -745,9 +777,9 @@ fn page_geometry(global: &PdfGlobal) -> PageGeometry {
     PageGeometry {
         page_width_mm: page_width.into(),
         page_height_mm: page_height.into(),
-        margin_top_mm: unit_real_to_mm(&margin.top).into(),
+        margin_top_mm: margin_mm(&margin.top).into(),
         margin_right_mm: unit_real_to_mm(&margin.right).into(),
-        margin_bottom_mm: unit_real_to_mm(&margin.bottom).into(),
+        margin_bottom_mm: margin_mm(&margin.bottom).into(),
         margin_left_mm: unit_real_to_mm(&margin.left).into(),
     }
 }
@@ -806,6 +838,11 @@ fn named_page_size_mm(global: &PdfGlobal) -> (f32, f32) {
         // Custom without explicit dimensions defaults to A4.
         PageSize::Custom => (210.0, 297.0),
     }
+}
+
+/// A margin in millimetres, or that of the original if none is given.
+fn margin_mm(margin: &Option<UnitReal>) -> f32 {
+    margin.as_ref().map_or(10.0, unit_real_to_mm)
 }
 
 /// Convert a [`UnitReal`] length to millimetres.

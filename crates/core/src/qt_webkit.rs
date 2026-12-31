@@ -76,6 +76,8 @@ mod ffi {
         pdf: Vec<u8>,
         /// Whether it is on `wide_paper`.
         is_wide: bool,
+        /// What `page_facts` returned.
+        facts: String,
         /// The URLs of what may still apply its print styles.
         unread: Vec<String>,
     }
@@ -91,10 +93,12 @@ mod ffi {
 
         /// `screen_styles` is the script that makes the page print with its
         /// screen styles, or empty to print it with its print styles.
+        /// `page_facts` is a script that is evaluated before the page prints.
         fn render_pdf(
             request: &QtPageRequest,
             options: &QtPrintOptions,
             screen_styles: &str,
+            page_facts: &str,
             files: &FileGuard,
         ) -> Result<QtPrintedPage>;
     }

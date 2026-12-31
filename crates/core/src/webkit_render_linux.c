@@ -233,11 +233,13 @@ static int add_content_rules(WebKitUserContentManager *content, GMainLoop *loop,
 }
 
 /* The view gets its size from an off-screen window.
+ * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
  * resources gets the WebKitWebResources of the page by URL, or is NULL. */
 static int load_page(const char *url, int width, int height, int js_delay_ms,
-                     int enable_javascript, const char *css,
+                     int enable_javascript, gboolean is_transparent,
+                     const char *css,
                      const char *content_rules,
                      GHashTable *resources,
                      WebKitWebView **out_wv,
@@ -270,6 +272,11 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     if (resources) {
         g_signal_connect(wv, "resource-load-started",
                          G_CALLBACK(on_resource_load_started), resources);
+    }
+
+    if (is_transparent) {
+        const GdkRGBA nothing = { 0, 0, 0, 0 };
+        webkit_web_view_set_background_color(wv, &nothing);
     }
 
     GtkWidget *window = gtk_offscreen_window_new();
@@ -405,11 +412,6 @@ static char *load_style_sheet(GMainLoop *loop, GHashTable *resources,
 static char *use_screen_styles(WebKitWebView *wv, GMainLoop *loop,
                                GHashTable *resources, const char *script) {
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
-    /* Where scripts are disabled ours do not run either. */
-    WebKitSettings *settings = webkit_web_view_get_settings(wv);
-    gboolean enable_javascript = webkit_settings_get_enable_javascript(settings);
-    webkit_settings_set_enable_javascript(settings, TRUE);
-
     char *unread = NULL;
     g_free(evaluate(wv, loop, script));
     char *call = g_strdup("screenStyles()");
@@ -429,10 +431,21 @@ static char *use_screen_styles(WebKitWebView *wv, GMainLoop *loop,
         }
         g_free(answer);
     }
-    webkit_settings_set_enable_javascript(settings, enable_javascript);
     return unread;
 #else
     return strdup(webkit_web_view_get_uri(wv));
+#endif
+}
+
+/* What a script of ours returns, to be freed with free(), or NULL. */
+static char *read_facts(WebKitWebView *wv, GMainLoop *loop, const char *script) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    char *answer = evaluate(wv, loop, script);
+    char *facts  = answer ? strdup(answer) : NULL;
+    g_free(answer);
+    return facts;
+#else
+    return NULL;
 #endif
 }
 
@@ -586,9 +599,10 @@ static gboolean print_timeout(gpointer data) {
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_unread) {
+                  int *out_is_wide, char **out_facts, char **out_unread) {
     wk_err_buf[0] = '\0';
     *out_is_wide = 0;
+    *out_facts = NULL;
     *out_unread = NULL;
 
     WebKitWebView *wv   = NULL;
@@ -599,11 +613,22 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
      * media queries look at that, the latter also when it prints. */
     int rc = load_page(url, opts->view_width, opts->view_height,
                        opts->js_delay_ms, opts->enable_javascript,
-                       opts->paper.css, opts->content_rules, resources,
+                       /* The paper is white already.  Headers and footers are
+                        * printed on their own, and would cover the page. */
+                       TRUE, opts->paper.css, opts->content_rules, resources,
                        &wv, &loop);
     char *unread = NULL;
-    if (rc == WK_OK && !opts->print_media_type) {
-        unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
+    char *facts  = NULL;
+    if (rc == WK_OK) {
+        /* Where scripts are disabled ours do not run either. */
+        WebKitSettings *settings = webkit_web_view_get_settings(wv);
+        webkit_settings_set_enable_javascript(settings, TRUE);
+        if (!opts->print_media_type) {
+            unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
+        }
+        facts = read_facts(wv, loop, opts->page_facts);
+        webkit_settings_set_enable_javascript(settings,
+                                              opts->enable_javascript != 0);
     }
     if (wv) g_signal_handlers_disconnect_by_data(wv, resources);
     g_hash_table_unref(resources);
@@ -615,6 +640,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         int page_width, page_height;
         rc = page_size(wv, loop, &page_width, &page_height);
         if (rc != WK_OK) {
+            free(facts);
             free(unread);
             close_page(wv, loop);
             return rc;
@@ -633,6 +659,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     int fd = mkstemp(tmp_path);
     if (fd < 0) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "mkstemp failed");
+        free(facts);
         free(unread);
         close_page(wv, loop);
         return WK_ERR_IO;
@@ -725,8 +752,10 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     close_page(wv, loop);
 
     if (result == WK_OK) {
+        *out_facts  = facts;
         *out_unread = unread;
     } else {
+        free(facts);
         free(unread);
     }
     return result;
@@ -829,7 +858,7 @@ int wk_render_png(const char *url,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, js_delay_ms, enable_javascript,
-                       WK_HIDE_SCROLL_BARS, content_rules, NULL, &wv, &loop);
+                       FALSE, WK_HIDE_SCROLL_BARS, content_rules, NULL, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,

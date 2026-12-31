@@ -103,6 +103,12 @@ impl PrintScale {
         (pixels(width), pixels(height))
     }
 
+    /// Points that a CSS pixel has on paper, for a page of this width in CSS
+    /// pixels.
+    pub(crate) fn points_per_pixel(&self, geometry: &PageGeometry, width: f64) -> f64 {
+        (geometry.content_points().0 / width).clamp(self.smallest, self.largest)
+    }
+
     /// How to make an engine print in this scale.
     pub(crate) fn paper(&self, geometry: &PageGeometry, engine: EngineScale) -> PaperScale {
         let normal = self.largest / engine.largest;
@@ -165,6 +171,8 @@ mod tests {
             for (width, expected) in smart {
                 let actual = points(PrintScale::default(), engine, width);
                 assert!((actual - expected).abs() < 0.002, "{width}: {actual}");
+                let said = PrintScale::default().points_per_pixel(&A4, width);
+                assert!((said - actual).abs() < 0.001, "{width}: {said}");
                 let actual = points(scale(1.0, false), engine, width);
                 assert!((actual - 0.75).abs() < 1e-9, "{width}: {actual}");
                 let zoomed = points(scale(2.0, true), engine, width / 2.0);

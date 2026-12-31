@@ -30,6 +30,8 @@ pub enum HtmlInput {
     Url(String),
     /// A path to a local HTML file.
     File(PathBuf),
+    /// The same, and what comes after the `?` in its URL.
+    FileWithQuery(PathBuf, String),
 }
 
 /// The characters of a file path that mean something else in a URL, or that all
@@ -64,6 +66,35 @@ impl HtmlInput {
         match self {
             HtmlInput::Url(url) => url.clone(),
             HtmlInput::File(path) => path_url(path, NOT_IN_ANY_PATH),
+            HtmlInput::FileWithQuery(path, query) => {
+                format!("{}?{query}", path_url(path, NOT_IN_ANY_PATH))
+            }
+        }
+    }
+
+    /// The same page with something more in the query of its URL.
+    pub fn with_query(&self, query: &str) -> Self {
+        match self {
+            HtmlInput::Url(url) => {
+                let (page, fragment) = match url.find('#') {
+                    Some(start) => url.split_at(start),
+                    None => (url.as_str(), ""),
+                };
+                let separator = if page.contains('?') { '&' } else { '?' };
+                HtmlInput::Url(format!("{page}{separator}{query}{fragment}"))
+            }
+            HtmlInput::File(path) => HtmlInput::FileWithQuery(path.clone(), query.into()),
+            HtmlInput::FileWithQuery(path, first) => {
+                HtmlInput::FileWithQuery(path.clone(), format!("{first}&{query}"))
+            }
+        }
+    }
+
+    /// The path of a local file.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            HtmlInput::Url(_) => None,
+            HtmlInput::File(path) | HtmlInput::FileWithQuery(path, _) => Some(path),
         }
     }
 }
@@ -103,8 +134,42 @@ pub struct PrintedPage {
     /// What the document has to be scaled by to fit the paper that was asked
     /// for: see [`crate::scale`].
     pub scale: f64,
+    /// `None` if the engine did not say.
+    pub facts: Option<PageFacts>,
     /// What the engine could not do as it was asked to, for the user.
     pub warnings: Vec<String>,
+}
+
+/// What a page says about itself when it is printed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageFacts {
+    /// Empty if it has none.
+    pub title: String,
+    /// Where its body ends on paper, in millimetres from its top.  On one page,
+    /// that is how high it is.
+    pub body_end_mm: f64,
+}
+
+/// Gives what [`PageFacts::read`] takes.
+pub(crate) fn page_facts_script() -> String {
+    format!(
+        "JSON.stringify([...{PAGE_SIZE_SCRIPT}, scrollY + \
+         (document.body || document.documentElement).getBoundingClientRect().bottom, \
+         document.title])"
+    )
+}
+
+impl PageFacts {
+    /// `answer` is that of [`page_facts_script`] before the page was printed.
+    pub(crate) fn read(answer: &str, scale: &PrintScale, geometry: &PageGeometry) -> Option<Self> {
+        let (width, _, body_end, title): (f64, f64, f64, String) =
+            serde_json::from_str(answer).ok()?;
+        let points = body_end * scale.points_per_pixel(geometry, width);
+        Some(Self {
+            title,
+            body_end_mm: points * 25.4 / 72.0,
+        })
+    }
 }
 
 impl PrintedPage {
@@ -113,6 +178,7 @@ impl PrintedPage {
     pub(crate) fn new<'a>(
         pdf: Vec<u8>,
         scale: f64,
+        facts: Option<PageFacts>,
         unread: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let warnings = unread
@@ -122,6 +188,7 @@ impl PrintedPage {
         Self {
             pdf,
             scale,
+            facts,
             warnings,
         }
     }
@@ -131,6 +198,19 @@ impl PrintedPage {
         self
     }
 }
+
+/// Gives the width and height of all of the page.  A page that cannot be
+/// scrolled sideways is as wide as its view, whatever sticks out of it.
+/// The same as `WK_PAGE_SIZE_SCRIPT` in webkit_render.h.
+pub(crate) const PAGE_SIZE_SCRIPT: &str = "(() => {
+    const root = document.documentElement;
+    const page = document.scrollingElement || root;
+    const styles = [root, document.body].filter(Boolean)
+        .map(element => getComputedStyle(element).overflowX);
+    const overflow = styles.find(value => value !== 'visible');
+    const isFixed = overflow === 'hidden' || overflow === 'clip';
+    return [isFixed ? page.clientWidth : page.scrollWidth, page.scrollHeight];
+})()";
 
 /// Makes a page print with its screen styles in engines that have no setting
 /// for it.
@@ -422,17 +502,22 @@ impl HeadlessRenderer {
                 SCREEN_STYLES_SCRIPT
             };
             let guard = self.files.guard(input);
-            crate::qt_webkit::render_pdf(&self.request(input), &options, screen_styles, &guard)
-                .map(|printed| {
-                    let scale = if printed.is_wide {
-                        wide_scale
-                    } else {
-                        scale.normal
-                    };
-                    let unread = printed.unread.iter().map(String::as_str);
-                    PrintedPage::new(printed.pdf, scale, unread).with_warnings(guard.warnings())
-                })
-                .map_err(|e| RenderError::RenderFailed(e.to_string()))
+            let printed = crate::qt_webkit::render_pdf(
+                &self.request(input),
+                &options,
+                screen_styles,
+                &page_facts_script(),
+                &guard,
+            )
+            .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+            let scale = if printed.is_wide {
+                wide_scale
+            } else {
+                scale.normal
+            };
+            let facts = PageFacts::read(&printed.facts, &self.scale, geometry);
+            let unread = printed.unread.iter().map(String::as_str);
+            Ok(PrintedPage::new(printed.pdf, scale, facts, unread).with_warnings(guard.warnings()))
         }
 
         #[cfg(not(feature = "qt-webkit"))]
@@ -530,6 +615,40 @@ mod tests {
             "file:///tmp/100%25%20%231%3F%5Ba%5D.html"
         );
     }
+
+    #[test]
+    fn a_query_goes_before_the_fragment() {
+        let url = |url: &str| {
+            HtmlInput::Url(url.into())
+                .with_query("page=1")
+                .to_url_string()
+        };
+        assert_eq!(url("http://a/b"), "http://a/b?page=1");
+        assert_eq!(url("http://a/b?c=d#e?f"), "http://a/b?c=d&page=1#e?f");
+        let file = HtmlInput::File(PathBuf::from("/tmp/a?.html"));
+        let url = file.with_query("page=1").with_query("b=2").to_url_string();
+        assert!(url.ends_with("/tmp/a%3F.html?page=1&b=2"), "{url}");
+    }
+
+    #[test]
+    fn what_a_page_says_is_read() {
+        let read = |answer| PageFacts::read(answer, &PrintScale::default(), &A4);
+        let facts = read(r#"[1000, 50, 100.5, "A \"title\""]"#).expect("facts");
+        assert_eq!(facts.title, "A \"title\"");
+        // The page is wider than the paper: see the tests of `scale`.
+        let height = 100.5 * 0.53775 * 25.4 / 72.0;
+        assert!((facts.body_end_mm - height).abs() < 0.05, "{facts:?}");
+        assert_eq!(read(""), None);
+    }
+
+    const A4: PageGeometry = PageGeometry {
+        page_width_mm: 210.0,
+        page_height_mm: 297.0,
+        margin_top_mm: 10.0,
+        margin_right_mm: 10.0,
+        margin_bottom_mm: 10.0,
+        margin_left_mm: 10.0,
+    };
 
     #[test]
     #[cfg(windows)]

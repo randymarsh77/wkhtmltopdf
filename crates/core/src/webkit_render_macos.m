@@ -247,6 +247,19 @@ static int content_size(WKWebView *webView, int *width, int *height) {
     return WK_OK;
 }
 
+/* Evaluate a script that returns a string.  Gives nil if it does not. */
+static NSString *evaluate(WKWebView *webView, NSString *script) {
+    __block BOOL done = NO;
+    __block NSString *answer = nil;
+    [webView evaluateJavaScript:script
+              completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSString.class]) answer = result;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    return answer;
+}
+
 /* ── Print delegate ──────────────────────────────────────────────────────── */
 
 @interface WKPrintDelegate : NSObject
@@ -279,10 +292,11 @@ static int content_size(WKWebView *webView, int *width, int *height) {
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_unread) {
+                  int *out_is_wide, char **out_facts, char **out_unread) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
         *out_is_wide = 0;
+        *out_facts = NULL;
         *out_unread = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
@@ -318,6 +332,9 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         if (@available(macOS 11.0, *)) {
             webView.mediaType = opts->print_media_type ? @"print" : @"screen";
         }
+        /* The paper is white already.  Headers and footers are printed on their
+         * own, and would cover the page.  There is no public name for this. */
+        [webView setValue:@NO forKey:@"drawsBackground"];
 
         /* Hidden window so the compositing layer is active. */
         NSWindow *window = [[NSWindow alloc]
@@ -333,6 +350,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
         int rc = load_url(webView, delegate, url, opts->js_delay_ms);
         if (rc != WK_OK) return rc;
+
+        NSString *facts = evaluate(webView, @(opts->page_facts));
 
         /* ── Paper ───────────────────────────────────────────────────── */
         const WkPaper *paper = &opts->paper;
@@ -423,6 +442,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
             return WK_ERR_IO;
         }
         memcpy(*out_data, pdfData.bytes, *out_len);
+        *out_facts = facts ? strdup(facts.UTF8String) : NULL;
 
         return WK_OK;
     }

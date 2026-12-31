@@ -72,7 +72,7 @@ pub struct Cli {
     #[arg(long, short = 'l')]
     pub lowquality: bool,
 
-    /// Set the bottom page margin [default: 10mm].
+    /// Set the bottom page margin [default: 10mm, or room for --footer-html].
     #[arg(long, short = 'B', value_name = "unitreal")]
     pub margin_bottom: Option<UnitReal>,
 
@@ -84,7 +84,7 @@ pub struct Cli {
     #[arg(long, short = 'R', value_name = "unitreal")]
     pub margin_right: Option<UnitReal>,
 
-    /// Set the top page margin [default: 10mm].
+    /// Set the top page margin [default: 10mm, or room for --header-html].
     #[arg(long, short = 'T', value_name = "unitreal")]
     pub margin_top: Option<UnitReal>,
 
@@ -689,10 +689,10 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     }
 
     // Margins
+    g.margin.top = cli.margin_top.clone();
+    g.margin.bottom = cli.margin_bottom.clone();
     for (side, given) in [
-        (&mut g.margin.top, &cli.margin_top),
         (&mut g.margin.right, &cli.margin_right),
-        (&mut g.margin.bottom, &cli.margin_bottom),
         (&mut g.margin.left, &cli.margin_left),
     ] {
         if let Some(given) = given {
@@ -1669,9 +1669,8 @@ mod tests {
             "out.pdf",
         ]);
         let g = build_global(&cli);
-        assert!((g.margin.top.value - 20.0).abs() < f64::EPSILON);
-        assert!(matches!(g.margin.top.unit, Unit::Millimeter));
-        assert!((g.margin.bottom.value - 15.0).abs() < f64::EPSILON);
+        assert_eq!(g.margin.top.expect("given").to_string(), "20mm");
+        assert_eq!(g.margin.bottom.expect("given").to_string(), "15mm");
         assert!((g.margin.left.value - 1.0).abs() < f64::EPSILON);
         assert!(matches!(g.margin.left.unit, Unit::Inch));
         assert!((g.margin.right.value - 72.0).abs() < f64::EPSILON);

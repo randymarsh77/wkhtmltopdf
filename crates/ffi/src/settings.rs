@@ -631,6 +631,6 @@ mod tests {
         assert_eq!(settings.dpi, Some(300));
         assert!(settings.set("dpi", "96"));
         assert_eq!(settings.dpi, None);
-        assert_eq!(settings.get("margin.top").as_deref(), Some("10mm"));
+        assert_eq!(settings.get("margin.left").as_deref(), Some("10mm"));
     }
 }

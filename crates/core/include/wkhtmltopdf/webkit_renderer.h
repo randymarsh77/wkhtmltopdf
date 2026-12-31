@@ -30,11 +30,13 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 ///
 /// @param screen_styles  the script screen_styles.js, or empty to use the
 ///                       page's print styles.
+/// @param page_facts     a script to evaluate before the page prints.
 /// @param files          says which local files the page may load.
 /// @throws std::runtime_error  when Qt WebEngine cannot be started, the page
 ///                             fails to load or cannot be printed.
 QtPrintedPage render_pdf(const QtPageRequest &request,
                          const QtPrintOptions &options,
-                         rust::Str screen_styles, const FileGuard &files);
+                         rust::Str screen_styles, rust::Str page_facts,
+                         const FileGuard &files);
 
 } // namespace wkhtmltopdf
