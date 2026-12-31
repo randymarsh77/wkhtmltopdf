@@ -24,6 +24,13 @@
 //!
 //! The image conversion workflow is analogous using `wkhtmltoimage_*` symbols.
 //!
+//! # Settings
+//!
+//! They have the names of the original, such as `size.pageSize`,
+//! `documentTitle` or `load.cookies[0]`.  Setting one returns 0 if there is no
+//! such setting or if it does not take the value.  A setting that the engine
+//! does not follow is reported through the warning callback.
+//!
 //! # The rendering engine
 //!
 //! The global setting `backend` chooses the engine, as `--backend` does for the
@@ -35,6 +42,7 @@
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)]
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uchar};
 use std::ptr;
@@ -43,10 +51,11 @@ use wkhtmltopdf_core::io::{temporary_page, write_document};
 use wkhtmltopdf_core::{ConvertError, Converter};
 use wkhtmltopdf_image::ImageConverter;
 use wkhtmltopdf_pdf::PdfConverter;
-use wkhtmltopdf_settings::{
-    ColorMode, ImageGlobal, LoadErrorHandling, Orientation, PageSize, PdfGlobal, PdfObject,
-    RenderBackend, Unit, UnitReal,
-};
+use wkhtmltopdf_settings::{ImageGlobal, LogLevel, PdfGlobal, PdfObject, RenderBackend};
+
+mod settings;
+
+use settings::Setting;
 
 // ---------------------------------------------------------------------------
 // Library version
@@ -131,13 +140,13 @@ pub struct wkhtmltoimage_converter {
 // Helper: safe CStr → &str conversion
 // ---------------------------------------------------------------------------
 
-/// Convert a raw C string pointer to a Rust `&str`, returning `""` on null or
-/// invalid UTF-8.
-unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> &'a str {
+/// The text of a C string, `""` for null.  As in the original, what is not
+/// UTF-8 is replaced.
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Cow<'a, str> {
     if ptr.is_null() {
-        return "";
+        return "".into();
     }
-    CStr::from_ptr(ptr).to_str().unwrap_or("")
+    CStr::from_ptr(ptr).to_string_lossy()
 }
 
 /// Copy `value` into the caller-provided buffer `out` (length `vs`).
@@ -158,21 +167,65 @@ unsafe fn write_setting_str(value: &str, out: *mut c_char, vs: c_int) -> c_int {
 }
 
 // ---------------------------------------------------------------------------
-// The rendering engine
+// Settings by name
 // ---------------------------------------------------------------------------
 
 /// The global setting that chooses the engine, as `--backend` does for the
 /// binaries.  The original has one engine and no such setting.
 const BACKEND: &str = "backend";
 
-/// Returns 1 if there is a backend of that name, 0 otherwise.
-fn set_backend(backend: &mut RenderBackend, name: &str) -> c_int {
-    match RenderBackend::from_name(name) {
+/// Returns 1 if there is such a setting and it takes the value, 0 otherwise.
+unsafe fn set_global(
+    settings: &mut impl Setting,
+    backend: &mut RenderBackend,
+    name: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    let (name, value) = (cstr_to_str(name), cstr_to_str(value));
+    if name != BACKEND {
+        return settings.set(&name, &value).into();
+    }
+    match RenderBackend::from_name(&value) {
         Some(named) => {
             *backend = named;
             1
         }
         None => 0,
+    }
+}
+
+/// Returns 1 if there is such a setting and its value fits, 0 otherwise.
+unsafe fn get_global(
+    settings: &impl Setting,
+    backend: RenderBackend,
+    name: *const c_char,
+    value: *mut c_char,
+    vs: c_int,
+) -> c_int {
+    let name = cstr_to_str(name);
+    if name == BACKEND {
+        return write_setting_str(backend.name(), value, vs);
+    }
+    write_setting(settings, &name, value, vs)
+}
+
+unsafe fn write_setting(
+    settings: &impl Setting,
+    name: &str,
+    value: *mut c_char,
+    vs: c_int,
+) -> c_int {
+    match settings.get(name) {
+        Some(text) => write_setting_str(&text, value, vs),
+        None => 0,
+    }
+}
+
+/// The original also takes `web.printMediaType` for this one.
+fn object_setting_name(name: &str) -> &str {
+    match name {
+        "web.printMediaType" => "load.printMediaType",
+        name => name,
     }
 }
 
@@ -217,684 +270,6 @@ fn convert_to(
 }
 
 // ---------------------------------------------------------------------------
-// PDF global settings helpers
-// ---------------------------------------------------------------------------
-
-fn pdf_global_set(gs: &mut PdfGlobal, name: &str, value: &str) -> bool {
-    match name {
-        "out" => {
-            gs.output = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "dpi" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.dpi = Some(v);
-            }
-        }
-        "imageDPI" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.image_dpi = v;
-            }
-        }
-        "imageQuality" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.image_quality = v;
-            }
-        }
-        "useCompression" => {
-            gs.use_compression = !matches!(value, "false" | "0");
-        }
-        "pageOffset" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.page_offset = v;
-            }
-        }
-        "copies" => {
-            if let Ok(v) = value.parse::<u32>() {
-                gs.copies = v;
-            }
-        }
-        "collate" => {
-            gs.collate = !matches!(value, "false" | "0");
-        }
-        "outline" => {
-            gs.outline = !matches!(value, "false" | "0");
-        }
-        "outlineDepth" => {
-            if let Ok(v) = value.parse::<u32>() {
-                gs.outline_depth = v;
-            }
-        }
-        "dumpOutline" => {
-            gs.dump_outline = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "title" => {
-            gs.document_title = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "author" => {
-            gs.author = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "subject" => {
-            gs.subject = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "colorMode" => {
-            gs.color_mode = match value {
-                "Grayscale" | "grayscale" => ColorMode::Grayscale,
-                _ => ColorMode::Color,
-            };
-        }
-        "orientation" => {
-            gs.orientation = match value {
-                "Landscape" | "landscape" => Orientation::Landscape,
-                _ => Orientation::Portrait,
-            };
-        }
-        "size.pageSize" => {
-            gs.size.page_size = parse_page_size(value);
-        }
-        "size.width" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.size.width = Some(ur);
-            }
-        }
-        "size.height" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.size.height = Some(ur);
-            }
-        }
-        "margin.top" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.margin.top = ur;
-            }
-        }
-        "margin.right" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.margin.right = ur;
-            }
-        }
-        "margin.bottom" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.margin.bottom = ur;
-            }
-        }
-        "margin.left" => {
-            if let Some(ur) = parse_unit_real(value) {
-                gs.margin.left = ur;
-            }
-        }
-        "viewportSize" => {
-            gs.viewport_size = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn pdf_global_get(gs: &PdfGlobal, name: &str) -> Option<String> {
-    match name {
-        "out" => Some(gs.output.clone().unwrap_or_default()),
-        "dpi" => Some(gs.dpi.map(|v| v.to_string()).unwrap_or_default()),
-        "imageDPI" => Some(gs.image_dpi.to_string()),
-        "imageQuality" => Some(gs.image_quality.to_string()),
-        "useCompression" => Some(bool_str(gs.use_compression)),
-        "pageOffset" => Some(gs.page_offset.to_string()),
-        "copies" => Some(gs.copies.to_string()),
-        "collate" => Some(bool_str(gs.collate)),
-        "outline" => Some(bool_str(gs.outline)),
-        "outlineDepth" => Some(gs.outline_depth.to_string()),
-        "dumpOutline" => Some(gs.dump_outline.clone().unwrap_or_default()),
-        "title" => Some(gs.document_title.clone().unwrap_or_default()),
-        "author" => Some(gs.author.clone().unwrap_or_default()),
-        "subject" => Some(gs.subject.clone().unwrap_or_default()),
-        "colorMode" => Some(
-            match gs.color_mode {
-                ColorMode::Grayscale => "Grayscale",
-                ColorMode::Color => "Color",
-            }
-            .to_owned(),
-        ),
-        "orientation" => Some(
-            match gs.orientation {
-                Orientation::Landscape => "Landscape",
-                Orientation::Portrait => "Portrait",
-            }
-            .to_owned(),
-        ),
-        "size.pageSize" => Some(format!("{:?}", gs.size.page_size)),
-        "size.width" => Some(
-            gs.size
-                .width
-                .as_ref()
-                .map(unit_real_to_str)
-                .unwrap_or_default(),
-        ),
-        "size.height" => Some(
-            gs.size
-                .height
-                .as_ref()
-                .map(unit_real_to_str)
-                .unwrap_or_default(),
-        ),
-        "margin.top" => Some(unit_real_to_str(&gs.margin.top)),
-        "margin.right" => Some(unit_real_to_str(&gs.margin.right)),
-        "margin.bottom" => Some(unit_real_to_str(&gs.margin.bottom)),
-        "margin.left" => Some(unit_real_to_str(&gs.margin.left)),
-        "viewportSize" => Some(gs.viewport_size.clone().unwrap_or_default()),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PDF object settings helpers
-// ---------------------------------------------------------------------------
-
-fn pdf_object_set(obj: &mut PdfObject, name: &str, value: &str) -> bool {
-    match name {
-        "page" => {
-            obj.page = if value.is_empty() {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "useExternalLinks" => {
-            obj.use_external_links = !matches!(value, "false" | "0");
-        }
-        "useLocalLinks" => {
-            obj.use_local_links = !matches!(value, "false" | "0");
-        }
-        "produceForms" => {
-            obj.produce_forms = !matches!(value, "false" | "0");
-        }
-        "includeInOutline" => {
-            obj.include_in_outline = !matches!(value, "false" | "0");
-        }
-        "pagesCount" => {
-            obj.pages_count = !matches!(value, "false" | "0");
-        }
-        "toc.useDottedLines" => {
-            obj.toc.use_dotted_lines = !matches!(value, "false" | "0");
-        }
-        "toc.captionText" => {
-            obj.toc.caption_text = value.to_owned();
-        }
-        "toc.forwardLinks" => {
-            obj.toc.forward_links = !matches!(value, "false" | "0");
-        }
-        "toc.backLinks" => {
-            obj.toc.back_links = !matches!(value, "false" | "0");
-        }
-        "toc.indentation" => {
-            obj.toc.indentation = value.to_owned();
-        }
-        "toc.fontScale" => {
-            if let Ok(v) = value.parse::<f32>() {
-                obj.toc.font_scale = v;
-            }
-        }
-        "toc.depth" => {
-            if let Ok(v) = value.parse::<u32>() {
-                obj.toc.depth = v;
-            }
-        }
-        "header.fontSize" => {
-            if let Ok(v) = value.parse::<i32>() {
-                obj.header.font_size = v;
-            }
-        }
-        "header.fontName" => {
-            obj.header.font_name = value.to_owned();
-        }
-        "header.left" => {
-            obj.header.left = opt_str(value);
-        }
-        "header.center" => {
-            obj.header.center = opt_str(value);
-        }
-        "header.right" => {
-            obj.header.right = opt_str(value);
-        }
-        "header.line" => {
-            obj.header.line = !matches!(value, "false" | "0");
-        }
-        "header.htmlUrl" => {
-            obj.header.html_url = opt_str(value);
-        }
-        "header.spacing" => {
-            if let Ok(v) = value.parse::<f32>() {
-                obj.header.spacing = v;
-            }
-        }
-        "footer.fontSize" => {
-            if let Ok(v) = value.parse::<i32>() {
-                obj.footer.font_size = v;
-            }
-        }
-        "footer.fontName" => {
-            obj.footer.font_name = value.to_owned();
-        }
-        "footer.left" => {
-            obj.footer.left = opt_str(value);
-        }
-        "footer.center" => {
-            obj.footer.center = opt_str(value);
-        }
-        "footer.right" => {
-            obj.footer.right = opt_str(value);
-        }
-        "footer.line" => {
-            obj.footer.line = !matches!(value, "false" | "0");
-        }
-        "footer.htmlUrl" => {
-            obj.footer.html_url = opt_str(value);
-        }
-        "footer.spacing" => {
-            if let Ok(v) = value.parse::<f32>() {
-                obj.footer.spacing = v;
-            }
-        }
-        "web.background" => {
-            obj.web.background = !matches!(value, "false" | "0");
-        }
-        "web.loadImages" => {
-            obj.web.load_images = !matches!(value, "false" | "0");
-        }
-        "web.enableJavascript" | "web.enableJavaScript" => {
-            obj.web.enable_javascript = !matches!(value, "false" | "0");
-        }
-        "web.enableIntelligentShrinking" => {
-            obj.web.enable_intelligent_shrinking = !matches!(value, "false" | "0");
-        }
-        "web.minimumFontSize" => {
-            if let Ok(v) = value.parse::<i32>() {
-                obj.web.minimum_font_size = Some(v);
-            } else if value.is_empty() {
-                obj.web.minimum_font_size = None;
-            }
-        }
-        "web.defaultEncoding" => {
-            obj.web.default_encoding = opt_str(value);
-        }
-        "web.userStyleSheet" => {
-            obj.web.user_style_sheet = opt_str(value);
-        }
-        "web.enablePlugins" => {
-            obj.web.enable_plugins = !matches!(value, "false" | "0");
-        }
-        "load.username" => {
-            obj.load.username = opt_str(value);
-        }
-        "load.password" => {
-            obj.load.password = opt_str(value);
-        }
-        "load.jsDelay" => {
-            if let Ok(v) = value.parse::<u32>() {
-                obj.load.js_delay = v;
-            }
-        }
-        "load.zoomFactor" => {
-            if let Ok(v) = value.parse::<f64>() {
-                obj.load.zoom = v;
-            }
-        }
-        "load.blockLocalFileAccess" => {
-            obj.load.block_local_file_access = !matches!(value, "false" | "0");
-        }
-        "load.stopSlowScripts" => {
-            obj.load.stop_slow_scripts = !matches!(value, "false" | "0");
-        }
-        "load.debugJavascript" | "load.debugJavaScript" => {
-            obj.load.debug_javascript = !matches!(value, "false" | "0");
-        }
-        "load.loadErrorHandling" => {
-            obj.load.load_error_handling = parse_load_error_handling(value);
-        }
-        "load.mediaLoadErrorHandling" => {
-            obj.load.media_load_error_handling = parse_load_error_handling(value);
-        }
-        "load.printMediaType" => {
-            obj.load.print_media_type = !matches!(value, "false" | "0");
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn pdf_object_get(obj: &PdfObject, name: &str) -> Option<String> {
-    match name {
-        "page" => Some(obj.page.clone().unwrap_or_default()),
-        "useExternalLinks" => Some(bool_str(obj.use_external_links)),
-        "useLocalLinks" => Some(bool_str(obj.use_local_links)),
-        "produceForms" => Some(bool_str(obj.produce_forms)),
-        "includeInOutline" => Some(bool_str(obj.include_in_outline)),
-        "pagesCount" => Some(bool_str(obj.pages_count)),
-        "toc.useDottedLines" => Some(bool_str(obj.toc.use_dotted_lines)),
-        "toc.captionText" => Some(obj.toc.caption_text.clone()),
-        "toc.forwardLinks" => Some(bool_str(obj.toc.forward_links)),
-        "toc.backLinks" => Some(bool_str(obj.toc.back_links)),
-        "toc.indentation" => Some(obj.toc.indentation.clone()),
-        "toc.fontScale" => Some(obj.toc.font_scale.to_string()),
-        "toc.depth" => Some(obj.toc.depth.to_string()),
-        "header.fontSize" => Some(obj.header.font_size.to_string()),
-        "header.fontName" => Some(obj.header.font_name.clone()),
-        "header.left" => Some(obj.header.left.clone().unwrap_or_default()),
-        "header.center" => Some(obj.header.center.clone().unwrap_or_default()),
-        "header.right" => Some(obj.header.right.clone().unwrap_or_default()),
-        "header.line" => Some(bool_str(obj.header.line)),
-        "header.htmlUrl" => Some(obj.header.html_url.clone().unwrap_or_default()),
-        "header.spacing" => Some(obj.header.spacing.to_string()),
-        "footer.fontSize" => Some(obj.footer.font_size.to_string()),
-        "footer.fontName" => Some(obj.footer.font_name.clone()),
-        "footer.left" => Some(obj.footer.left.clone().unwrap_or_default()),
-        "footer.center" => Some(obj.footer.center.clone().unwrap_or_default()),
-        "footer.right" => Some(obj.footer.right.clone().unwrap_or_default()),
-        "footer.line" => Some(bool_str(obj.footer.line)),
-        "footer.htmlUrl" => Some(obj.footer.html_url.clone().unwrap_or_default()),
-        "footer.spacing" => Some(obj.footer.spacing.to_string()),
-        "web.background" => Some(bool_str(obj.web.background)),
-        "web.loadImages" => Some(bool_str(obj.web.load_images)),
-        "web.enableJavascript" | "web.enableJavaScript" => {
-            Some(bool_str(obj.web.enable_javascript))
-        }
-        "web.enableIntelligentShrinking" => Some(bool_str(obj.web.enable_intelligent_shrinking)),
-        "web.minimumFontSize" => Some(
-            obj.web
-                .minimum_font_size
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-        ),
-        "web.defaultEncoding" => Some(obj.web.default_encoding.clone().unwrap_or_default()),
-        "web.userStyleSheet" => Some(obj.web.user_style_sheet.clone().unwrap_or_default()),
-        "web.enablePlugins" => Some(bool_str(obj.web.enable_plugins)),
-        "load.username" => Some(obj.load.username.clone().unwrap_or_default()),
-        "load.password" => Some(obj.load.password.clone().unwrap_or_default()),
-        "load.jsDelay" => Some(obj.load.js_delay.to_string()),
-        "load.zoomFactor" => Some(obj.load.zoom.to_string()),
-        "load.blockLocalFileAccess" => Some(bool_str(obj.load.block_local_file_access)),
-        "load.stopSlowScripts" => Some(bool_str(obj.load.stop_slow_scripts)),
-        "load.debugJavascript" | "load.debugJavaScript" => {
-            Some(bool_str(obj.load.debug_javascript))
-        }
-        "load.loadErrorHandling" => Some(format!("{:?}", obj.load.load_error_handling)),
-        "load.mediaLoadErrorHandling" => Some(format!("{:?}", obj.load.media_load_error_handling)),
-        "load.printMediaType" => Some(bool_str(obj.load.print_media_type)),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Image global settings helpers
-// ---------------------------------------------------------------------------
-
-fn image_global_set(gs: &mut ImageGlobal, name: &str, value: &str) -> bool {
-    match name {
-        "out" => {
-            gs.output = opt_str(value);
-        }
-        "in" => {
-            gs.page = opt_str(value);
-        }
-        "fmt" => {
-            gs.format = opt_str(value);
-        }
-        "screenWidth" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.screen_width = Some(v);
-            } else if value.is_empty() {
-                gs.screen_width = None;
-            }
-        }
-        "screenHeight" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.screen_height = Some(v);
-            } else if value.is_empty() {
-                gs.screen_height = None;
-            }
-        }
-        "smartWidth" => {
-            gs.smart_width = !matches!(value, "false" | "0");
-        }
-        "quality" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.quality = v;
-            }
-        }
-        "transparent" => {
-            gs.transparent = !matches!(value, "false" | "0");
-        }
-        "dpi" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.dpi = Some(v);
-            } else if value.is_empty() {
-                gs.dpi = None;
-            }
-        }
-        "crop.left" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.crop.left = v;
-            }
-        }
-        "crop.top" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.crop.top = v;
-            }
-        }
-        "crop.width" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.crop.width = v;
-            }
-        }
-        "crop.height" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.crop.height = v;
-            }
-        }
-        "web.background" => {
-            gs.web.background = !matches!(value, "false" | "0");
-        }
-        "web.loadImages" => {
-            gs.web.load_images = !matches!(value, "false" | "0");
-        }
-        "web.enableJavascript" | "web.enableJavaScript" => {
-            gs.web.enable_javascript = !matches!(value, "false" | "0");
-        }
-        "web.enableIntelligentShrinking" => {
-            gs.web.enable_intelligent_shrinking = !matches!(value, "false" | "0");
-        }
-        "web.minimumFontSize" => {
-            if let Ok(v) = value.parse::<i32>() {
-                gs.web.minimum_font_size = Some(v);
-            } else if value.is_empty() {
-                gs.web.minimum_font_size = None;
-            }
-        }
-        "web.defaultEncoding" => {
-            gs.web.default_encoding = opt_str(value);
-        }
-        "web.userStyleSheet" => {
-            gs.web.user_style_sheet = opt_str(value);
-        }
-        "web.enablePlugins" => {
-            gs.web.enable_plugins = !matches!(value, "false" | "0");
-        }
-        "load.username" => {
-            gs.load_page.username = opt_str(value);
-        }
-        "load.password" => {
-            gs.load_page.password = opt_str(value);
-        }
-        "load.jsDelay" => {
-            if let Ok(v) = value.parse::<u32>() {
-                gs.load_page.js_delay = v;
-            }
-        }
-        "load.zoomFactor" => {
-            if let Ok(v) = value.parse::<f64>() {
-                gs.load_page.zoom = v;
-            }
-        }
-        "load.blockLocalFileAccess" => {
-            gs.load_page.block_local_file_access = !matches!(value, "false" | "0");
-        }
-        "load.stopSlowScripts" => {
-            gs.load_page.stop_slow_scripts = !matches!(value, "false" | "0");
-        }
-        "load.debugJavascript" | "load.debugJavaScript" => {
-            gs.load_page.debug_javascript = !matches!(value, "false" | "0");
-        }
-        "load.loadErrorHandling" => {
-            gs.load_page.load_error_handling = parse_load_error_handling(value);
-        }
-        _ => return false,
-    }
-    true
-}
-
-fn image_global_get(gs: &ImageGlobal, name: &str) -> Option<String> {
-    match name {
-        "out" => Some(gs.output.clone().unwrap_or_default()),
-        "in" => Some(gs.page.clone().unwrap_or_default()),
-        "fmt" => Some(gs.format.clone().unwrap_or_default()),
-        "screenWidth" => Some(gs.screen_width.map(|v| v.to_string()).unwrap_or_default()),
-        "screenHeight" => Some(gs.screen_height.map(|v| v.to_string()).unwrap_or_default()),
-        "smartWidth" => Some(bool_str(gs.smart_width)),
-        "quality" => Some(gs.quality.to_string()),
-        "transparent" => Some(bool_str(gs.transparent)),
-        "dpi" => Some(gs.dpi.map(|v| v.to_string()).unwrap_or_default()),
-        "crop.left" => Some(gs.crop.left.to_string()),
-        "crop.top" => Some(gs.crop.top.to_string()),
-        "crop.width" => Some(gs.crop.width.to_string()),
-        "crop.height" => Some(gs.crop.height.to_string()),
-        "web.background" => Some(bool_str(gs.web.background)),
-        "web.loadImages" => Some(bool_str(gs.web.load_images)),
-        "web.enableJavascript" | "web.enableJavaScript" => Some(bool_str(gs.web.enable_javascript)),
-        "web.enableIntelligentShrinking" => Some(bool_str(gs.web.enable_intelligent_shrinking)),
-        "web.minimumFontSize" => Some(
-            gs.web
-                .minimum_font_size
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-        ),
-        "web.defaultEncoding" => Some(gs.web.default_encoding.clone().unwrap_or_default()),
-        "web.userStyleSheet" => Some(gs.web.user_style_sheet.clone().unwrap_or_default()),
-        "web.enablePlugins" => Some(bool_str(gs.web.enable_plugins)),
-        "load.username" => Some(gs.load_page.username.clone().unwrap_or_default()),
-        "load.password" => Some(gs.load_page.password.clone().unwrap_or_default()),
-        "load.jsDelay" => Some(gs.load_page.js_delay.to_string()),
-        "load.zoomFactor" => Some(gs.load_page.zoom.to_string()),
-        "load.blockLocalFileAccess" => Some(bool_str(gs.load_page.block_local_file_access)),
-        "load.stopSlowScripts" => Some(bool_str(gs.load_page.stop_slow_scripts)),
-        "load.debugJavascript" | "load.debugJavaScript" => {
-            Some(bool_str(gs.load_page.debug_javascript))
-        }
-        "load.loadErrorHandling" => Some(format!("{:?}", gs.load_page.load_error_handling)),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Small utility functions
-// ---------------------------------------------------------------------------
-
-fn bool_str(b: bool) -> String {
-    if b { "true" } else { "false" }.to_owned()
-}
-
-fn opt_str(s: &str) -> Option<String> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_owned())
-    }
-}
-
-fn parse_page_size(s: &str) -> PageSize {
-    match s {
-        "A0" => PageSize::A0,
-        "A1" => PageSize::A1,
-        "A2" => PageSize::A2,
-        "A3" => PageSize::A3,
-        "A4" => PageSize::A4,
-        "A5" => PageSize::A5,
-        "A6" => PageSize::A6,
-        "Letter" => PageSize::Letter,
-        "Legal" => PageSize::Legal,
-        "Executive" => PageSize::Executive,
-        "Tabloid" => PageSize::Tabloid,
-        "Ledger" => PageSize::Ledger,
-        _ => PageSize::A4,
-    }
-}
-
-/// Parse a unit-real string such as `"10mm"`, `"1in"`, `"72pt"`, or a bare
-/// number (treated as millimetres).
-fn parse_unit_real(s: &str) -> Option<UnitReal> {
-    if s.is_empty() {
-        return None;
-    }
-    let (num, unit) = if let Some(s) = s.strip_suffix("mm") {
-        (s, Unit::Millimeter)
-    } else if let Some(s) = s.strip_suffix("cm") {
-        (s, Unit::Centimeter)
-    } else if let Some(s) = s.strip_suffix("in") {
-        (s, Unit::Inch)
-    } else if let Some(s) = s.strip_suffix("pt") {
-        (s, Unit::Point)
-    } else if let Some(s) = s.strip_suffix("px") {
-        (s, Unit::Pixel)
-    } else {
-        (s, Unit::Millimeter)
-    };
-    num.trim()
-        .parse::<f64>()
-        .ok()
-        .map(|value| UnitReal { value, unit })
-}
-
-fn unit_real_to_str(ur: &UnitReal) -> String {
-    let suffix = match ur.unit {
-        Unit::Millimeter => "mm",
-        Unit::Centimeter => "cm",
-        Unit::Inch => "in",
-        Unit::Point => "pt",
-        Unit::Pica => "pc",
-        Unit::Pixel => "px",
-    };
-    format!("{}{}", ur.value, suffix)
-}
-
-fn parse_load_error_handling(s: &str) -> LoadErrorHandling {
-    match s {
-        "skip" | "Skip" => LoadErrorHandling::Skip,
-        "ignore" | "Ignore" => LoadErrorHandling::Ignore,
-        _ => LoadErrorHandling::Abort,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // PDF C API
 // ---------------------------------------------------------------------------
 
@@ -933,7 +308,10 @@ pub unsafe extern "C" fn wkhtmltopdf_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltopdf_create_global_settings() -> *mut wkhtmltopdf_global_settings {
     Box::into_raw(Box::new(wkhtmltopdf_global_settings {
-        inner: PdfGlobal::default(),
+        inner: PdfGlobal {
+            log_level: LogLevel::Info,
+            ..PdfGlobal::default()
+        },
         backend: RenderBackend::default(),
     }))
 }
@@ -979,15 +357,8 @@ pub unsafe extern "C" fn wkhtmltopdf_set_global_setting(
     if settings.is_null() {
         return 0;
     }
-    let name = cstr_to_str(name);
-    let value = cstr_to_str(value);
-    if name == BACKEND {
-        set_backend(&mut (*settings).backend, value)
-    } else if pdf_global_set(&mut (*settings).inner, name, value) {
-        1
-    } else {
-        0
-    }
+    let settings = &mut *settings;
+    set_global(&mut settings.inner, &mut settings.backend, name, value)
 }
 
 /// Get a global PDF setting by name, writing the NUL-terminated value into
@@ -1005,14 +376,8 @@ pub unsafe extern "C" fn wkhtmltopdf_get_global_setting(
     if settings.is_null() {
         return 0;
     }
-    let name = cstr_to_str(name);
-    if name == BACKEND {
-        return write_setting_str((*settings).backend.name(), value, vs);
-    }
-    match pdf_global_get(&(*settings).inner, name) {
-        Some(v) => write_setting_str(&v, value, vs),
-        None => 0,
-    }
+    let settings = &*settings;
+    get_global(&settings.inner, settings.backend, name, value, vs)
 }
 
 /// Set a per-object PDF setting by name.
@@ -1027,13 +392,9 @@ pub unsafe extern "C" fn wkhtmltopdf_set_object_setting(
     if settings.is_null() {
         return 0;
     }
-    let name = cstr_to_str(name);
-    let value = cstr_to_str(value);
-    if pdf_object_set(&mut (*settings).inner, name, value) {
-        1
-    } else {
-        0
-    }
+    let (name, value) = (cstr_to_str(name), cstr_to_str(value));
+    let name = object_setting_name(&name);
+    (*settings).inner.set(name, &value).into()
 }
 
 /// Get a per-object PDF setting by name.
@@ -1051,10 +412,7 @@ pub unsafe extern "C" fn wkhtmltopdf_get_object_setting(
         return 0;
     }
     let name = cstr_to_str(name);
-    match pdf_object_get(&(*settings).inner, name) {
-        Some(v) => write_setting_str(&v, value, vs),
-        None => 0,
-    }
+    write_setting(&(*settings).inner, object_setting_name(&name), value, vs)
 }
 
 /// Create a PDF converter that takes ownership of `settings`.
@@ -1143,29 +501,22 @@ pub unsafe extern "C" fn wkhtmltopdf_set_error_callback(
     }
 }
 
-/// Register a debug-message callback (alias for the warning callback in this
-/// implementation).
+/// Register a debug-message callback.  It is never called: the engines report
+/// nothing of that kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltopdf_set_debug_callback(
-    converter: *mut wkhtmltopdf_converter,
-    cb: Option<unsafe extern "C" fn(*mut wkhtmltopdf_converter, *const c_char)>,
+    _converter: *mut wkhtmltopdf_converter,
+    _cb: Option<unsafe extern "C" fn(*mut wkhtmltopdf_converter, *const c_char)>,
 ) {
-    if !converter.is_null() {
-        // Route debug messages through the warning callback slot.
-        (*converter).warning_cb = cb;
-    }
 }
 
-/// Register an info-message callback (alias for the warning callback in this
-/// implementation).
+/// Register an info-message callback.  It is never called: the engines report
+/// nothing of that kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltopdf_set_info_callback(
-    converter: *mut wkhtmltopdf_converter,
-    cb: Option<unsafe extern "C" fn(*mut wkhtmltopdf_converter, *const c_char)>,
+    _converter: *mut wkhtmltopdf_converter,
+    _cb: Option<unsafe extern "C" fn(*mut wkhtmltopdf_converter, *const c_char)>,
 ) {
-    if !converter.is_null() {
-        (*converter).warning_cb = cb;
-    }
 }
 
 /// Register a phase-changed callback.
@@ -1227,7 +578,8 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
         Err(e) => {
             let msg = CString::new(e.to_string())
                 .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
-            if let Some(cb) = conv.error_cb {
+            let error_cb = conv.error_cb;
+            if let Some(cb) = error_cb.filter(|_| conv.global.log_level >= LogLevel::Error) {
                 cb(converter, msg.as_ptr());
             }
             fire_finished(conv, 0);
@@ -1345,7 +697,8 @@ unsafe fn convert_pdf(conv: &mut wkhtmltopdf_converter) -> Result<Option<Vec<u8>
 
 unsafe fn fire_warnings(conv: &mut wkhtmltopdf_converter, warnings: Vec<String>) {
     let raw: *mut wkhtmltopdf_converter = conv;
-    if let Some(cb) = conv.warning_cb {
+    let warning_cb = conv.warning_cb;
+    if let Some(cb) = warning_cb.filter(|_| conv.global.log_level >= LogLevel::Warn) {
         for warning in warnings {
             if let Ok(msg) = CString::new(warning) {
                 cb(raw, msg.as_ptr());
@@ -1403,9 +756,23 @@ pub unsafe extern "C" fn wkhtmltoimage_version() -> *const c_char {
 pub unsafe extern "C" fn wkhtmltoimage_create_global_settings() -> *mut wkhtmltoimage_global_settings
 {
     Box::into_raw(Box::new(wkhtmltoimage_global_settings {
-        inner: ImageGlobal::default(),
+        inner: ImageGlobal {
+            log_level: LogLevel::Info,
+            ..ImageGlobal::default()
+        },
         backend: RenderBackend::default(),
     }))
+}
+
+/// Free a `wkhtmltoimage_global_settings` that was **not** transferred to a
+/// converter.  The original exports this too, but its header leaves it out.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wkhtmltoimage_destroy_global_settings(
+    settings: *mut wkhtmltoimage_global_settings,
+) {
+    if !settings.is_null() {
+        drop(Box::from_raw(settings));
+    }
 }
 
 /// Set an image global setting by name.
@@ -1420,15 +787,8 @@ pub unsafe extern "C" fn wkhtmltoimage_set_global_setting(
     if settings.is_null() {
         return 0;
     }
-    let name = cstr_to_str(name);
-    let value = cstr_to_str(value);
-    if name == BACKEND {
-        set_backend(&mut (*settings).backend, value)
-    } else if image_global_set(&mut (*settings).inner, name, value) {
-        1
-    } else {
-        0
-    }
+    let settings = &mut *settings;
+    set_global(&mut settings.inner, &mut settings.backend, name, value)
 }
 
 /// Get an image global setting by name.
@@ -1444,14 +804,8 @@ pub unsafe extern "C" fn wkhtmltoimage_get_global_setting(
     if settings.is_null() {
         return 0;
     }
-    let name = cstr_to_str(name);
-    if name == BACKEND {
-        return write_setting_str((*settings).backend.name(), value, vs);
-    }
-    match image_global_get(&(*settings).inner, name) {
-        Some(v) => write_setting_str(&v, value, vs),
-        None => 0,
-    }
+    let settings = &*settings;
+    get_global(&settings.inner, settings.backend, name, value, vs)
 }
 
 /// Create an image converter.
@@ -1520,26 +874,22 @@ pub unsafe extern "C" fn wkhtmltoimage_set_error_callback(
     }
 }
 
-/// Register a debug-message callback.
+/// Register a debug-message callback.  It is never called: the engines report
+/// nothing of that kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltoimage_set_debug_callback(
-    converter: *mut wkhtmltoimage_converter,
-    cb: Option<unsafe extern "C" fn(*mut wkhtmltoimage_converter, *const c_char)>,
+    _converter: *mut wkhtmltoimage_converter,
+    _cb: Option<unsafe extern "C" fn(*mut wkhtmltoimage_converter, *const c_char)>,
 ) {
-    if !converter.is_null() {
-        (*converter).warning_cb = cb;
-    }
 }
 
-/// Register an info-message callback.
+/// Register an info-message callback.  It is never called: the engines report
+/// nothing of that kind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltoimage_set_info_callback(
-    converter: *mut wkhtmltoimage_converter,
-    cb: Option<unsafe extern "C" fn(*mut wkhtmltoimage_converter, *const c_char)>,
+    _converter: *mut wkhtmltoimage_converter,
+    _cb: Option<unsafe extern "C" fn(*mut wkhtmltoimage_converter, *const c_char)>,
 ) {
-    if !converter.is_null() {
-        (*converter).warning_cb = cb;
-    }
 }
 
 /// Register a phase-changed callback.
@@ -1601,7 +951,8 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
         Err(e) => {
             let msg = CString::new(e.to_string())
                 .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
-            if let Some(cb) = conv.error_cb {
+            let error_cb = conv.error_cb;
+            if let Some(cb) = error_cb.filter(|_| conv.settings.log_level >= LogLevel::Error) {
                 cb(converter, msg.as_ptr());
             }
             fire_image_finished(conv, 0);
@@ -1707,7 +1058,8 @@ unsafe fn convert_image(
         None => None,
     };
     let image = ImageConverter::with_backend(settings, conv.backend);
-    if let Some(cb) = conv.warning_cb {
+    let warning_cb = conv.warning_cb;
+    if let Some(cb) = warning_cb.filter(|_| conv.settings.log_level >= LogLevel::Warn) {
         for warning in image.warnings() {
             if let Ok(msg) = CString::new(warning) {
                 cb(conv, msg.as_ptr());
@@ -1992,10 +1344,10 @@ mod tests {
         static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
         unsafe extern "C" fn pdf_error(_: *mut wkhtmltopdf_converter, msg: *const c_char) {
-            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into());
+            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into_owned());
         }
         unsafe extern "C" fn image_error(_: *mut wkhtmltoimage_converter, msg: *const c_char) {
-            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into());
+            MESSAGES.lock().unwrap().push(cstr_to_str(msg).into_owned());
         }
 
         unsafe {
@@ -2068,10 +1420,7 @@ mod tests {
             let got = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
             assert_eq!(got, "png");
 
-            // settings ptr is still valid – no converter took ownership yet
-            // (we never called wkhtmltoimage_create_converter)
-            // Free manually.
-            drop(Box::from_raw(gs));
+            wkhtmltoimage_destroy_global_settings(gs);
         }
     }
 
@@ -2085,7 +1434,7 @@ mod tests {
                 wkhtmltoimage_set_global_setting(gs, n.as_ptr(), v.as_ptr()),
                 0
             );
-            drop(Box::from_raw(gs));
+            wkhtmltoimage_destroy_global_settings(gs);
         }
     }
 
@@ -2145,45 +1494,6 @@ mod tests {
     }
 
     // --- Setting helpers ---
-
-    #[test]
-    fn parse_unit_real_mm() {
-        let ur = parse_unit_real("10mm").unwrap();
-        assert_eq!(ur.value, 10.0);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_in() {
-        let ur = parse_unit_real("1.5in").unwrap();
-        assert!((ur.value - 1.5).abs() < 1e-9);
-        assert!(matches!(ur.unit, Unit::Inch));
-    }
-
-    #[test]
-    fn parse_unit_real_bare_number() {
-        let ur = parse_unit_real("25").unwrap();
-        assert_eq!(ur.value, 25.0);
-        assert!(matches!(ur.unit, Unit::Millimeter));
-    }
-
-    #[test]
-    fn parse_unit_real_empty_returns_none() {
-        assert!(parse_unit_real("").is_none());
-    }
-
-    #[test]
-    fn unit_real_roundtrip() {
-        let ur = UnitReal {
-            value: 12.5,
-            unit: Unit::Point,
-        };
-        let s = unit_real_to_str(&ur);
-        assert_eq!(s, "12.5pt");
-        let back = parse_unit_real(&s).unwrap();
-        assert!((back.value - 12.5).abs() < 1e-9);
-        assert!(matches!(back.unit, Unit::Point));
-    }
 
     #[test]
     fn pdf_margin_settings_roundtrip() {

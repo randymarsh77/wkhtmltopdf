@@ -32,6 +32,11 @@ pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
             !load.bypass_proxy_for_hosts.is_empty(),
         ),
         ("--cache-dir", load.cache_dir.is_some()),
+        (
+            "--checkbox-checked-svg",
+            load.checkbox_checked_svg.is_some(),
+        ),
+        ("--checkbox-svg", load.checkbox_svg.is_some()),
         ("--cookie", !load.cookies.is_empty()),
         ("--custom-header", !load.custom_headers.is_empty()),
         ("--custom-header-propagation", load.repeat_custom_headers),
@@ -65,6 +70,11 @@ pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
         ("--print-media-type", load.print_media_type),
         ("--proxy", load.proxy.proxy_type != ProxyType::None),
         ("--proxy-hostname-lookup", load.proxy_hostname_lookup),
+        (
+            "--radiobutton-checked-svg",
+            load.radiobutton_checked_svg.is_some(),
+        ),
+        ("--radiobutton-svg", load.radiobutton_svg.is_some()),
         ("--run-script", !load.run_script.is_empty()),
         (
             "--ssl-crt-path, --ssl-key-path",

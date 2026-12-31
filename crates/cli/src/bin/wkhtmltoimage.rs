@@ -1,4 +1,5 @@
 use clap::Parser;
+use wkhtmltopdf_settings::{LogLevel, Proxy};
 
 /// Builds with Qt WebEngine use it unless told otherwise.
 const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
@@ -117,7 +118,7 @@ pub struct Cli {
 
     /// Use a proxy.
     #[arg(long, value_name = "proxy")]
-    pub proxy: Option<String>,
+    pub proxy: Option<Proxy>,
 
     /// Verify the SSL peer certificate [default: enabled].
     #[arg(long = "ssl-verify-peer", overrides_with = "no_ssl_verify_peer")]
@@ -147,10 +148,9 @@ pub struct Cli {
     #[arg(long = "enable-javascript", overrides_with = "disable_javascript")]
     pub enable_javascript: bool,
 
-    /// Set log level to: none, error, warn, or info [default: warn].
-    #[arg(long, value_name = "level",
-          value_parser = ["none", "error", "warn", "info"])]
-    pub log_level: Option<String>,
+    /// Set log level to: none, error, warn, info or debug [default: warn].
+    #[arg(long, value_name = "level")]
+    pub log_level: Option<LogLevel>,
 
     /// Be less verbose (sets log level to none).
     #[arg(long, short = 'q')]
@@ -173,7 +173,7 @@ fn main() {
 
     use wkhtmltopdf_core::Converter;
     use wkhtmltopdf_image::ImageConverter;
-    use wkhtmltopdf_settings::{CropSettings, ImageGlobal, LogLevel, RenderBackend};
+    use wkhtmltopdf_settings::{CropSettings, ImageGlobal, RenderBackend};
 
     let mut settings = ImageGlobal {
         page: Some(cli.input.clone()),
@@ -222,13 +222,8 @@ fn main() {
     // Log level
     if cli.quiet {
         settings.log_level = LogLevel::None;
-    } else if let Some(ref l) = cli.log_level {
-        settings.log_level = match l.as_str() {
-            "none" => LogLevel::None,
-            "error" => LogLevel::Error,
-            "info" => LogLevel::Info,
-            _ => LogLevel::Warn,
-        };
+    } else if let Some(level) = cli.log_level {
+        settings.log_level = level;
     }
 
     // Load settings
@@ -260,8 +255,8 @@ fn main() {
                 .push((pair[0].clone(), pair[1].clone()));
         }
     }
-    if let Some(ref proxy_str) = cli.proxy {
-        settings.load_page.proxy = parse_proxy_url(proxy_str);
+    if let Some(proxy) = &cli.proxy {
+        settings.load_page.proxy = proxy.clone();
     }
     if cli.no_ssl_verify_peer {
         settings.load_page.ssl_verify_peer = false;
@@ -273,10 +268,7 @@ fn main() {
     let backend = RenderBackend::from_name(&cli.backend).expect("clap knows the names");
 
     let converter = ImageConverter::with_backend(settings, backend);
-    if matches!(
-        converter.settings().log_level,
-        LogLevel::Warn | LogLevel::Info
-    ) {
+    if converter.settings().log_level >= LogLevel::Warn {
         for warning in converter.warnings() {
             eprintln!("Warning: {warning}");
         }
@@ -292,68 +284,6 @@ fn main() {
     if let Err(e) = wkhtmltopdf_core::io::write_document(&cli.output, &bytes) {
         eprintln!("error writing output file '{}': {e}", cli.output);
         std::process::exit(1);
-    }
-}
-
-/// Parse a proxy URL string (e.g., `"http://user:pass@host:8080"` or
-/// `"socks5://host:1080"`) into a [`wkhtmltopdf_settings::Proxy`] settings struct.
-fn parse_proxy_url(url: &str) -> wkhtmltopdf_settings::Proxy {
-    use wkhtmltopdf_settings::{Proxy, ProxyType};
-    if url == "none" {
-        return Proxy::default();
-    }
-    let (proxy_type, rest) = if let Some(r) = url.strip_prefix("socks5://") {
-        (ProxyType::Socks5, r)
-    } else if let Some(r) = url.strip_prefix("https://") {
-        (ProxyType::Http, r)
-    } else {
-        (ProxyType::Http, url.strip_prefix("http://").unwrap_or(url))
-    };
-
-    let (auth_str, host_str) = if let Some(at_pos) = rest.rfind('@') {
-        (&rest[..at_pos], &rest[at_pos + 1..])
-    } else {
-        ("", rest)
-    };
-
-    let (username, password) = if !auth_str.is_empty() {
-        if let Some(colon) = auth_str.find(':') {
-            (
-                Some(auth_str[..colon].to_string()),
-                Some(auth_str[colon + 1..].to_string()),
-            )
-        } else {
-            (Some(auth_str.to_string()), None)
-        }
-    } else {
-        (None, None)
-    };
-
-    // Split host and port.  IPv6 addresses are enclosed in brackets
-    // (e.g., "[::1]:8080"), so we strip the brackets first.
-    let (host, port) = if host_str.starts_with('[') {
-        if let Some(close) = host_str.find(']') {
-            let ipv6_host = &host_str[1..close];
-            let port = host_str[close + 1..]
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok());
-            (Some(ipv6_host.to_string()), port)
-        } else {
-            (Some(host_str.to_string()), None)
-        }
-    } else if let Some(colon) = host_str.rfind(':') {
-        let port = host_str[colon + 1..].parse::<u16>().ok();
-        (Some(host_str[..colon].to_string()), port)
-    } else {
-        (Some(host_str.to_string()), None)
-    };
-
-    Proxy {
-        proxy_type,
-        host,
-        port,
-        username,
-        password,
     }
 }
 
@@ -491,12 +421,7 @@ mod tests {
             "in.html",
             "out.png",
         ]);
-        assert_eq!(cli.proxy.as_deref(), Some("http://proxy:3128"));
-        let proxy = parse_proxy_url(cli.proxy.as_deref().unwrap());
-        use wkhtmltopdf_settings::ProxyType;
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("proxy"));
-        assert_eq!(proxy.port, Some(3128));
+        assert_eq!(cli.proxy.unwrap().to_string(), "http://proxy:3128");
     }
 
     // -----------------------------------------------------------------------
@@ -512,7 +437,7 @@ mod tests {
     #[test]
     fn log_level_option() {
         let cli = parse(&["wkhtmltoimage", "--log-level", "info", "in.html", "out.png"]);
-        assert_eq!(cli.log_level.as_deref(), Some("info"));
+        assert_eq!(cli.log_level, Some(LogLevel::Info));
     }
 
     #[test]
@@ -643,50 +568,5 @@ mod tests {
         ]);
         assert!(cli.disable_smart_width);
         assert!(!cli.enable_smart_width);
-    }
-
-    // -----------------------------------------------------------------------
-    // Proxy URL parsing helper (shared copy in wkhtmltoimage)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_proxy_url_socks5() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("socks5://myproxy:1080");
-        assert!(matches!(proxy.proxy_type, ProxyType::Socks5));
-        assert_eq!(proxy.host.as_deref(), Some("myproxy"));
-        assert_eq!(proxy.port, Some(1080));
-        assert!(proxy.username.is_none());
-    }
-
-    #[test]
-    fn parse_proxy_url_with_auth() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("http://user:pass@proxy.example.com:8080");
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("proxy.example.com"));
-        assert_eq!(proxy.port, Some(8080));
-        assert_eq!(proxy.username.as_deref(), Some("user"));
-        assert_eq!(proxy.password.as_deref(), Some("pass"));
-    }
-
-    #[test]
-    fn parse_proxy_url_no_port() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("http://proxy.example.com");
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("proxy.example.com"));
-        assert!(proxy.port.is_none());
-    }
-
-    #[test]
-    fn parse_proxy_url_no_scheme_is_http() {
-        use wkhtmltopdf_settings::ProxyType;
-        let proxy = parse_proxy_url("proxy:3128");
-        assert!(matches!(proxy.proxy_type, ProxyType::Http));
-        assert_eq!(proxy.host.as_deref(), Some("proxy"));
-        assert_eq!(proxy.port, Some(3128));
-        let proxy = parse_proxy_url("none");
-        assert!(matches!(proxy.proxy_type, ProxyType::None));
     }
 }

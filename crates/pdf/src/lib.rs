@@ -28,7 +28,7 @@ use wkhtmltopdf_core::options::{
 use wkhtmltopdf_core::{ConvertError, Converter, HeadlessRenderer, PageGeometry};
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
-    PdfObject, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
+    PdfObject, PrintResolution, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
 };
 
 // ---------------------------------------------------------------------------
@@ -308,7 +308,10 @@ impl PdfConverter {
             ("--grayscale", g.color_mode == ColorMode::Grayscale),
             ("--image-dpi", g.image_dpi != defaults.image_dpi),
             ("--image-quality", g.image_quality != defaults.image_quality),
-            ("--lowquality", g.resolution != defaults.resolution),
+            (
+                "--lowquality",
+                g.resolution == PrintResolution::ScreenResolution,
+            ),
             ("--margin-*", !margins.into_iter().all(is_default)),
             ("--no-collate", !g.collate && g.copies > 1),
             ("--no-pdf-compression", !g.use_compression),
@@ -327,6 +330,11 @@ impl PdfConverter {
             (
                 "pdf_a_conformance",
                 g.pdf_a_conformance != PdfAConformance::None,
+            ),
+            // A setting of the C library; the binaries have no option for it.
+            (
+                "resolution",
+                g.resolution == PrintResolution::PrinterResolution,
             ),
         ]);
 
@@ -798,31 +806,14 @@ fn build_http_agent(load: &LoadPage) -> Result<ureq::Agent, ConvertError> {
 
     let mut builder = ureq::Agent::config_builder().tls_config(tls_config);
 
-    if let Some(proxy_url) = proxy_to_url(&load.proxy) {
+    if load.proxy.proxy_type != ProxyType::None {
+        let proxy_url = load.proxy.to_string();
         let proxy = ureq::Proxy::new(&proxy_url)
             .map_err(|e| ConvertError::Render(format!("invalid proxy URL '{proxy_url}': {e}")))?;
         builder = builder.proxy(Some(proxy));
     }
 
     Ok(builder.build().new_agent())
-}
-
-/// Convert a [`Proxy`] configuration to a proxy URL string for ureq.
-///
-/// Returns `None` when the proxy type is `None` or no host is configured.
-fn proxy_to_url(proxy: &wkhtmltopdf_settings::Proxy) -> Option<String> {
-    let host = proxy.host.as_deref()?;
-    let scheme = match proxy.proxy_type {
-        ProxyType::None => return None,
-        ProxyType::Http => "http",
-        ProxyType::Socks5 => "socks5",
-    };
-    let port_str = proxy.port.map(|p| format!(":{p}")).unwrap_or_default();
-    Some(match (&proxy.username, &proxy.password) {
-        (Some(user), Some(pass)) => format!("{scheme}://{user}:{pass}@{host}{port_str}"),
-        (Some(user), None) => format!("{scheme}://{user}@{host}{port_str}"),
-        _ => format!("{scheme}://{host}{port_str}"),
-    })
 }
 
 /// Return the page width and height in millimetres, swapping the axes when
@@ -868,8 +859,14 @@ fn named_page_size_mm(global: &PdfGlobal) -> (f32, f32) {
         PageSize::B10 => (31.0, 44.0),
         PageSize::Letter => (215.9, 279.4),
         PageSize::Legal => (215.9, 355.6),
-        PageSize::Executive => (184.2, 266.7),
-        PageSize::Tabloid | PageSize::Ledger => (279.4, 431.8),
+        PageSize::C5E => (163.0, 229.0),
+        PageSize::Comm10E => (105.0, 241.0),
+        PageSize::DLE => (110.0, 220.0),
+        // What Qt, and so the original, calls by these names.
+        PageSize::Executive => (190.5, 254.0),
+        PageSize::Folio => (210.0, 330.0),
+        PageSize::Tabloid => (279.4, 431.8),
+        PageSize::Ledger => (431.8, 279.4),
         // Custom without explicit dimensions defaults to A4.
         PageSize::Custom => (210.0, 297.0),
     }
