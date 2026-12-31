@@ -2158,6 +2158,7 @@ dependencies = [
  "lopdf",
  "percent-encoding",
  "printpdf",
+ "roxmltree",
  "sys-locale",
  "thiserror 2.0.27",
  "ureq",

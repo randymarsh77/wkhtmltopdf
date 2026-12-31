@@ -1,12 +1,14 @@
 // Tells what `PageFacts` says about a page, as JSON, and marks where things are
 // for the PDF: see `Marks` in renderer.rs.
 //
-// FIND_HEADINGS says whether to mark the headings.  MARK_COLOUR is null where
+// FIND_HEADINGS says whether to mark the headings, and the entries of a table of
+// contents.  MARK_COLOUR is null where
 // links are the marks.  Otherwise it is a function that gives the colour of a
 // mark for its number, and the links of the page are marked as well.
 
 (() => {
     const markColour = MARK_COLOUR;
+    const findHeadings = FIND_HEADINGS;
 
     const body = document.body || document.documentElement;
     const bodyEnd = scrollY + body.getBoundingClientRect().bottom;
@@ -32,6 +34,7 @@
             // It has a shadow tree already, or cannot have one.
             element.prepend(mark);
         }
+        return mark;
     };
 
     // Fill the boxes of elements.  An inline one has a box in each of its lines.
@@ -147,13 +150,16 @@
     // All is read before the first change, because every change makes the engine
     // lay out the page again.
     const headings = [];
-    if (FIND_HEADINGS) {
+    if (findHeadings) {
         // Those of the original.
         for (const element of document.querySelectorAll('h1,h2,h3,h4,h5,h6,h7,h8,h9')) {
             const text = (element.innerText || '').replace(/\n/g, ' ').trim();
             if (text) headings.push([element, Number(element.localName[1]), text]);
         }
     }
+    // The entries of a table of contents, which headings link back to.
+    const anchors = findHeadings ?
+        [...document.querySelectorAll('a[name^="ANCHOR_PREFIX"]')] : [];
     const links = [];
     if (markColour) {
         for (const link of document.querySelectorAll('a')) {
@@ -163,15 +169,25 @@
         }
     }
 
-    for (const [element] of headings) markStart(element);
+    const headingMarks = headings.map(([element]) => markStart(element));
+    for (const element of anchors) markStart(element);
     for (const [boxes] of links) markBoxes(boxes, markColour(markCount++));
     for (const element of elements.keys()) markPlace(element);
+
+    // Where a heading is, from its mark on.
+    const areaOf = (element, mark) => {
+        const box = element.getBoundingClientRect();
+        const start = mark.getBoundingClientRect();
+        return [box.left - start.left, box.top - start.top, box.width, box.height];
+    };
 
     return JSON.stringify({
         width: PAGE_SIZE[0],
         bodyEnd,
         title: document.title,
-        headings: headings.map(([, level, text]) => [level, text]),
+        headings: headings.map(([element, level, text], index) =>
+            [level, text, areaOf(element, headingMarks[index])]),
+        anchors: anchors.map(element => element.name),
         links: links.map(([, target]) => target),
         elementCount: elements.size,
     });

@@ -531,7 +531,7 @@ pub struct Cli {
     #[arg(long)]
     pub toc: bool,
 
-    /// Maximum heading depth to include in the TOC [default: 3].
+    /// The deepest headings in the toc, such as 2 for <h2> [default: all].
     #[arg(long, value_name = "level", help_heading = TOC_OPTIONS)]
     pub toc_depth: Option<u32>,
 
@@ -589,7 +589,7 @@ fn main() {
 
     // --dump-default-toc-xsl: print the default XSL stylesheet and exit.
     if cli.dump_default_toc_xsl {
-        print!("{}", wkhtmltopdf_pdf::default_toc_xsl());
+        print!("{}", wkhtmltopdf_pdf::default_toc_xsl(&Default::default()));
         return;
     }
 

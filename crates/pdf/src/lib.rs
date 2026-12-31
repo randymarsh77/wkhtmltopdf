@@ -17,8 +17,10 @@ mod marks;
 mod outline;
 mod scale;
 mod stamp;
+mod toc;
+mod xslt;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lopdf::{dictionary, Document, Object};
@@ -27,7 +29,7 @@ use printpdf::{
     GeneratePdfOptions, PdfDocument,
 };
 use thiserror::Error;
-use wkhtmltopdf_core::io::PageSource;
+use wkhtmltopdf_core::io::{temporary_page, PageSource};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
     refuse_lost_protection,
@@ -45,7 +47,9 @@ use wkhtmltopdf_settings::{
 use bands::{has_band, wants_section, HtmlBands, Printed};
 use links::add_links;
 use marks::{place, Place};
-use outline::Outline;
+use outline::{Heading, Outline};
+
+pub use toc::default_toc_xsl;
 
 // ---------------------------------------------------------------------------
 // Public error type
@@ -109,19 +113,26 @@ impl PdfConverter {
 impl PdfConverter {
     /// Print every page with a browser engine, and make one document of them.
     fn convert_with_browser(&self) -> Result<Vec<u8>, ConvertError> {
-        let pages = self.objects.iter().filter(|o| !o.is_table_of_content);
-        let objects: Vec<&PdfObject> = pages.filter(|o| o.page.is_some()).collect();
+        let has_page = |o: &&PdfObject| o.is_table_of_content || o.page.is_some();
+        let objects: Vec<&PdfObject> = self.objects.iter().filter(has_page).collect();
         let bands = objects.iter().map(|object| HtmlBands::open(object));
         let mut bands = bands.collect::<Result<Vec<_>, _>>()?;
         let geometry = self.make_room(page_geometry(&self.global), &objects, &mut bands)?;
-        // For the outline, and for the names of sections.
-        let has_bands = |o: &&PdfObject| has_band(&o.header) || has_band(&o.footer);
+        // For the outline, for the names of sections, and for the table of contents.
+        let has_bands = |o: &PdfObject| has_band(&o.header) || has_band(&o.footer);
         let needs_headings = self.global.outline
             || self.global.dump_outline.is_some()
-            || objects.iter().any(has_bands);
+            || objects
+                .iter()
+                .any(|o| o.is_table_of_content || has_bands(o));
 
         let mut parts = Vec::new();
         for object in &objects {
+            if object.is_table_of_content {
+                // It needs all others.
+                parts.push(None);
+                continue;
+            }
             let page = PageSource::open(object.page.as_deref().unwrap_or_default())?;
             let find_headings = needs_headings && object.include_in_outline;
             let printed = self.print(page.input(), object, geometry, find_headings)?;
@@ -133,7 +144,7 @@ impl PdfConverter {
                         .into(),
                 ]);
             }
-            parts.push(printed);
+            parts.push(Some(printed));
         }
         self.finish_document(parts, &geometry, &objects, &mut bands)
     }
@@ -199,10 +210,10 @@ impl PdfConverter {
     }
 
     /// Make one document of what an engine printed for each object, on the paper
-    /// asked for.
+    /// asked for.  It printed nothing yet for a table of contents.
     fn finish_document(
         &self,
-        mut parts: Vec<PrintedPage>,
+        mut parts: Vec<Option<PrintedPage>>,
         geometry: &PageGeometry,
         objects: &[&PdfObject],
         bands: &mut [HtmlBands],
@@ -213,7 +224,6 @@ impl PdfConverter {
             ));
         }
         let global = &self.global;
-        let fits = |part: &PrintedPage| (part.scale - 1.0).abs() < 1e-6;
         let has_metadata =
             global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
         let has_bands = |o: &&PdfObject| has_band(&o.header) || has_band(&o.footer);
@@ -224,56 +234,105 @@ impl PdfConverter {
         };
         let is_ready = |part: &PrintedPage| fits(part) && !has_marks(part);
         let has_extras = has_metadata || has_bands || global.dump_outline.is_some();
-        if parts.len() == 1 && is_ready(&parts[0]) && !has_extras {
-            return Ok(parts.remove(0).pdf);
+        if let ([Some(part)], false) = (&mut parts[..], has_extras) {
+            if is_ready(part) {
+                return Ok(std::mem::take(&mut part.pdf));
+            }
         }
 
-        let failed = |e| ConvertError::Render(format!("failed to put the PDF together: {e}"));
-        // In whole points, as the original writes them.
-        let points = |mm: f64| (mm * 72.0 / 25.4).round();
-        let size = (
-            points(geometry.page_width_mm),
-            points(geometry.page_height_mm),
-        );
+        let mut read = Vec::new();
+        for part in parts {
+            let part = part.map(|part| Part::read(part, geometry));
+            read.push(part.transpose().map_err(failed)?);
+        }
+        let (parts, outline) = self.print_tocs(read, geometry, objects)?;
+
         let mut documents = Vec::new();
         let mut printed = Vec::new();
-        let mut outline = Outline::default();
+        let mut entries = HashMap::new();
+        let mut toc_pages = Vec::new();
+        let mut first_page = 0;
         for (part, object) in parts.into_iter().zip(objects) {
-            let mut doc = Document::load_mem(&part.pdf).map_err(failed)?;
-            if !fits(&part) {
-                scale::scale_pages(&mut doc, part.scale, size).map_err(failed)?;
-            }
-            let pages = doc.page_iter().count();
-            let (title, headings, places) = match part.facts {
-                Some(facts) => {
-                    let areas = add_links(&mut doc, &facts).map_err(failed)?;
-                    let places: Vec<_> = areas.iter().map(|areas| place(areas)).collect();
-                    (facts.title, facts.headings, places)
+            if object.is_table_of_content {
+                toc_pages.extend(first_page..first_page + part.pages);
+                for (name, place) in part.anchors {
+                    let Some(place) = place else { continue };
+                    let page = first_page + place.page;
+                    // Of two tables of contents, the first one.
+                    entries.entry(name).or_insert(Place { page, ..place });
                 }
-                None => Default::default(),
-            };
-            if object.include_in_outline {
-                let headings = headings.into_iter().map(|h| (h.level, h.text));
-                outline.add(title.clone(), headings.zip(places), pages);
-            } else {
-                outline.skip(pages);
             }
+            first_page += part.pages;
             printed.push(Printed {
                 object,
-                title,
-                pages,
+                title: part.title,
+                pages: part.pages,
             });
-            documents.push(doc);
+            documents.push(part.doc);
         }
         let mut doc = merge_documents(documents).map_err(failed)?;
+        if !toc_pages.is_empty() {
+            let links_back = |object: usize| objects[object].toc.back_links;
+            toc::link(&mut doc, &outline, &toc_pages, &entries, links_back).map_err(failed)?;
+        }
         if has_bands {
             self.add_bands(&mut doc, geometry, &printed, &outline.sections(), bands)?;
         }
         self.finish_outline(&mut doc, &outline)?;
         set_metadata(&mut doc, global);
+        // Such as links that others took the place of, which can name local files.
+        doc.prune_objects();
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).map_err(ConvertError::Io)?;
         Ok(pdf)
+    }
+
+    /// Print the tables of contents, which `parts` does not have yet, and give the
+    /// outline of the whole document.
+    ///
+    /// How many pages they have changes the numbers in them, and so does what they
+    /// have in the outline themselves.  So, as in the original, they are printed
+    /// until nothing changes.
+    fn print_tocs(
+        &self,
+        mut parts: Vec<Option<Part>>,
+        geometry: &PageGeometry,
+        objects: &[&PdfObject],
+    ) -> Result<(Vec<Part>, Outline), ConvertError> {
+        // More than enough, unless a style sheet goes back and forth.
+        const TRIES: usize = 8;
+        let mut outline = make_outline(&parts, objects);
+        let has_toc = objects.iter().any(|object| object.is_table_of_content);
+        for attempt in 1..=TRIES {
+            if !has_toc {
+                break;
+            }
+            for (part, object) in parts.iter_mut().zip(objects) {
+                if !object.is_table_of_content {
+                    continue;
+                }
+                let html = toc::html(object, &outline, self.global.page_offset)?;
+                let file = temporary_page(&mut html.as_bytes())?;
+                let input = HtmlInput::File(file.to_path_buf());
+                let printed = self.print(&input, object, *geometry, true)?;
+                self.page_warnings.add_new(&printed.warnings);
+                *part = Some(Part::read(printed, geometry).map_err(failed)?);
+            }
+            let next = make_outline(&parts, objects);
+            let is_final = next.to_xml(0, u32::MAX) == outline.to_xml(0, u32::MAX);
+            outline = next;
+            if is_final {
+                break;
+            }
+            if attempt == TRIES {
+                self.page_warnings.add_new(&[
+                    "the table of contents changes each time it is printed, so its page numbers \
+                     may be wrong"
+                        .into(),
+                ]);
+            }
+        }
+        Ok((parts.into_iter().flatten().collect(), outline))
     }
 
     /// Write the outline into the PDF and to the file, where asked for.
@@ -286,12 +345,106 @@ impl PdfConverter {
         }
         if let Some(path) = &global.dump_outline {
             // All of it, whatever the options for the one in the PDF say.
-            std::fs::write(path, outline.to_xml(global.page_offset)).map_err(|e| {
+            std::fs::write(path, outline.to_xml(global.page_offset, u32::MAX)).map_err(|e| {
                 ConvertError::Render(format!("could not write the outline to {path}: {e}"))
             })?;
         }
         Ok(())
     }
+}
+
+/// What came of an object, on the paper asked for.
+struct Part {
+    doc: Document,
+    pages: usize,
+    title: String,
+    headings: Vec<Heading>,
+    /// The entries of a table of contents.
+    anchors: Vec<(String, Option<Place>)>,
+}
+
+/// Whether what was printed has the size asked for.
+fn fits(part: &PrintedPage) -> bool {
+    (part.scale - 1.0).abs() < 1e-6
+}
+
+fn failed(e: lopdf::Error) -> ConvertError {
+    ConvertError::Render(format!("failed to put the PDF together: {e}"))
+}
+
+impl Part {
+    fn read(part: PrintedPage, geometry: &PageGeometry) -> Result<Self, lopdf::Error> {
+        // In whole points, as the original writes them.
+        let points = |mm: f64| (mm * 72.0 / 25.4).round();
+        let size = (
+            points(geometry.page_width_mm),
+            points(geometry.page_height_mm),
+        );
+        let mut doc = Document::load_mem(&part.pdf)?;
+        if !fits(&part) {
+            scale::scale_pages(&mut doc, part.scale, size)?;
+        }
+        let pages = doc.page_iter().count();
+        let Some(facts) = part.facts else {
+            return Ok(Self {
+                doc,
+                pages,
+                title: String::new(),
+                headings: Vec::new(),
+                anchors: Vec::new(),
+            });
+        };
+        let areas = add_links(&mut doc, &facts)?;
+        let mut places = areas.iter().map(|areas| place(areas));
+        let headings = facts.headings.into_iter().zip(&mut places);
+        let headings = headings.map(|(heading, place)| Heading {
+            level: heading.level,
+            text: heading.text,
+            place,
+            area: heading.area,
+        });
+        Ok(Self {
+            doc,
+            pages,
+            title: facts.title,
+            headings: headings.collect(),
+            anchors: facts.anchors.into_iter().zip(places).collect(),
+        })
+    }
+}
+
+/// The outline of what was printed so far.  Of a table of contents that is
+/// missing, it has what there most likely will be: a page with its caption.
+fn make_outline(parts: &[Option<Part>], objects: &[&PdfObject]) -> Outline {
+    let mut outline = Outline::default();
+    for (part, object) in parts.iter().zip(objects) {
+        let caption = || object.toc.caption_text.clone();
+        match part {
+            // As in the original, it is always in the outline.
+            Some(part) if object.is_table_of_content => {
+                outline.add(caption(), part.headings.iter().cloned(), part.pages);
+            }
+            Some(part) if object.include_in_outline => {
+                outline.add(
+                    part.title.clone(),
+                    part.headings.iter().cloned(),
+                    part.pages,
+                );
+            }
+            Some(part) => outline.skip(part.pages),
+            None => {
+                let heading = Heading {
+                    level: 1,
+                    text: caption(),
+                    place: Some(Place::default()),
+                    area: [0.0; 4],
+                };
+                outline.add(caption(), [heading], 1);
+            }
+        }
+    }
+    outline.name(|index| objects[index].is_table_of_content);
+    outline
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +469,7 @@ fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
             PAPER_SIZE,
             "--print-media-type",
             "--replace",
+            "--xsl-style-sheet",
             "--zoom",
             "[section], [subsection]",
         ],
@@ -328,7 +482,6 @@ fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
             "--orientation",
             "--outline-depth",
             PAPER_SIZE,
-            "toc, --toc",
             "pdf_a_conformance",
         ],
     }
@@ -385,11 +538,8 @@ impl PdfConverter {
         ]);
 
         for o in &self.objects {
-            if o.is_table_of_content {
-                given.push("toc, --toc");
-                given.extend(o.toc_xsl.is_some().then_some("--xsl-style-sheet"));
-                continue;
-            }
+            let has_style = o.is_table_of_content && o.toc_xsl.is_some();
+            given.extend(has_style.then_some("--xsl-style-sheet"));
             given.extend(given_page_options(&o.web, &o.load));
             given.extend(given_options([
                 ("--disable-external-links", !o.use_external_links),
@@ -575,6 +725,10 @@ impl Converter for PdfConverter {
         // TOC support: pre-fetch HTML and collect headings from non-TOC objects.
         // -----------------------------------------------------------------------
         let has_toc = self.objects.iter().any(|o| o.is_table_of_content);
+        if has_toc {
+            self.page_warnings
+                .add_new(&["the table of contents has no page numbers with this backend".into()]);
+        }
 
         // Find TOC settings from the first TOC object (used for back-link injection).
         let toc_settings = self
@@ -724,20 +878,31 @@ impl Converter for PdfConverter {
         let mut places = areas.iter().map(|areas| place(areas));
         let mut outline = Outline::default();
         let mut first_page = 0;
+        let is_toc: Vec<bool> = rendered
+            .iter()
+            .map(|part| part.0.is_table_of_content)
+            .collect();
         for (object, title, headings, pages) in rendered {
             if object.include_in_outline {
-                let headings = headings.into_iter().map(|h| (h.level, h.text));
                 let places = places.by_ref().map(|place| {
                     let place = place?;
                     let page = place.page - first_page;
                     Some(Place { page, ..place })
                 });
-                outline.add(title, headings.zip(places), pages);
+                let headings = headings.into_iter().zip(places);
+                let headings = headings.map(|(heading, place)| Heading {
+                    level: heading.level,
+                    text: heading.text,
+                    place,
+                    area: [0.0; 4],
+                });
+                outline.add(title, headings, pages);
             } else {
                 outline.skip(pages);
             }
             first_page += pages;
         }
+        outline.name(|index| is_toc[index]);
         self.finish_outline(&mut doc, &outline)?;
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).map_err(ConvertError::Io)?;
@@ -1369,68 +1534,6 @@ pub fn generate_toc_html(headings: &[HeadingEntry], toc: &TableOfContent) -> Str
         title = escape_html(&toc.caption_text),
         rows = rows,
     )
-}
-
-/// Return the default XSLT stylesheet used to render the TOC XML document.
-///
-/// This is the same default stylesheet that the original wkhtmltopdf uses.
-/// It can be printed to stdout via the `--dump-default-toc-xsl` CLI flag so
-/// that users can customise it and pass it back with `--xsl-style-sheet`.
-pub fn default_toc_xsl() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8"?>
-<xsl:stylesheet version="2.0"
-  xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
-  xmlns:outline="http://wkhtmltopdf.org/outline"
-  xmlns="http://www.w3.org/1999/xhtml">
-  <xsl:output doctype-public="-//W3C//DTD XHTML 1.0 Strict//EN"
-    doctype-system="http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"
-    indent="yes" />
-  <xsl:template match="outline:outline">
-    <html>
-      <head>
-        <title>Table of Contents</title>
-        <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
-        <style>
-          h1 { text-align: center; font-size: 1.4em; }
-          div { margin-top: 1em; }
-          div div { margin-left: 1em; font-size: 0.8em; margin-top: 0; }
-          span.dotfill {
-            display: inline-block;
-            border-bottom: 1px dotted black;
-            flex: 1;
-            margin: 0 0.3em 0.15em;
-          }
-          a { color: black; text-decoration: none; }
-          div.toc-entry { display: flex; align-items: baseline; }
-          div.toc-entry a { white-space: nowrap; }
-          div.toc-entry span.page { white-space: nowrap; }
-        </style>
-      </head>
-      <body>
-        <h1><xsl:value-of select="@title"/></h1>
-        <xsl:apply-templates select="outline:item/outline:item"/>
-      </body>
-    </html>
-  </xsl:template>
-  <xsl:template match="outline:item">
-    <xsl:if test="@title!=''">
-      <div class="toc-entry">
-        <a>
-          <xsl:if test="@link">
-            <xsl:attribute name="href"><xsl:value-of select="@link"/></xsl:attribute>
-          </xsl:if>
-          <xsl:value-of select="@title"/>
-        </a>
-        <span class="dotfill"></span>
-        <span class="page"><xsl:value-of select="@page"/></span>
-      </div>
-    </xsl:if>
-    <div>
-      <xsl:apply-templates select="outline:item"/>
-    </div>
-  </xsl:template>
-</xsl:stylesheet>
-"#
 }
 
 // ---------------------------------------------------------------------------
@@ -2172,21 +2275,9 @@ mod tests {
     }
 
     #[test]
-    fn default_toc_xsl_is_non_empty_xml() {
-        let xsl = default_toc_xsl();
-        assert!(!xsl.is_empty());
-        assert!(xsl.contains("<?xml"), "should start with XML declaration");
-        assert!(
-            xsl.contains("xsl:stylesheet"),
-            "should contain stylesheet element"
-        );
-        assert!(xsl.contains("outline:item"), "should handle outline items");
-    }
-
-    #[test]
-    fn table_of_content_default_depth_is_3() {
+    fn a_toc_has_all_headings_by_default() {
         let toc = wkhtmltopdf_settings::TableOfContent::default();
-        assert_eq!(toc.depth, 3);
+        assert_eq!(toc.depth, 9);
     }
 
     #[test]
