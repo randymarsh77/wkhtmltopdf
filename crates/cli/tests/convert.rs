@@ -1248,18 +1248,225 @@ fn headers_that_cannot_be_printed_are_errors() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Headings
+// ---------------------------------------------------------------------------
+
+/// The entries of the outline in a PDF: how deep, what, and on which page.
+fn outline(doc: &Document) -> Vec<(usize, String, u32)> {
+    fn add(
+        doc: &Document,
+        parent: &Dictionary,
+        depth: usize,
+        entries: &mut Vec<(usize, String, u32)>,
+    ) {
+        let mut next = parent.get(b"First").ok();
+        while let Some(item) = next {
+            let item = doc.dereference(item).expect("an item").1;
+            let item = item.as_dict().expect("a dictionary");
+            let title = item.get(b"Title").and_then(lopdf::decode_text_string);
+            let place = item.get(b"Dest").and_then(Object::as_array).expect("Dest");
+            let page = place[0].as_reference().expect("a page");
+            let pages = doc.get_pages();
+            let page = pages.iter().find(|(_, id)| **id == page);
+            let page = page.expect("a page of the document").0;
+            entries.push((depth, title.expect("Title"), *page));
+            add(doc, item, depth + 1, entries);
+            next = item.get(b"Next").ok();
+        }
+    }
+    let mut entries = Vec::new();
+    if let Ok(outlines) = doc.catalog().expect("catalog").get(b"Outlines") {
+        let outlines = doc.dereference(outlines).expect("the outline").1;
+        add(doc, outlines.as_dict().expect("it"), 0, &mut entries);
+    }
+    entries
+}
+
+/// Pages that also printpdf can read.
+fn add_pages_with_headings(pages: &Pages) -> [PathBuf; 2] {
+    let add = |name: &str, body: &str| {
+        let path = pages.output(name);
+        let head = format!("<meta charset=\"utf-8\"/><title>{name}</title>");
+        let html = format!("<html><head>{head}</head><body>{body}</body></html>");
+        std::fs::write(&path, html).expect("write page");
+        path
+    };
+    let next_page = "style=\"break-before:page\"";
+    [
+        add(
+            "a.html",
+            &format!(
+                "<p>Two</p><h1>One <b>&amp; é</b></h1><h2>First</h2><h4>Deep</h4>\
+                 <h1 {next_page}>Two</h1><p>Text</p><h2>Second</h2>"
+            ),
+        ),
+        add("b.html", "<h1>Three</h1>"),
+    ]
+}
+
 #[test]
-fn names_of_sections_are_reported() {
+fn the_outline_has_the_headings() {
+    let mut backends = backends();
+    backends.push("printpdf".into());
+    for backend in backends {
+        let pages = Pages::new();
+        let [first, second] = add_pages_with_headings(&pages);
+        let out = pages.output("out.pdf");
+        let convert = |args: &[&str]| {
+            let args = [&["--backend", &backend], args].concat();
+            outline(&pdf(&args, &[&first, &second, &out]))
+        };
+        let entry = |(depth, title, page): (usize, &str, u32)| (depth, title.to_owned(), page);
+        let all = [
+            (0, "One & é", 1),
+            (1, "First", 1),
+            (2, "Deep", 1),
+            (0, "Two", 2),
+            (1, "Second", 2),
+            (0, "Three", 3),
+        ]
+        .map(entry);
+        assert_eq!(convert(&[]), all, "{backend}");
+        let doc = Document::load(&out).expect("a PDF");
+        let mode = doc.catalog().and_then(|catalog| catalog.get(b"PageMode"));
+        assert_eq!(
+            mode.and_then(Object::as_name).ok(),
+            Some(&b"UseOutlines"[..])
+        );
+
+        let top: Vec<_> = all
+            .iter()
+            .filter(|(depth, ..)| *depth == 0)
+            .cloned()
+            .collect();
+        assert_eq!(convert(&["--outline-depth", "1"]), top, "{backend}");
+        assert_eq!(convert(&["--no-outline"]), [], "{backend}");
+
+        let second = second.to_str().expect("UTF-8");
+        let args = ["--backend", &backend, "cover", second];
+        let after_cover = all[..5].iter().cloned();
+        let after_cover: Vec<_> = after_cover.map(|(d, t, page)| (d, t, page + 1)).collect();
+        assert_eq!(
+            outline(&pdf(&args, &[&first, &out])),
+            after_cover,
+            "{backend}"
+        );
+    }
+}
+
+#[test]
+fn the_dump_of_the_outline_is_that_of_the_original() {
+    let mut backends = backends();
+    backends.push("printpdf".into());
+    for backend in backends {
+        let pages = Pages::new();
+        let [first, second] = add_pages_with_headings(&pages);
+        let dump = pages.output("outline.xml");
+        let args = [
+            "--backend",
+            &backend,
+            // It is about the one in the PDF.
+            "--no-outline",
+            "--dump-outline",
+            dump.to_str().expect("UTF-8"),
+        ];
+        pdf(&args, &[&first, &second, &pages.output("out.pdf")]);
+        assert_eq!(
+            std::fs::read_to_string(&dump).expect("the dump"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<outline xmlns="http://wkhtmltopdf.org/outline">
+  <item title="a.html" page="0" link="__WKANCHOR_0" backLink="__WKANCHOR_1">
+    <item title="One &amp; é" page="1" link="__WKANCHOR_2" backLink="__WKANCHOR_3">
+      <item title="First" page="1" link="__WKANCHOR_4" backLink="__WKANCHOR_5">
+        <item title="Deep" page="1" link="__WKANCHOR_6" backLink="__WKANCHOR_7"/>
+      </item>
+    </item>
+    <item title="Two" page="2" link="__WKANCHOR_8" backLink="__WKANCHOR_9">
+      <item title="Second" page="2" link="__WKANCHOR_a" backLink="__WKANCHOR_b"/>
+    </item>
+  </item>
+  <item title="b.html" page="2" link="__WKANCHOR_c" backLink="__WKANCHOR_d">
+    <item title="Three" page="3" link="__WKANCHOR_e" backLink="__WKANCHOR_f"/>
+  </item>
+</outline>
+"#,
+            "{backend}"
+        );
+    }
+}
+
+#[test]
+fn visible_headings_are_found_whatever_their_style() {
+    // Its policy forbids scripts and styles that are not its own.
+    let body = "<meta http-equiv=Content-Security-Policy \
+                content=\"default-src 'none'; style-src 'unsafe-inline'\">\
+                <style>h1 a { border: 9px solid red } h1 > :first-child { color: #0a0 }</style>\
+                <h1 style='opacity: .5'><b>Pale</b></h1>\
+                <div style='mix-blend-mode: multiply'><h1>Blended</h1></div>\
+                <h1 style='transform: rotate(3deg)'>Turned</h1>\
+                <h1 style='display: flex'><a href='http://example.com/'>Link</a></h1>\
+                <h1 style='display: none'>None</h1>\
+                <h1 style='visibility: hidden'>Hidden</h1><h1> </h1>\
+                <h1 id=host>Host</h1>";
+    for backend in backends() {
+        let doc = page_pdf(&backend, &[], body);
+        let titles: Vec<String> = outline(&doc).into_iter().map(|entry| entry.1).collect();
+        let expected = ["Pale", "Blended", "Turned", "Link", "Host"];
+        assert_eq!(titles, expected, "{backend}");
+        // Nothing is left of how they were found.
+        let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page");
+        let links = page.get(b"Annots").map(|links| doc.dereference(links));
+        let links = links.map_or(0, |links| {
+            links.expect("links").1.as_array().expect("a list").len()
+        });
+        assert!(links <= 1, "{backend}: {links} links");
+        assert!(!format!("{:?}", doc.objects).contains("wkhtmltopdf-heading"));
+    }
+}
+
+#[test]
+fn headers_and_footers_know_their_section() {
     for backend in backends() {
         let pages = Pages::new();
-        let page = pages.add("page.html", "<h1>One</h1>");
-        let output = succeed(
-            env!("CARGO_BIN_EXE_wkhtmltopdf"),
-            &["--backend", &backend, "--header-left", "In [section]"],
-            &[&page, &pages.output("out.pdf")],
-        );
-        assert_eq!(reported(&output), ["[section], [subsection]"], "{backend}");
+        let [first, second] = add_pages_with_headings(&pages);
+        let footer = "<p id=p></p><script>p.textContent = \
+                      new URLSearchParams(location.search).get('section')</script>";
+        let footer = pages.add("footer.html", footer);
+        let args = [
+            "--backend",
+            &backend,
+            "--header-left",
+            "[section]|[subsection]|[subSubSection]",
+            "--footer-html",
+            footer.to_str().expect("UTF-8"),
+        ];
+        // Not the outline alone needs the headings.
+        for more in [&[][..], &["--no-outline"]] {
+            let args = [&args, more].concat();
+            let doc = pdf(&args, &[&first, &second, &pages.output("out.pdf")]);
+            for (page, header, footer) in [
+                (1, "One&é|First|Deep", "One&é"),
+                (2, "Two|Second|Deep", "Two"),
+                // As in the original, a section does not end the one below it.
+                (3, "Three|Second|Deep", "Three"),
+            ] {
+                assert_eq!(bands(&doc, page), [header, footer], "{backend} {page}");
+            }
+        }
     }
+}
+
+#[test]
+fn names_of_sections_are_reported_by_printpdf() {
+    let pages = Pages::new();
+    let [page, _] = add_pages_with_headings(&pages);
+    let output = succeed(
+        env!("CARGO_BIN_EXE_wkhtmltopdf"),
+        &["--backend", "printpdf", "--header-left", "In [section]"],
+        &[&page, &pages.output("out.pdf")],
+    );
+    assert_eq!(reported(&output), ["[section], [subsection]"]);
 }
 
 #[test]
@@ -1334,6 +1541,7 @@ fn pdf_options_without_effect_are_reported() {
         ),
         (&["--no-stop-slow-scripts"], "--no-stop-slow-scripts"),
         (&["--orientation", "Landscape"], "--orientation"),
+        (&["--outline-depth", "2"], "--outline-depth"),
         (&["--page-offset", "1"], "--page-offset"),
         (&["--page-size", "A5"], PAPER_SIZE),
         (&["--post", "a", "b"], "--post"),
@@ -1358,6 +1566,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--javascript-delay",
                 "--margin-*",
                 "--orientation",
+                "--outline-depth",
                 "--page-offset",
                 PAPER_SIZE,
                 "--print-media-type",
@@ -1373,6 +1582,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--no-background",
                 "--no-images",
                 "--orientation",
+                "--outline-depth",
                 "--page-offset",
                 PAPER_SIZE,
                 "--print-media-type",
@@ -1387,6 +1597,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--header-*",
                 "--margin-*",
                 "--orientation",
+                "--outline-depth",
                 PAPER_SIZE,
                 "--proxy",
                 "toc, --toc",

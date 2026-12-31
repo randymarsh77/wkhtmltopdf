@@ -134,8 +134,9 @@ backend does not follow is reported on stderr.
 | URL / local file input | Fully supported |
 | Page size and orientation | Fully supported |
 | Margins | Fully supported |
-| Headers and footers (text) | Fully supported; variables `[page]`, `[toPage]`, `[date]`, `[title]`, `[url]` |
+| Headers and footers (text) | Fully supported; variables `[page]`, `[toPage]`, `[date]`, `[title]`, `[url]`; the browser engines also have the others of the original, such as `[section]` |
 | Headers and footers (HTML) | Fully supported via `--header-html` / `--footer-html` |
+| Outline | Fully supported, with `--outline-depth`, `--exclude-from-outline` and `--dump-outline` |
 | Table of contents (`--toc`) | Fully supported; depth configurable via `--toc-depth` |
 | Cookies, custom HTTP headers | Fully supported |
 | Basic authentication | Fully supported |

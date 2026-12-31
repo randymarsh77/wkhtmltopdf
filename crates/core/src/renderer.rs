@@ -148,26 +148,80 @@ pub struct PageFacts {
     /// Where its body ends on paper, in millimetres from its top.  On one page,
     /// that is how high it is.
     pub body_end_mm: f64,
+    /// Its headings with text, in the order of the document, if they were asked
+    /// for.  Some may not be visible, and then have no mark in the PDF.
+    pub headings: Vec<Heading>,
 }
 
+/// A heading of a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heading {
+    /// 1 for `<h1>`.
+    pub level: u32,
+    pub text: String,
+}
+
+/// What the headings are marked with in the PDF.  No engine says which page a
+/// heading is on, so there is a mark at the top left of each one.  Whoever asks
+/// for them has to look for both kinds, and to remove the links.
+///
+/// Neither is in the PDF for a heading that is clipped away, or that has a CSS
+/// filter, which engines print as a picture.
+#[derive(Clone, Copy)]
+pub(crate) enum Marks {
+    /// Links to [`MARK_SCHEME`] and the index of the heading.  For Chromium.
+    Links,
+    /// Squares of the colour that is one more than the index of the heading, and
+    /// of the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
+    /// writes no links, and on macOS they are lost where a page has layers.
+    #[cfg_attr(not(has_webkit), allow(dead_code))]
+    Squares,
+}
+
+/// The scheme of the links that mark headings.
+pub const MARK_SCHEME: &str = "wkhtmltopdf-heading";
+
+/// The opacity of the squares that mark headings.  It is the lowest that there
+/// is.
+pub const MARK_OPACITY: f64 = 1.0 / 255.0;
+
 /// Gives what [`PageFacts::read`] takes.
-pub(crate) fn page_facts_script() -> String {
-    format!(
-        "JSON.stringify([...{PAGE_SIZE_SCRIPT}, scrollY + \
-         (document.body || document.documentElement).getBoundingClientRect().bottom, \
-         document.title])"
-    )
+pub(crate) fn page_facts_script(marks: Option<Marks>) -> String {
+    let mark_style = match marks {
+        None => "null".into(),
+        Some(Marks::Links) => "() => ''".into(),
+        Some(Marks::Squares) => format!(
+            "index => {{ const colour = index + 1; return `background: \
+             rgba(${{colour >> 16}}, ${{colour >> 8 & 255}}, ${{colour & 255}}, {MARK_OPACITY}) \
+             !important; -webkit-print-color-adjust: exact !important`; }}"
+        ),
+    };
+    include_str!("page_facts.js")
+        .replace("MARK_STYLE;", &format!("{mark_style};"))
+        .replace("MARK_SCHEME", MARK_SCHEME)
+        .replace("PAGE_SIZE", PAGE_SIZE_SCRIPT)
 }
 
 impl PageFacts {
     /// `answer` is that of [`page_facts_script`] before the page was printed.
     pub(crate) fn read(answer: &str, scale: &PrintScale, geometry: &PageGeometry) -> Option<Self> {
-        let (width, _, body_end, title): (f64, f64, f64, String) =
-            serde_json::from_str(answer).ok()?;
-        let points = body_end * scale.points_per_pixel(geometry, width);
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            width: f64,
+            body_end: f64,
+            title: String,
+            headings: Vec<(u32, String)>,
+        }
+        let answer: Answer = serde_json::from_str(answer).ok()?;
+        let points = answer.body_end * scale.points_per_pixel(geometry, answer.width);
+        let headings = answer.headings.into_iter();
         Some(Self {
-            title,
+            title: answer.title,
             body_end_mm: points * 25.4 / 72.0,
+            headings: headings
+                .map(|(level, text)| Heading { level, text })
+                .collect(),
         })
     }
 }
@@ -377,6 +431,8 @@ pub struct HeadlessRenderer {
     pub print_backgrounds: bool,
     /// Print with the page's print styles instead of its screen styles.
     pub print_media_type: bool,
+    /// Find the headings of a page that is printed: see [`PageFacts::headings`].
+    pub find_headings: bool,
     /// How large a printed page is.
     pub scale: PrintScale,
     /// The local files that the page may use.
@@ -414,6 +470,7 @@ impl HeadlessRenderer {
             load_images: true,
             print_backgrounds: true,
             print_media_type: false,
+            find_headings: false,
             scale: PrintScale::default(),
             files: FileAccess::default(),
             enable_plugins: false,
@@ -506,7 +563,7 @@ impl HeadlessRenderer {
                 &self.request(input),
                 &options,
                 screen_styles,
-                &page_facts_script(),
+                &page_facts_script(self.find_headings.then_some(Marks::Links)),
                 &guard,
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
@@ -633,8 +690,15 @@ mod tests {
     #[test]
     fn what_a_page_says_is_read() {
         let read = |answer| PageFacts::read(answer, &PrintScale::default(), &A4);
-        let facts = read(r#"[1000, 50, 100.5, "A \"title\""]"#).expect("facts");
+        let answer = r#"{"width": 1000, "bodyEnd": 100.5, "title": "A \"title\"",
+                         "headings": [[2, "One"]]}"#;
+        let facts = read(answer).expect("facts");
         assert_eq!(facts.title, "A \"title\"");
+        let heading = Heading {
+            level: 2,
+            text: "One".into(),
+        };
+        assert_eq!(facts.headings, [heading]);
         // The page is wider than the paper: see the tests of `scale`.
         let height = 100.5 * 0.53775 * 25.4 / 72.0;
         assert!((facts.body_end_mm - height).abs() < 0.05, "{facts:?}");

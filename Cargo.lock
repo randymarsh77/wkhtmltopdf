@@ -2122,6 +2122,7 @@ dependencies = [
  "percent-encoding",
  "pkg-config",
  "qt-build-utils",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",

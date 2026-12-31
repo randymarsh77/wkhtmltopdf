@@ -14,8 +14,8 @@ use serde_json::json;
 use crate::devtools::ChromePage;
 use crate::file_access::FileAccess;
 use crate::renderer::{
-    page_facts_script, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
-    Renderer, SCREEN_HEIGHT,
+    page_facts_script, HtmlInput, Marks, PageFacts, PageGeometry, PrintedPage, RenderError,
+    RenderedPage, Renderer, SCREEN_HEIGHT,
 };
 use crate::scale::{EngineScale, PrintScale};
 
@@ -187,6 +187,8 @@ pub struct ChromePdfOptions {
     pub generate_tagged_pdf: bool,
     /// Use the page's print styles instead of its screen styles.
     pub print_media_type: bool,
+    /// Find the headings: see [`PageFacts::headings`].
+    pub find_headings: bool,
 }
 
 impl Default for ChromePdfOptions {
@@ -200,6 +202,7 @@ impl Default for ChromePdfOptions {
             no_sandbox: false,
             generate_tagged_pdf: false,
             print_media_type: false,
+            find_headings: false,
         }
     }
 }
@@ -226,7 +229,9 @@ pub fn chrome_print_to_pdf(
         Duration::from_millis(opts.js_delay.into()),
     )?;
 
-    let facts = page.evaluate(&page_facts_script())?;
+    let facts = page.evaluate(&page_facts_script(
+        opts.find_headings.then_some(Marks::Links),
+    ))?;
     let facts = PageFacts::read(
         facts.as_str().unwrap_or_default(),
         &opts.scale,

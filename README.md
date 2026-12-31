@@ -65,11 +65,11 @@ the pages you convert.
 
 `--header-left`, `--footer-html` and the others work as in the original with the
 browser engines, and so do the names in brackets, such as `[page]`, `[toPage]`,
-`[title]` and `[date]`.  An HTML header or footer gets them in the query of its
+`[title]`, `[date]` and `[section]`.  An HTML header or footer gets them in the query of its
 URL, for its scripts.
 
-* `[section]`, `[subsection]` and `[subsubsection]` are empty so far, also in the
-  query.
+* As in the original, a new section does not end the subsection: `[subsection]`
+  stays what it was until the next one starts.
 * Without `--margin-top`, an HTML header gets as much room as it needs, and the
   same goes for `--margin-bottom` and a footer.  The original often leaves too
   little.
@@ -77,6 +77,19 @@ URL, for its scripts.
   second a page.  One without scripts is printed once.
 
 `printpdf` replaces only `[page]`, `[toPage]`, `[title]`, `[date]` and `[url]`.
+
+### Outline
+
+As in the original, the PDF has an outline of the headings of its pages, unless
+`--no-outline` is given.  `--outline-depth`, `--exclude-from-outline` and
+`--dump-outline` work as well, all of them with every backend.
+
+* Headings that cannot be seen are left out.  Those that are clipped away, as
+  pages do it for screen readers, are among them, which the original lists.
+* So are headings with a CSS `filter`, which the engines print as a picture.
+* After an input with several pages and `--exclude-from-outline`, the original
+  gives wrong page numbers in the file of `--dump-outline`, and the wrong
+  `[section]`.  Here they are right.
 
 ### Local files
 
