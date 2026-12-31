@@ -446,3 +446,44 @@ fn settings_without_effect_are_warnings() {
         }
     }
 }
+
+#[test]
+fn local_files_can_be_blocked() {
+    let files = Files::new();
+    let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'>\
+                   <rect width='300' height='300' fill='#f00'/></svg>";
+    std::fs::write(files.path("picture.svg"), picture).expect("write a picture");
+    let page = files.path("local.html");
+    // The program gives the page to the library as text, which has no folder.
+    let path = files.name("picture.svg").replace('\\', "/");
+    let html = format!(
+        "<!DOCTYPE html><body style='margin:0'>\
+         <img width=300 height=300 src='file:///{}'>",
+        path.trim_start_matches('/')
+    );
+    std::fs::write(&page, html).expect("write page");
+    for backend in browsers() {
+        for (blocks, colour) in [("false", [255, 0, 0]), ("true", [255; 3])] {
+            let out = files.path("out.png");
+            let settings = [
+                ("backend", &*backend),
+                ("fmt", "png"),
+                ("loadPage.blockLocalFileAccess", blocks),
+            ];
+            let output = run("image", &page, &out, &settings);
+            assert_converted(&output, &backend);
+            let picture = image::load_from_memory(&files.read("out.png")).expect("a picture");
+            let pixel = picture.to_rgb8().get_pixel(100, 100).0;
+            let is_near = pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) < 60);
+            assert!(is_near, "{backend}, {blocks}: {pixel:?}");
+
+            // WebKit does not say what it blocks.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("Blocked access to file"),
+                blocks == "true" && backend != "webkit",
+                "{backend}: {stderr}"
+            );
+        }
+    }
+}

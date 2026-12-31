@@ -9,10 +9,11 @@
 //! [`RenderError::BackendUnavailable`].
 
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use wkhtmltopdf_settings::{LoadPage, RenderBackend, Web};
 
+use crate::file_access::FileAccess;
 use crate::options::refuse_lost_protection;
 #[cfg(feature = "qt-webkit")]
 use crate::scale::EngineScale;
@@ -32,7 +33,7 @@ pub enum HtmlInput {
 }
 
 /// The characters of a file path that a URL cannot hold as they are.
-const NOT_IN_A_PATH: &AsciiSet = &CONTROLS
+pub(crate) const NOT_IN_A_PATH: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'#')
@@ -53,21 +54,24 @@ impl HtmlInput {
     pub fn to_url_string(&self) -> String {
         match self {
             HtmlInput::Url(url) => url.clone(),
-            HtmlInput::File(path) => {
-                let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-                let path = path.as_os_str().as_encoded_bytes();
-                if cfg!(windows) {
-                    // C:\dir\page.html is file:///C:/dir/page.html.
-                    let path: Vec<u8> = path
-                        .iter()
-                        .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
-                        .collect();
-                    format!("file:///{}", percent_encode(&path, NOT_IN_A_PATH))
-                } else {
-                    format!("file://{}", percent_encode(path, NOT_IN_A_PATH))
-                }
-            }
+            HtmlInput::File(path) => path_url(path, NOT_IN_A_PATH),
         }
+    }
+}
+
+/// The `file://` URL of a path, with these characters escaped.
+pub(crate) fn path_url(path: &Path, escaped: &'static AsciiSet) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let path = path.as_os_str().as_encoded_bytes();
+    if cfg!(windows) {
+        // C:\dir\page.html is file:///C:/dir/page.html.
+        let path: Vec<u8> = path
+            .iter()
+            .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
+            .collect();
+        format!("file:///{}", percent_encode(&path, escaped))
+    } else {
+        format!("file://{}", percent_encode(path, escaped))
     }
 }
 
@@ -78,6 +82,8 @@ pub struct RenderedPage {
     pub bytes: Vec<u8>,
     /// MIME type of the rendered output (e.g. `"image/png"`).
     pub mime_type: String,
+    /// What the engine could not do as it was asked to, for the user.
+    pub warnings: Vec<String>,
 }
 
 /// A page that has been printed.
@@ -109,6 +115,11 @@ impl PrintedPage {
             scale,
             warnings,
         }
+    }
+
+    pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings.extend(warnings);
+        self
     }
 }
 
@@ -279,6 +290,8 @@ pub struct HeadlessRenderer {
     pub print_media_type: bool,
     /// How large a printed page is.
     pub scale: PrintScale,
+    /// The local files that the page may use.
+    pub files: FileAccess,
     /// Allow browser plugins.
     pub enable_plugins: bool,
     /// Minimum font size, or the engine's default.
@@ -313,6 +326,7 @@ impl HeadlessRenderer {
             print_backgrounds: true,
             print_media_type: false,
             scale: PrintScale::default(),
+            files: FileAccess::default(),
             enable_plugins: false,
             minimum_font_size: None,
             default_encoding: None,
@@ -342,7 +356,7 @@ impl HeadlessRenderer {
     /// [`crate::options::followed_page_options`].  It is an error when ignoring
     /// one would expose what the user wants protected.
     pub fn from_settings(web: &Web, load: &LoadPage) -> Result<Self, RenderError> {
-        refuse_lost_protection(RenderBackend::Qt, web, load)?;
+        refuse_lost_protection(RenderBackend::Qt, web)?;
         Ok(Self {
             enable_javascript: web.enable_javascript,
             js_delay: load.js_delay,
@@ -353,6 +367,7 @@ impl HeadlessRenderer {
             print_backgrounds: web.background,
             print_media_type: load.print_media_type,
             scale: PrintScale::from_settings(web, load)?,
+            files: FileAccess::from_settings(load),
             enable_plugins: web.enable_plugins,
             minimum_font_size: web.minimum_font_size,
             default_encoding: web.default_encoding.clone(),
@@ -397,7 +412,8 @@ impl HeadlessRenderer {
             } else {
                 SCREEN_STYLES_SCRIPT
             };
-            crate::qt_webkit::render_pdf(&self.request(input), &options, screen_styles)
+            let guard = self.files.guard(input);
+            crate::qt_webkit::render_pdf(&self.request(input), &options, screen_styles, &guard)
                 .map(|printed| {
                     let scale = if printed.is_wide {
                         wide_scale
@@ -405,7 +421,7 @@ impl HeadlessRenderer {
                         scale.normal
                     };
                     let unread = printed.unread.iter().map(String::as_str);
-                    PrintedPage::new(printed.pdf, scale, unread)
+                    PrintedPage::new(printed.pdf, scale, unread).with_warnings(guard.warnings())
                 })
                 .map_err(|e| RenderError::RenderFailed(e.to_string()))
         }
@@ -459,19 +475,21 @@ impl Renderer for HeadlessRenderer {
         check_url_scheme(input)?;
 
         #[cfg(feature = "qt-webkit")]
-        return crate::qt_webkit::render_png(
-            &self.request(input),
-            &crate::qt_webkit::QtImageGeometry {
+        {
+            let guard = self.files.guard(input);
+            let geometry = crate::qt_webkit::QtImageGeometry {
                 width: self.viewport_width,
                 height: self.viewport_height,
                 smart_width: self.smart_width,
-            },
-        )
-        .map(|bytes| RenderedPage {
-            bytes,
-            mime_type: "image/png".to_string(),
-        })
-        .map_err(|e| RenderError::RenderFailed(e.to_string()));
+            };
+            crate::qt_webkit::render_png(&self.request(input), &geometry, &guard)
+                .map(|bytes| RenderedPage {
+                    bytes,
+                    mime_type: "image/png".to_string(),
+                    warnings: guard.warnings(),
+                })
+                .map_err(|e| RenderError::RenderFailed(e.to_string()))
+        }
 
         #[cfg(not(feature = "qt-webkit"))]
         Err(RenderError::BackendUnavailable(NOT_AVAILABLE.into()))
@@ -513,6 +531,7 @@ mod tests {
         let page = RenderedPage {
             bytes: vec![1, 2, 3],
             mime_type: "image/png".to_string(),
+            warnings: Vec::new(),
         };
         assert_eq!(page.bytes, vec![1, 2, 3]);
         assert_eq!(page.mime_type, "image/png");

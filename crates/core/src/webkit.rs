@@ -12,6 +12,7 @@
 //! [`RenderError::BackendUnavailable`] error so that downstream crates
 //! can compile unconditionally.
 
+use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
 use crate::renderer::SCREEN_STYLES_SCRIPT;
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
@@ -50,6 +51,7 @@ mod ffi {
         pub enable_javascript: c_int,
         pub print_media_type: c_int,
         pub screen_styles: *const c_char,
+        pub content_rules: *const c_char,
     }
 
     extern "C" {
@@ -69,6 +71,7 @@ mod ffi {
             smart_width: c_int,
             js_delay_ms: c_int,
             enable_javascript: c_int,
+            content_rules: *const c_char,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
         ) -> c_int;
@@ -98,6 +101,23 @@ const NOT_AVAILABLE: &str =
      found at build time. Install webkit2gtk-4.1-dev (Linux) or use macOS, \
      then rebuild.";
 
+/// The rules that block the files a page may not use, if there are any.
+#[cfg(has_webkit)]
+fn content_rules(
+    files: &FileAccess,
+    page: &HtmlInput,
+) -> Result<Option<std::ffi::CString>, RenderError> {
+    let rules = files.content_rules(page).map(std::ffi::CString::new);
+    rules
+        .transpose()
+        .map_err(|e| RenderError::RenderFailed(e.to_string()))
+}
+
+#[cfg(has_webkit)]
+fn pointer_or_null(text: &Option<std::ffi::CString>) -> *const std::os::raw::c_char {
+    text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr())
+}
+
 // ---------------------------------------------------------------------------
 // WebkitPdfOptions — Rust mirror of WkPdfOptions for public API
 // ---------------------------------------------------------------------------
@@ -113,6 +133,8 @@ pub struct WebkitPdfOptions {
     pub enable_javascript: bool,
     /// Use the page's print styles instead of its screen styles.
     pub print_media_type: bool,
+    /// The local files that the page may use.
+    pub files: FileAccess,
 }
 
 impl Default for WebkitPdfOptions {
@@ -124,6 +146,7 @@ impl Default for WebkitPdfOptions {
             js_delay_ms: 200,
             enable_javascript: true,
             print_media_type: false,
+            files: FileAccess::default(),
         }
     }
 }
@@ -168,6 +191,8 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
+    let content_rules = content_rules(&opts.files, input)?;
+
     let c_opts = ffi::WkPdfOptions {
         paper: ffi_paper(&papers[0], css),
         wide_paper: ffi_paper(&papers[1], wide_css),
@@ -179,6 +204,7 @@ pub fn webkit_print_to_pdf(
         enable_javascript: opts.enable_javascript as c_int,
         print_media_type: opts.print_media_type as c_int,
         screen_styles: screen_styles.as_ptr(),
+        content_rules: pointer_or_null(&content_rules),
     };
 
     let mut data: *mut u8 = ptr::null_mut();
@@ -253,6 +279,8 @@ pub struct WebkitRenderer {
     pub js_delay: u32,
     /// Whether the page may run JavaScript.
     pub enable_javascript: bool,
+    /// The local files that the page may use.
+    pub files: FileAccess,
 }
 
 impl WebkitRenderer {
@@ -263,6 +291,7 @@ impl WebkitRenderer {
             smart_width: true,
             js_delay: 200,
             enable_javascript: true,
+            files: FileAccess::default(),
         }
     }
 }
@@ -285,6 +314,8 @@ impl Renderer for WebkitRenderer {
             RenderError::RenderFailed(format!("URL contains interior NUL byte: {e}"))
         })?;
 
+        let content_rules = content_rules(&self.files, input)?;
+
         let mut data: *mut u8 = ptr::null_mut();
         let mut len: usize = 0;
 
@@ -296,6 +327,7 @@ impl Renderer for WebkitRenderer {
                 self.smart_width as c_int,
                 self.js_delay as c_int,
                 self.enable_javascript as c_int,
+                pointer_or_null(&content_rules),
                 &mut data,
                 &mut len,
             )
@@ -322,6 +354,7 @@ impl Renderer for WebkitRenderer {
         Ok(RenderedPage {
             bytes,
             mime_type: "image/png".into(),
+            warnings: Vec::new(),
         })
     }
 

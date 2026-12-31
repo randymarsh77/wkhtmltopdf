@@ -1058,15 +1058,22 @@ unsafe fn convert_image(
         None => None,
     };
     let image = ImageConverter::with_backend(settings, conv.backend);
+    fire_image_warnings(conv, image.warnings());
+    let picture = convert_to(&image, conv.settings.output.as_deref())?;
+    fire_image_warnings(conv, image.page_warnings());
+    Ok(picture)
+}
+
+unsafe fn fire_image_warnings(conv: &mut wkhtmltoimage_converter, warnings: Vec<String>) {
+    let raw: *mut wkhtmltoimage_converter = conv;
     let warning_cb = conv.warning_cb;
     if let Some(cb) = warning_cb.filter(|_| conv.settings.log_level >= LogLevel::Warn) {
-        for warning in image.warnings() {
+        for warning in warnings {
             if let Ok(msg) = CString::new(warning) {
-                cb(conv, msg.as_ptr());
+                cb(raw, msg.as_ptr());
             }
         }
     }
-    convert_to(&image, conv.settings.output.as_deref())
 }
 
 unsafe fn fire_image_phase_changed(conv: &mut wkhtmltoimage_converter) {

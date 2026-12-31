@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::devtools::ChromePage;
+use crate::file_access::FileAccess;
 use crate::renderer::{
     HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer, SCREEN_HEIGHT,
 };
@@ -101,6 +102,8 @@ pub struct ChromeRenderer {
     pub viewport_height: i32,
     /// Widen a picture when the page does not fit in `viewport_width`.
     pub smart_width: bool,
+    /// The local files that the page may use.
+    pub files: FileAccess,
 }
 
 impl ChromeRenderer {
@@ -111,6 +114,7 @@ impl ChromeRenderer {
             viewport_width: 1024,
             viewport_height: 0,
             smart_width: true,
+            files: FileAccess::default(),
         }
     }
 }
@@ -131,7 +135,7 @@ impl Renderer for ChromeRenderer {
             // its view.
             height = 10;
         }
-        let mut page = ChromePage::open(&find_chrome()?, self.no_sandbox)?;
+        let mut page = ChromePage::open(&find_chrome()?, self.no_sandbox, self.files.guard(input))?;
         page.set_view(width, height)?;
         page.load(
             &input.to_url_string(),
@@ -155,6 +159,7 @@ impl Renderer for ChromeRenderer {
         Ok(RenderedPage {
             bytes: page.take_picture(width, height)?,
             mime_type: "image/png".into(),
+            warnings: page.warnings(),
         })
     }
 }
@@ -169,6 +174,8 @@ pub struct ChromePdfOptions {
     pub geometry: PageGeometry,
     /// How large the page is on it.
     pub scale: PrintScale,
+    /// The local files that the page may use.
+    pub files: FileAccess,
     /// Whether to print background graphics.
     pub print_background: bool,
     /// Milliseconds to wait after the page has loaded.
@@ -186,6 +193,7 @@ impl Default for ChromePdfOptions {
         Self {
             geometry: PageGeometry::default(),
             scale: PrintScale::default(),
+            files: FileAccess::default(),
             print_background: true,
             js_delay: 200,
             no_sandbox: false,
@@ -203,7 +211,7 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<PrintedPage, RenderError> {
-    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox)?;
+    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox, opts.files.guard(input))?;
     // Before it loads, because its scripts can ask.
     page.set_media_type(if opts.print_media_type {
         "print"
@@ -242,7 +250,7 @@ pub fn chrome_print_to_pdf(
         "printBackground": opts.print_background,
         "generateTaggedPDF": opts.generate_tagged_pdf,
     }))?;
-    Ok(PrintedPage::new(pdf, scale, []))
+    Ok(PrintedPage::new(pdf, scale, []).with_warnings(page.warnings()))
 }
 
 // ---------------------------------------------------------------------------
