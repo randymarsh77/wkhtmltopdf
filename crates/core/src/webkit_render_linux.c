@@ -50,16 +50,29 @@ static int ensure_gtk(void) {
 /* ── Load context (shared between load callbacks and main loop) ──────── */
 
 typedef struct {
-    GMainLoop *loop;
-    gboolean   done;
-    gboolean   failed;
-    char       msg[1024];
+    GMainLoop  *loop;
+    /* The page may not load every local file. */
+    gboolean    blocks_files;
+    /* There is something of the page. */
+    gboolean    committed;
+    /* The page has gone elsewhere before it was loaded. */
+    gboolean    replaced;
+    gboolean    done;
+    gboolean    failed;
+    char        msg[1024];
 } LoadCtx;
 
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event,
                              gpointer data) {
     LoadCtx *ctx = data;
-    if (event == WEBKIT_LOAD_FINISHED) {
+    if (event == WEBKIT_LOAD_COMMITTED) {
+        ctx->committed = TRUE;
+    } else if (event == WEBKIT_LOAD_FINISHED) {
+        if (ctx->replaced) {
+            /* This was the page before.  The other one has its own. */
+            ctx->replaced = FALSE;
+            return;
+        }
         ctx->done = TRUE;
         g_main_loop_quit(ctx->loop);
     }
@@ -69,10 +82,26 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
                                 const gchar *uri, GError *err,
                                 gpointer data) {
     LoadCtx *ctx = data;
-    snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
-    ctx->failed = TRUE;
-    ctx->done   = TRUE;
+    if (g_error_matches(err, WEBKIT_NETWORK_ERROR,
+                        WEBKIT_NETWORK_ERROR_CANCELLED)) {
+        ctx->replaced = TRUE;
+        return TRUE;
+    }
+    /* A page that is not let go to a file is shown as far as it got. */
+    if (!ctx->blocks_files || !ctx->committed ||
+        !g_str_has_prefix(uri, "file:")) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
+        ctx->failed = TRUE;
+    }
+    ctx->done = TRUE;
     g_main_loop_quit(ctx->loop);
+    return TRUE;   /* handled */
+}
+
+/* Where the page goes later may fail.  WebKit would show a page about that. */
+static gboolean on_later_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
+                                     const gchar *uri, GError *err,
+                                     gpointer data) {
     return TRUE;   /* handled */
 }
 
@@ -248,8 +277,7 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
     gtk_widget_show_all(window);
 
-    LoadCtx ctx = { .loop = loop, .done = FALSE, .failed = FALSE };
-    ctx.msg[0] = '\0';
+    LoadCtx ctx = { .loop = loop, .blocks_files = content_rules != NULL };
 
     g_signal_connect(wv, "load-changed",
                      G_CALLBACK(on_load_changed), &ctx);
@@ -280,6 +308,9 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 
     g_main_loop_run(loop);
     g_source_remove(timer);
+    /* The context ends with this function, and the page can go elsewhere. */
+    g_signal_handlers_disconnect_by_data(wv, &ctx);
+    g_signal_connect(wv, "load-failed", G_CALLBACK(on_later_load_failed), NULL);
 
     if (ctx.failed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", ctx.msg);

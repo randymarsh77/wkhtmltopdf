@@ -32,7 +32,8 @@ pub enum HtmlInput {
     File(PathBuf),
 }
 
-/// The characters of a file path that a URL cannot hold as they are.
+/// The characters of a file path that mean something else in a URL, or that all
+/// browsers escape.
 pub(crate) const NOT_IN_A_PATH: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -45,6 +46,14 @@ pub(crate) const NOT_IN_A_PATH: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
+/// These and those that some programs take in a URL and others do not.
+pub(crate) const NOT_IN_ANY_PATH: &AsciiSet = &NOT_IN_A_PATH
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'|');
+
 impl HtmlInput {
     /// Return the URL string that the browser should navigate to.
     ///
@@ -54,7 +63,7 @@ impl HtmlInput {
     pub fn to_url_string(&self) -> String {
         match self {
             HtmlInput::Url(url) => url.clone(),
-            HtmlInput::File(path) => path_url(path, NOT_IN_A_PATH),
+            HtmlInput::File(path) => path_url(path, NOT_IN_ANY_PATH),
         }
     }
 }
@@ -515,8 +524,11 @@ mod tests {
     fn html_input_file_to_url_string() {
         let input = HtmlInput::File(PathBuf::from("/tmp/test.html"));
         assert_eq!(input.to_url_string(), "file:///tmp/test.html");
-        let input = HtmlInput::File(PathBuf::from("/tmp/100% #1?.html"));
-        assert_eq!(input.to_url_string(), "file:///tmp/100%25%20%231%3F.html");
+        let input = HtmlInput::File(PathBuf::from("/tmp/100% #1?[a].html"));
+        assert_eq!(
+            input.to_url_string(),
+            "file:///tmp/100%25%20%231%3F%5Ba%5D.html"
+        );
     }
 
     #[test]

@@ -1220,13 +1220,13 @@ fn a_page_behind_a_link_gets_the_local_files_it_is_allowed() {
 fn allowed_files_may_have_any_name() {
     const NAME: &str = "a (b)+[c] {d} 100% $1^ #é";
     let pages = Pages::new();
-    let folder = pages.output(NAME);
-    std::fs::create_dir(&folder).expect("a folder");
+    let folder = pages.output(NAME).join(NAME);
+    std::fs::create_dir_all(&folder).expect("a folder");
     let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
                    <rect width='50' height='50' fill='#0f0'/></svg>";
     std::fs::write(folder.join("picture.svg"), picture).expect("write a picture");
     let page = pages.add(
-        &format!("{NAME}.html"),
+        &format!("{NAME}/{NAME}.html"),
         "<img width=50 height=50 src='a%20(b)+[c]%20{d}%20100%25%20$1^%20%23é/picture.svg'>",
     );
     for backend in backends() {

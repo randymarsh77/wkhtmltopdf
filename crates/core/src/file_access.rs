@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use percent_encoding::{percent_decode_str, AsciiSet};
 use wkhtmltopdf_settings::LoadPage;
 
-use crate::renderer::{path_url, HtmlInput, NOT_IN_A_PATH};
+use crate::renderer::{path_url, HtmlInput, NOT_IN_ANY_PATH, NOT_IN_A_PATH};
 
 /// The local files that pages may use besides themselves.
 #[derive(Debug, Clone, Default)]
@@ -92,26 +92,18 @@ impl FileAccess {
 }
 
 /// What browsers escape in a path, besides letters that are not ASCII.  They do
-/// not agree, and leave what a page has escaped as it is.
-const ESCAPED: [&AsciiSet; 3] = [
-    NOT_IN_A_PATH,
-    &NOT_IN_A_PATH.add(b'^'),
-    // Everything that the standard for URLs does not allow.
-    &NOT_IN_A_PATH
-        .add(b'[')
-        .add(b'\\')
-        .add(b']')
-        .add(b'^')
-        .add(b'|'),
-];
+/// not agree, and leave what is escaped already as it is.
+const ESCAPED: [&AsciiSet; 3] = [NOT_IN_A_PATH, &NOT_IN_A_PATH.add(b'^'), NOT_IN_ANY_PATH];
 
 /// The URLs under which a page can use what is allowed.  Those of folders end
 /// with a slash.
 ///
 /// A rule for URLs knows nothing of links.  So this finds the names that what is
-/// allowed has for a page that was opened by way of a link.  A link in an allowed folder is not looked at.
+/// allowed has for a page that was opened by way of a link.  A link in an allowed
+/// folder is not looked at.
 fn allowed_urls(allowed: &[PathBuf], page: &HtmlInput) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
+    let mut page_folder = PathBuf::new();
     let mut folders = vec![PathBuf::from("/")];
     if cfg!(target_os = "macos") {
         // Links that everybody uses, to folders in /private.
@@ -119,6 +111,7 @@ fn allowed_urls(allowed: &[PathBuf], page: &HtmlInput) -> BTreeSet<String> {
     }
     if let HtmlInput::File(path) = page {
         let path = lexical(path);
+        page_folder.extend(path.parent());
         folders.extend(path.ancestors().skip(1).map(Path::to_owned));
         paths.insert((path, false));
     }
@@ -142,15 +135,32 @@ fn allowed_urls(allowed: &[PathBuf], page: &HtmlInput) -> BTreeSet<String> {
             }
         }
     }
+    paths
+        .iter()
+        .flat_map(|(path, is_folder)| named_urls(path, *is_folder, &page_folder))
+        .collect()
+}
+
+/// The URLs that browsers make of a path, for a page in `page_folder`.
+fn named_urls(path: &Path, is_folder: bool, page_folder: &Path) -> BTreeSet<String> {
+    // A relative URL starts like that of the page, which is one of ours, and goes
+    // on as the page has it.
+    let shared: PathBuf = path
+        .components()
+        .zip(page_folder.components())
+        .take_while(|(a, b)| a == b)
+        .map(|(component, _)| component)
+        .collect();
+    let start = path_url(&shared, NOT_IN_ANY_PATH);
     let mut urls = BTreeSet::new();
-    for (path, is_folder) in paths {
-        for escaped in ESCAPED {
-            let mut url = path_url(&path, escaped);
-            if is_folder && !url.ends_with('/') {
-                url.push('/');
-            }
-            urls.insert(url);
+    for escaped in ESCAPED {
+        let mut url = path_url(path, escaped);
+        if is_folder && !url.ends_with('/') {
+            url.push('/');
         }
+        let rest = &url[path_url(&shared, escaped).len()..];
+        urls.insert(format!("{start}{rest}"));
+        urls.insert(url);
     }
     urls
 }
@@ -374,6 +384,11 @@ mod tests {
         assert_eq!(filters.first(), Some(&"^file:"));
         assert!(filters.contains(&r"^file:///none/%5B1%5D\.html$"));
         assert!(filters.contains(&r"^file:///none/\[1\]\.html$"));
+
+        // The start is as in the URL of the page, the rest as the page has it.
+        let folder = Path::new("/none/[1]");
+        let urls = named_urls(&folder.join("[2]"), true, folder);
+        assert!(urls.contains("file:///none/%5B1%5D/[2]/"), "{urls:?}");
         assert_eq!(filters.last(), Some(&"^file:[^?#]*%2[fF]"));
     }
 }
