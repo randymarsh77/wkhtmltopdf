@@ -31,6 +31,7 @@ pub(crate) struct EngineScale {
 
 impl EngineScale {
     /// WebKit.framework and WebKitGTK.
+    #[cfg(any(has_webkit, test))]
     pub(crate) const WEBKIT: Self = Self {
         largest: 0.8,
         smallest: 0.5,
