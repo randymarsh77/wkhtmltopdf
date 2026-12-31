@@ -52,6 +52,12 @@ does not follow, on stderr (`--quiet` turns that off).  It stops with an error
 for those that protect: `--disable-local-file-access`, and with `chrome` also
 `--disable-javascript`.
 
+The browser engines print a page as large as the original does.  A CSS pixel is
+0.6 points on paper, and a page that is too wide then is shrunk to fit, down to
+0.375 points.  `--disable-smart-shrinking` makes it 0.75 points always, which is
+the size that CSS gives it, so that `100mm` in a style sheet is 100 mm on paper.
+`--zoom` multiplies either.
+
 Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.

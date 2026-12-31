@@ -14,7 +14,10 @@
 
 #[cfg(has_webkit)]
 use crate::renderer::SCREEN_STYLES_SCRIPT;
-use crate::renderer::{HtmlInput, PrintedPage, RenderError, RenderedPage, Renderer};
+use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
+#[cfg(has_webkit)]
+use crate::scale::EngineScale;
+use crate::scale::PrintScale;
 
 // ---------------------------------------------------------------------------
 // FFI declarations — only compiled when native WebKit is available
@@ -25,19 +28,28 @@ mod ffi {
     use std::os::raw::{c_char, c_int, c_uchar, c_void};
 
     #[repr(C)]
-    pub(super) struct WkPdfOptions {
-        pub page_width_mm: f64,
-        pub page_height_mm: f64,
+    pub(super) struct WkPaper {
+        pub width_mm: f64,
+        pub height_mm: f64,
         pub margin_top_mm: f64,
         pub margin_bottom_mm: f64,
         pub margin_left_mm: f64,
         pub margin_right_mm: f64,
+        pub css: *const c_char,
+    }
+
+    #[repr(C)]
+    pub(super) struct WkPdfOptions {
+        pub paper: WkPaper,
+        pub wide_paper: WkPaper,
+        pub wide_from: c_int,
+        pub view_width: c_int,
+        pub view_height: c_int,
         pub print_backgrounds: c_int,
         pub js_delay_ms: c_int,
         pub enable_javascript: c_int,
         pub print_media_type: c_int,
         pub screen_styles: *const c_char,
-        pub css: *const c_char,
     }
 
     extern "C" {
@@ -46,6 +58,7 @@ mod ffi {
             opts: *const WkPdfOptions,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
+            out_is_wide: *mut c_int,
             out_unread: *mut *mut c_char,
         ) -> c_int;
 
@@ -91,12 +104,10 @@ const NOT_AVAILABLE: &str =
 
 /// Options for WebKit PDF rendering.
 pub struct WebkitPdfOptions {
-    pub page_width_mm: f64,
-    pub page_height_mm: f64,
-    pub margin_top_mm: f64,
-    pub margin_bottom_mm: f64,
-    pub margin_left_mm: f64,
-    pub margin_right_mm: f64,
+    /// The paper and its margins.
+    pub geometry: PageGeometry,
+    /// How large the page is on it.
+    pub scale: PrintScale,
     pub print_backgrounds: bool,
     pub js_delay_ms: u32,
     pub enable_javascript: bool,
@@ -106,14 +117,9 @@ pub struct WebkitPdfOptions {
 
 impl Default for WebkitPdfOptions {
     fn default() -> Self {
-        // A4 in mm: 210 × 297
         Self {
-            page_width_mm: 210.0,
-            page_height_mm: 297.0,
-            margin_top_mm: 10.0,
-            margin_bottom_mm: 10.0,
-            margin_left_mm: 10.0,
-            margin_right_mm: 10.0,
+            geometry: PageGeometry::default(),
+            scale: PrintScale::default(),
             print_backgrounds: true,
             js_delay_ms: 200,
             enable_javascript: true,
@@ -140,41 +146,56 @@ pub fn webkit_print_to_pdf(
     let c_url = CString::new(url_str.as_str())
         .map_err(|e| RenderError::RenderFailed(format!("URL contains interior NUL byte: {e}")))?;
 
+    let scale = opts.scale.paper(&opts.geometry, EngineScale::WEBKIT);
+    // Without a limit for wide pages both papers are the same.
+    let (wide_from, wide_scale) = scale.wide.unwrap_or((0.0, scale.normal));
+    let papers = [scale.normal, wide_scale].map(|scale| opts.geometry.before_scaling(scale));
     // Otherwise the page's own @page rules win over the options.
-    let css = CString::new(format!(
-        "@page {{ size: {}mm {}mm !important; margin: {}mm {}mm {}mm {}mm !important }}",
-        opts.page_width_mm,
-        opts.page_height_mm,
-        opts.margin_top_mm,
-        opts.margin_right_mm,
-        opts.margin_bottom_mm,
-        opts.margin_left_mm,
-    ))
-    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let css = [CString::new(papers[0].css()), CString::new(papers[1].css())];
+    let [Ok(css), Ok(wide_css)] = &css else {
+        return Err(RenderError::RenderFailed("a NUL byte in a number".into()));
+    };
+    let ffi_paper = |paper: &PageGeometry, css: &CStr| ffi::WkPaper {
+        width_mm: paper.page_width_mm,
+        height_mm: paper.page_height_mm,
+        margin_top_mm: paper.margin_top_mm,
+        margin_bottom_mm: paper.margin_bottom_mm,
+        margin_left_mm: paper.margin_left_mm,
+        margin_right_mm: paper.margin_right_mm,
+        css: css.as_ptr(),
+    };
+    let (view_width, view_height) = opts.scale.view(&opts.geometry);
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let c_opts = ffi::WkPdfOptions {
-        page_width_mm: opts.page_width_mm,
-        page_height_mm: opts.page_height_mm,
-        margin_top_mm: opts.margin_top_mm,
-        margin_bottom_mm: opts.margin_bottom_mm,
-        margin_left_mm: opts.margin_left_mm,
-        margin_right_mm: opts.margin_right_mm,
+        paper: ffi_paper(&papers[0], css),
+        wide_paper: ffi_paper(&papers[1], wide_css),
+        wide_from: wide_from.ceil() as c_int,
+        view_width,
+        view_height,
         print_backgrounds: opts.print_backgrounds as c_int,
         js_delay_ms: opts.js_delay_ms as c_int,
         enable_javascript: opts.enable_javascript as c_int,
         print_media_type: opts.print_media_type as c_int,
         screen_styles: screen_styles.as_ptr(),
-        css: css.as_ptr(),
     };
 
     let mut data: *mut u8 = ptr::null_mut();
     let mut len: usize = 0;
+    let mut is_wide: c_int = 0;
     let mut unread = ptr::null_mut();
 
-    let rc =
-        unsafe { ffi::wk_render_pdf(c_url.as_ptr(), &c_opts, &mut data, &mut len, &mut unread) };
+    let rc = unsafe {
+        ffi::wk_render_pdf(
+            c_url.as_ptr(),
+            &c_opts,
+            &mut data,
+            &mut len,
+            &mut is_wide,
+            &mut unread,
+        )
+    };
 
     if rc != 0 {
         return Err(match rc {
@@ -194,12 +215,17 @@ pub fn webkit_print_to_pdf(
     let bytes = unsafe { std::slice::from_raw_parts(data, len).to_vec() };
     unsafe { ffi::wk_free(data.cast()) };
 
+    let scale = if is_wide != 0 {
+        wide_scale
+    } else {
+        scale.normal
+    };
     if unread.is_null() {
-        return Ok(PrintedPage::new(bytes, []));
+        return Ok(PrintedPage::new(bytes, scale, []));
     }
     let urls = unsafe { CStr::from_ptr(unread).to_string_lossy().into_owned() };
     unsafe { ffi::wk_free(unread.cast()) };
-    Ok(PrintedPage::new(bytes, urls.lines()))
+    Ok(PrintedPage::new(bytes, scale, urls.lines()))
 }
 
 /// Stub when native WebKit was not found at build time.

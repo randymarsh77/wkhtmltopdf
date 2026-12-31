@@ -379,9 +379,9 @@ fn names_of_the_original_are_followed() {
 
 #[test]
 fn margins_are_those_of_the_original_by_default() {
-    // This fits on the page without margins, and not between those of 10 mm,
-    // also where webkit prints it 7% too large: see #105.
-    let body = "<div style=\"height:80mm\">Hello</div><div style=\"height:10mm\">End</div>";
+    // The page has room for 472 pixels without margins, and for 378 between
+    // those of 10 mm.
+    let body = "<div style=\"height:380px\">Hello</div><div style=\"height:40px\">End</div>";
     let paper = [("size.width", "100mm"), ("size.height", "10cm")];
     for backend in browsers() {
         let pages = |settings: &[_]| {
@@ -391,6 +391,12 @@ fn margins_are_those_of_the_original_by_default() {
         assert_eq!(pages(&[]), 2, "{backend}");
         let none = [("margin.top", "0"), ("margin.bottom", "0mm")];
         assert_eq!(pages(&none), 1, "{backend}");
+
+        // Both change how large a pixel is.
+        let constant = ("object.web.enableIntelligentShrinking", "false");
+        assert_eq!(pages(&[none[0], none[1], constant]), 2, "{backend}");
+        let small = ("object.load.zoomFactor", "0.8");
+        assert_eq!(pages(&[small]), 1, "{backend}");
     }
 }
 

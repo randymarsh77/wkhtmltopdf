@@ -14,6 +14,9 @@ use thiserror::Error;
 use wkhtmltopdf_settings::{LoadPage, RenderBackend, Web};
 
 use crate::options::refuse_lost_protection;
+#[cfg(feature = "qt-webkit")]
+use crate::scale::EngineScale;
+use crate::scale::PrintScale;
 
 // ---------------------------------------------------------------------------
 // Input / output types
@@ -82,6 +85,9 @@ pub struct RenderedPage {
 pub struct PrintedPage {
     /// The PDF document.
     pub pdf: Vec<u8>,
+    /// What the document has to be scaled by to fit the paper that was asked
+    /// for: see [`crate::scale`].
+    pub scale: f64,
     /// What the engine could not do as it was asked to, for the user.
     pub warnings: Vec<String>,
 }
@@ -89,13 +95,20 @@ pub struct PrintedPage {
 impl PrintedPage {
     /// `unread` are the URLs that `screen_styles.js` could not do anything
     /// about.
-    #[cfg(any(has_webkit, feature = "qt-webkit"))]
-    pub(crate) fn new<'a>(pdf: Vec<u8>, unread: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(crate) fn new<'a>(
+        pdf: Vec<u8>,
+        scale: f64,
+        unread: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         let warnings = unread
             .into_iter()
             .map(|url| format!("print styles may apply in {url}, which could not be read"))
             .collect();
-        Self { pdf, warnings }
+        Self {
+            pdf,
+            scale,
+            warnings,
+        }
     }
 }
 
@@ -159,6 +172,57 @@ pub struct PageGeometry {
     pub margin_left_mm: f64,
 }
 
+impl PageGeometry {
+    /// The paper that becomes this one when it is scaled.
+    pub(crate) fn before_scaling(&self, scale: f64) -> Self {
+        Self {
+            page_width_mm: self.page_width_mm / scale,
+            page_height_mm: self.page_height_mm / scale,
+            margin_top_mm: self.margin_top_mm / scale,
+            margin_right_mm: self.margin_right_mm / scale,
+            margin_bottom_mm: self.margin_bottom_mm / scale,
+            margin_left_mm: self.margin_left_mm / scale,
+        }
+    }
+
+    /// Width and height of what is between the margins, in points.
+    pub(crate) fn content_points(&self) -> (f64, f64) {
+        let points = |mm: f64| mm * 72.0 / 25.4;
+        (
+            points(self.page_width_mm - self.margin_left_mm - self.margin_right_mm),
+            points(self.page_height_mm - self.margin_top_mm - self.margin_bottom_mm),
+        )
+    }
+
+    /// Style sheet that makes the options win over the page's own `@page` rules.
+    /// It has no quotes and no newlines.
+    pub(crate) fn css(&self) -> String {
+        format!(
+            "@page {{ size: {}mm {}mm !important; margin: {}mm {}mm {}mm {}mm !important }}",
+            self.page_width_mm,
+            self.page_height_mm,
+            self.margin_top_mm,
+            self.margin_right_mm,
+            self.margin_bottom_mm,
+            self.margin_left_mm,
+        )
+    }
+}
+
+impl Default for PageGeometry {
+    /// A4 with margins of 10 mm.
+    fn default() -> Self {
+        Self {
+            page_width_mm: 210.0,
+            page_height_mm: 297.0,
+            margin_top_mm: 10.0,
+            margin_right_mm: 10.0,
+            margin_bottom_mm: 10.0,
+            margin_left_mm: 10.0,
+        }
+    }
+}
+
 /// The Qt WebEngine renderer: pictures through [`Renderer::render`] and PDF
 /// through [`HeadlessRenderer::print_to_pdf`].
 ///
@@ -213,6 +277,8 @@ pub struct HeadlessRenderer {
     pub print_backgrounds: bool,
     /// Print with the page's print styles instead of its screen styles.
     pub print_media_type: bool,
+    /// How large a printed page is.
+    pub scale: PrintScale,
     /// Allow browser plugins.
     pub enable_plugins: bool,
     /// Minimum font size, or the engine's default.
@@ -246,6 +312,7 @@ impl HeadlessRenderer {
             load_images: true,
             print_backgrounds: true,
             print_media_type: false,
+            scale: PrintScale::default(),
             enable_plugins: false,
             minimum_font_size: None,
             default_encoding: None,
@@ -285,6 +352,7 @@ impl HeadlessRenderer {
             load_images: web.load_images,
             print_backgrounds: web.background,
             print_media_type: load.print_media_type,
+            scale: PrintScale::from_settings(web, load)?,
             enable_plugins: web.enable_plugins,
             minimum_font_size: web.minimum_font_size,
             default_encoding: web.default_encoding.clone(),
@@ -301,24 +369,46 @@ impl HeadlessRenderer {
         check_url_scheme(input)?;
 
         #[cfg(feature = "qt-webkit")]
-        return crate::qt_webkit::render_pdf(
-            &self.request(input),
-            &crate::qt_webkit::QtPdfGeometry {
-                page_width_mm: geometry.page_width_mm,
-                page_height_mm: geometry.page_height_mm,
-                margin_top_mm: geometry.margin_top_mm,
-                margin_right_mm: geometry.margin_right_mm,
-                margin_bottom_mm: geometry.margin_bottom_mm,
-                margin_left_mm: geometry.margin_left_mm,
-            },
-            if self.print_media_type {
+        {
+            let scale = self.scale.paper(geometry, EngineScale::CHROMIUM);
+            // Without a limit for wide pages both papers are the same.
+            let (wide_from, wide_scale) = scale.wide.unwrap_or((0.0, scale.normal));
+            let paper = |scale: f64| {
+                let paper = geometry.before_scaling(scale);
+                crate::qt_webkit::QtPdfGeometry {
+                    page_width_mm: paper.page_width_mm,
+                    page_height_mm: paper.page_height_mm,
+                    margin_top_mm: paper.margin_top_mm,
+                    margin_right_mm: paper.margin_right_mm,
+                    margin_bottom_mm: paper.margin_bottom_mm,
+                    margin_left_mm: paper.margin_left_mm,
+                }
+            };
+            let (view_width, view_height) = self.scale.view(geometry);
+            let options = crate::qt_webkit::QtPrintOptions {
+                paper: paper(scale.normal),
+                wide_paper: paper(wide_scale),
+                wide_from: wide_from.ceil() as i32,
+                view_width,
+                view_height,
+            };
+            let screen_styles = if self.print_media_type {
                 ""
             } else {
                 SCREEN_STYLES_SCRIPT
-            },
-        )
-        .map(|printed| PrintedPage::new(printed.pdf, printed.unread.iter().map(String::as_str)))
-        .map_err(|e| RenderError::RenderFailed(e.to_string()));
+            };
+            crate::qt_webkit::render_pdf(&self.request(input), &options, screen_styles)
+                .map(|printed| {
+                    let scale = if printed.is_wide {
+                        wide_scale
+                    } else {
+                        scale.normal
+                    };
+                    let unread = printed.unread.iter().map(String::as_str);
+                    PrintedPage::new(printed.pdf, scale, unread)
+                })
+                .map_err(|e| RenderError::RenderFailed(e.to_string()))
+        }
 
         #[cfg(not(feature = "qt-webkit"))]
         {

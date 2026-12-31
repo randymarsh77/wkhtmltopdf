@@ -190,6 +190,27 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     return WK_OK;
 }
 
+/* Width and height of all of the page, which is at least as large as the view.
+ * It is laid out first when the view has changed. */
+static int content_size(WKWebView *webView, int *width, int *height) {
+    __block BOOL done = NO;
+    __block NSArray *size = nil;
+    [webView evaluateJavaScript:@WK_PAGE_SIZE_SCRIPT
+              completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSArray.class]) size = result;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    if (size.count != 2) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "WebKit did not say how large the page is");
+        return WK_ERR_RENDER;
+    }
+    *width  = [size[0] intValue];
+    *height = [size[1] intValue];
+    return WK_OK;
+}
+
 /* ── Print delegate ──────────────────────────────────────────────────────── */
 
 @interface WKPrintDelegate : NSObject
@@ -220,17 +241,12 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
  * to lay out the pages.  runOperationModalForWindow does not.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/* WebKit prints 1 CSS px as 0.8 pt, where Chromium prints 0.75 pt (1/96 inch).
- * Neither NSPrintInfo.scalingFactor nor WKWebView.pageZoom puts that right:
- * the page breaks do not take the first into account, so that AppKit cuts
- * through lines, and WebKit ignores the second when it prints. */
-static const CGFloat kPxPerPt = 1.25;
-
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  char **out_unread) {
+                  int *out_is_wide, char **out_unread) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        *out_is_wide = 0;
         *out_unread = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
@@ -248,32 +264,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         }
 
-        /* ── Paper ───────────────────────────────────────────────────── */
-        const double mm2pt = 72.0 / 25.4;
-        NSPrintInfo *info =
-            [[NSPrintInfo alloc] initWithDictionary:@{}];
-        info.paperSize = NSMakeSize(opts->page_width_mm * mm2pt,
-                                    opts->page_height_mm * mm2pt);
-        info.topMargin    = opts->margin_top_mm    * mm2pt;
-        info.bottomMargin = opts->margin_bottom_mm * mm2pt;
-        info.leftMargin   = opts->margin_left_mm   * mm2pt;
-        info.rightMargin  = opts->margin_right_mm  * mm2pt;
-        info.horizontallyCentered = NO;
-        info.verticallyCentered   = NO;
-
-        CGFloat contentW = info.paperSize.width
-                           - info.leftMargin - info.rightMargin;
-        CGFloat contentH = info.paperSize.height
-                           - info.topMargin - info.bottomMargin;
-        if (contentW <= 0 || contentH <= 0) {
-            snprintf(wk_err_buf, sizeof(wk_err_buf),
-                     "the margins leave no room on the page");
-            return WK_ERR_RENDER;
-        }
-
         /* On screen the page is as wide as it will be on paper. */
-        NSRect frame = NSMakeRect(0, 0, contentW * kPxPerPt,
-                                  contentH * kPxPerPt);
+        NSRect frame = NSMakeRect(0, 0, opts->view_width, opts->view_height);
 
         WKWebViewConfiguration *config =
             new_configuration(opts->enable_javascript);
@@ -302,8 +294,38 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         int rc = load_url(webView, delegate, url, opts->js_delay_ms);
         if (rc != WK_OK) return rc;
 
+        /* ── Paper ───────────────────────────────────────────────────── */
+        const WkPaper *paper = &opts->paper;
+        if (opts->wide_from > 0) {
+            int page_width, page_height;
+            rc = content_size(webView, &page_width, &page_height);
+            if (rc != WK_OK) return rc;
+            if (page_width > opts->wide_from) {
+                paper = &opts->wide_paper;
+                *out_is_wide = 1;
+            }
+        }
+        const double mm2pt = 72.0 / 25.4;
+        NSPrintInfo *info =
+            [[NSPrintInfo alloc] initWithDictionary:@{}];
+        info.paperSize = NSMakeSize(paper->width_mm * mm2pt,
+                                    paper->height_mm * mm2pt);
+        info.topMargin    = paper->margin_top_mm    * mm2pt;
+        info.bottomMargin = paper->margin_bottom_mm * mm2pt;
+        info.leftMargin   = paper->margin_left_mm   * mm2pt;
+        info.rightMargin  = paper->margin_right_mm  * mm2pt;
+        info.horizontallyCentered = NO;
+        info.verticallyCentered   = NO;
+
+        if (info.paperSize.width <= info.leftMargin + info.rightMargin ||
+            info.paperSize.height <= info.topMargin + info.bottomMargin) {
+            snprintf(wk_err_buf, sizeof(wk_err_buf),
+                     "the margins leave no room on the page");
+            return WK_ERR_RENDER;
+        }
+
         /* What the page's own rules may not change. */
-        NSString *css = [NSString stringWithUTF8String:opts->css];
+        NSString *css = [NSString stringWithUTF8String:paper->css];
         if (@available(macOS 13.3, *)) {
             /* See shouldPrintBackgrounds above. */
         } else if (opts->print_backgrounds) {
@@ -382,27 +404,6 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
 /* A long page is drawn in parts of this height: WebKit has limits for one. */
 static const int kStripHeight = 4096;
-
-/* Width and height of all of the page, which is at least as large as the view.
- * It is laid out first when the view has changed. */
-static int content_size(WKWebView *webView, int *width, int *height) {
-    __block BOOL done = NO;
-    __block NSArray *size = nil;
-    [webView evaluateJavaScript:@WK_PAGE_SIZE_SCRIPT
-              completionHandler:^(id result, NSError *error) {
-        if ([result isKindOfClass:NSArray.class]) size = result;
-        done = YES;
-    }];
-    spin_runloop_until(&done, 60.0);
-    if (size.count != 2) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf),
-                 "WebKit did not say how large the page is");
-        return WK_ERR_RENDER;
-    }
-    *width  = [size[0] intValue];
-    *height = [size[1] intValue];
-    return WK_OK;
-}
 
 /* Take a picture of a part of the view, and draw it into `target`. */
 static int draw_snapshot(WKWebView *webView, NSRect part,

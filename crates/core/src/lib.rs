@@ -10,11 +10,13 @@ mod devtools;
 pub mod io;
 pub mod options;
 pub mod renderer;
+pub mod scale;
 pub mod webkit;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use renderer::{
     HeadlessRenderer, HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer,
 };
+pub use scale::PrintScale;
 pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 
 #[cfg(feature = "qt-webkit")]

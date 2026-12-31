@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lopdf::{Document, Object};
+use lopdf::content::Content;
+use lopdf::{Dictionary, Document, Object};
 use tempfile::TempDir;
 
 fn backends() -> Vec<String> {
@@ -151,6 +152,100 @@ fn assert_page_size(doc: &Document, expected: (f32, f32)) {
             (size.0 - expected.0).abs() <= 1.0 && (size.1 - expected.1).abs() <= 1.0,
             "page {page} is {size:?} points, expected {expected:?}"
         );
+    }
+}
+
+/// Where the green shapes are on a page: left, top, width and height in points.
+fn green_box(doc: &Document, page: u32) -> [f32; 4] {
+    let id = doc.get_pages()[&page];
+    let (own, inherited) = doc.get_page_resources(id).expect("resources");
+    let inherited = inherited.first().map(|id| doc.get_dictionary(*id));
+    let resources = own.unwrap_or_else(|| inherited.expect("resources").expect("a dictionary"));
+    let mut points = Vec::new();
+    let start = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    find_green(
+        doc,
+        &doc.get_page_content(id),
+        resources,
+        start,
+        &mut points,
+    );
+    assert!(!points.is_empty(), "nothing is green");
+    let side = |of: fn(f32, f32) -> f32, axis: usize| {
+        let values = points.iter().map(|point: &[f32; 2]| point[axis]);
+        values.reduce(of).expect("a point")
+    };
+    let (left, top) = (side(f32::min, 0), side(f32::max, 1));
+    [
+        left,
+        page_size(doc, page).1 - top,
+        side(f32::max, 0) - left,
+        top - side(f32::min, 1),
+    ]
+}
+
+/// Follow the drawing in `content`, and collect the corners of what is filled
+/// with green.
+fn find_green(
+    doc: &Document,
+    content: &[u8],
+    resources: &Dictionary,
+    mut matrix: [f32; 6],
+    points: &mut Vec<[f32; 2]>,
+) {
+    let concat = |m: &[f32], n: [f32; 6]| {
+        [
+            m[0] * n[0] + m[1] * n[2],
+            m[0] * n[1] + m[1] * n[3],
+            m[2] * n[0] + m[3] * n[2],
+            m[2] * n[1] + m[3] * n[3],
+            m[4] * n[0] + m[5] * n[2] + n[4],
+            m[4] * n[1] + m[5] * n[3] + n[5],
+        ]
+    };
+    let floats = |values: &[Object]| -> Vec<f32> {
+        values.iter().flat_map(|value| value.as_float()).collect()
+    };
+    let mut is_green = false;
+    let mut saved = Vec::new();
+    let mut path = Vec::new();
+    for operation in Content::decode(content).expect("content").operations {
+        let n = floats(&operation.operands);
+        let mut add = |x: f32, y: f32| {
+            let [a, b, c, d, e, f] = matrix;
+            path.push([a * x + c * y + e, b * x + d * y + f]);
+        };
+        match operation.operator.as_str() {
+            "q" => saved.push((matrix, is_green)),
+            "Q" => (matrix, is_green) = saved.pop().expect("something to restore"),
+            "cm" => matrix = concat(&n, matrix),
+            "rg" | "sc" | "scn" => is_green = n.len() == 3 && n[1] > 0.4 && n[0].max(n[2]) < 0.4,
+            "g" | "k" | "cs" => is_green = false,
+            "m" | "l" => add(n[0], n[1]),
+            "re" => {
+                add(n[0], n[1]);
+                add(n[0] + n[2], n[1] + n[3]);
+            }
+            "f" | "F" | "f*" | "B" | "B*" if is_green => points.append(&mut path),
+            "f" | "F" | "f*" | "B" | "B*" | "S" | "n" => path.clear(),
+            "Do" => {
+                let name = operation.operands[0].as_name().expect("a name");
+                let objects = doc.get_dict_in_dict(resources, b"XObject");
+                let object = objects.and_then(|objects| objects.get(name));
+                let object = doc.dereference(object.expect("the object")).expect("it").1;
+                let form = object.as_stream().expect("a stream");
+                if form.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+                    continue;
+                }
+                let own = form.dict.get(b"Matrix").and_then(Object::as_array);
+                let matrix = own.map_or(matrix, |own| concat(&floats(own), matrix));
+                let content = form.get_plain_content().expect("content");
+                let resources = doc.get_dict_in_dict(&form.dict, b"Resources");
+                let resources = resources.expect("resources");
+                find_green(doc, &content, resources, matrix, points);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -403,10 +498,80 @@ fn values_that_cannot_be_read_are_errors() {
     }
 }
 
+/// Lengths on paper, measured with wkhtmltopdf 0.12.6.1.
+#[test]
+fn a_page_is_printed_as_large_as_by_the_original() {
+    let green = |width: i32| {
+        format!(
+            "<div style='width:400px;height:300px;background:#0a0'></div>\
+             <div style='width:{width}px;height:10px;background:#00a'></div>"
+        )
+    };
+    let points: &[(&[&str], i32, f32)] = &[
+        (&[], 400, 0.6),
+        (&["--disable-smart-shrinking"], 400, 0.75),
+        (&["--zoom", "2"], 400, 1.2),
+        (&["--zoom", "0.5"], 400, 0.3),
+        (&["--zoom", "1.5", "--disable-smart-shrinking"], 400, 1.125),
+        // More than Chrome's own limit.
+        (&["--zoom", "2.9", "--orientation", "Landscape"], 400, 1.74),
+        (&["--page-size", "A5"], 400, 0.6),
+        // What is wider than the paper is shrunk to fit, down to a limit.
+        (&[], 800, 0.6),
+        (&[], 1000, 0.538),
+        (&[], 1200, 0.449),
+        (&[], 1500, 0.375),
+        (&[], 4000, 0.375),
+        (&["--disable-smart-shrinking"], 1000, 0.75),
+        (&["--disable-smart-shrinking"], 4000, 0.75),
+    ];
+    for backend in backends() {
+        for (args, width, pixel) in points {
+            let doc = page_pdf(&backend, args, &green(*width));
+            let actual = green_box(&doc, 1);
+            // The margins of 10 mm, and a size that is right to 1%.  WebKit
+            // prints whole pixels of a page, and leaves the rest at the top.
+            let expected = [28.3, 28.3, 400.0 * pixel, 300.0 * pixel];
+            let tolerance = [1.0, 3.0 * pixel, 4.0 * pixel, 3.0 * pixel];
+            for ((actual, expected), tolerance) in actual.iter().zip(expected).zip(tolerance) {
+                assert!(
+                    (actual - expected).abs() <= tolerance.max(1.0),
+                    "{backend} {args:?}, {width} px wide: {actual} instead of {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_page_has_as_many_pages_as_with_the_original() {
+    // Of 20 px each, whatever the font.
+    let lines = "<div style='height:20px;background:#0a0'>Line</div>".repeat(400);
+    for backend in backends() {
+        assert_eq!(page_pdf(&backend, &[], &lines).get_pages().len(), 7);
+        let doc = page_pdf(&backend, &["--disable-smart-shrinking"], &lines);
+        assert_eq!(doc.get_pages().len(), 8);
+    }
+}
+
+#[test]
+fn a_zoom_that_shows_nothing_is_an_error() {
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Hello</p>");
+    let out = pages.output("out.pdf");
+    for backend in backends() {
+        let args = ["--backend", &backend, "--zoom", "0"];
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{backend}");
+        assert!(stderr.contains("--zoom"), "{backend}: {stderr}");
+    }
+}
+
 #[test]
 fn margins_take_room_from_the_content() {
-    // 200 mm of content fit between the default margins, not between these.
-    let body = "<div style='height:200mm'>Hello</div>";
+    // 1000 px of content fit between the default margins, not between these.
+    let body = "<div style='height:1000px'>Hello</div>";
     let margins = ["--margin-top", "60mm", "--margin-bottom", "60mm"];
     for backend in backends() {
         assert_eq!(page_pdf(&backend, &[], body).get_pages().len(), 1);
@@ -438,7 +603,7 @@ fn a_long_page_is_split_between_its_lines() {
 fn paper_options_win_over_the_rules_of_the_page() {
     // The original does not know @page.
     let body = "<style>@page { size: A5; margin: 0 }</style>\
-                <div style='height:200mm'>Hello</div>";
+                <div style='height:1000px'>Hello</div>";
     let margins = ["--margin-top", "60mm", "--margin-bottom", "60mm"];
     let custom = ["--page-width", "200mm", "--page-height", "100mm"];
     for backend in backends() {
@@ -669,8 +834,8 @@ fn what_may_still_use_its_print_styles_is_reported() {
 fn a_page_is_laid_out_for_the_width_of_the_paper() {
     let body = "<style>p { display: none }\
                 @media (max-width: 599px) { #narrow { display: block } }\
-                @media (min-width: 600px) and (max-width: 799px) { #a4 { display: block } }\
-                @media (min-width: 800px) { #wide { display: block } }</style>\
+                @media (min-width: 600px) and (max-width: 999px) { #a4 { display: block } }\
+                @media (min-width: 1000px) { #wide { display: block } }</style>\
                 <p id=narrow>Narrow</p><p id=a4>A4</p><p id=wide>Wide</p>";
     // Older versions of Qt take the paper for narrower: issue #116.
     for backend in backends().iter().filter(|name| *name != "qt") {
@@ -685,16 +850,17 @@ fn a_page_is_laid_out_for_the_width_of_the_paper() {
 #[test]
 fn scripts_see_the_width_of_the_paper() {
     let body = "<p id=p></p><script>p.textContent = innerWidth</script>";
-    // Chrome has a window of its own size.
-    for backend in backends().iter().filter(|name| *name != "chrome") {
+    for backend in backends() {
         let width = |args| -> i32 {
-            let doc = page_pdf(backend, args, body);
+            let doc = page_pdf(&backend, args, body);
             text(&doc, 1).parse().expect("a number")
         };
-        // 190 and 277 mm.  webkit on macOS has fewer pixels: issue #105.
-        let (portrait, landscape) = (width(&[]), width(&["--orientation", "Landscape"]));
-        assert!((670..=720).contains(&portrait), "{backend}: {portrait}");
-        assert!((980..=1050).contains(&landscape), "{backend}: {landscape}");
+        // 190 and 277 mm, with pixels of 0.6 and 0.75 points.
+        assert_eq!(width(&[]), 897, "{backend}");
+        let landscape = width(&["--orientation", "Landscape"]);
+        assert_eq!(landscape, 1308, "{backend}");
+        let constant = width(&["--disable-smart-shrinking"]);
+        assert_eq!(constant, 718, "{backend}");
     }
 }
 
@@ -754,6 +920,7 @@ fn pdf_options_without_effect_are_reported() {
         (&["--cookie", "a", "b"], "--cookie"),
         (&["--copies", "2"], "--copies"),
         (&["--custom-header", "a", "b"], "--custom-header"),
+        (&["--disable-smart-shrinking"], "--disable-smart-shrinking"),
         (&["--footer-right", "[page]"], "--footer-*"),
         (&["--grayscale"], "--grayscale"),
         (&["--header-left", "[title]"], "--header-*"),
@@ -785,13 +952,16 @@ fn pdf_options_without_effect_are_reported() {
     for backend in backends {
         let followed: &[&str] = match backend.as_str() {
             "chrome" | "webkit" => &[
+                "--disable-smart-shrinking",
                 "--javascript-delay",
                 "--margin-*",
                 "--orientation",
                 PAPER_SIZE,
                 "--print-media-type",
+                "--zoom",
             ],
             "qt" => &[
+                "--disable-smart-shrinking",
                 "--javascript-delay",
                 "--margin-*",
                 "--no-background",
@@ -800,6 +970,7 @@ fn pdf_options_without_effect_are_reported() {
                 PAPER_SIZE,
                 "--print-media-type",
                 "--run-script",
+                "--zoom",
             ],
             "printpdf" => &[
                 "--cookie",
