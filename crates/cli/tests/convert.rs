@@ -1736,12 +1736,19 @@ fn the_options_of_the_toc_are_followed() {
         // Without a toc there is nothing to link to.
         assert_eq!(links(&convert(&["a.html"]), 1), [], "{backend}");
 
+        // Not <i>: without an italic font, WebKitGTK writes slanted letters in a way
+        // that this reader does not follow.
         let args = ["toc", "--toc-depth", "1", "--toc-header-text"];
-        let doc = convert(&[&args[..], &["A & <i>é</i>", "a.html", "b.html"]].concat());
-        let expected = "A & <i>é</i> A & <i>é</i>1 One & é2 Two3 Three4";
+        let doc = convert(&[&args[..], &["A & <span>é</span>", "a.html", "b.html"]].concat());
+        let expected = "A & <span>é</span> A & <span>é</span>1 One & é2 Two3 Three4";
         assert_eq!(characters(&text(&doc, 1)), characters(expected));
         let expected = "A&éA&é1One&é2First2Deep2Two3Second3";
-        let doc = convert(&["toc", "--toc-header-text", "A &amp; <i>é</i>", "a.html"]);
+        let doc = convert(&[
+            "toc",
+            "--toc-header-text",
+            "A &amp; <span>é</span>",
+            "a.html",
+        ]);
         assert_eq!(characters(&text(&doc, 1)), characters(expected));
 
         // What is not in the outline is not in the table, but has pages.
