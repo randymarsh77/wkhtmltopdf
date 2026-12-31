@@ -91,6 +91,19 @@ As in the original, the PDF has an outline of the headings of its pages, unless
   gives wrong page numbers in the file of `--dump-outline`, and the wrong
   `[section]`.  Here they are right.
 
+### Links
+
+As in the original, links work in the PDF with the browser engines, to other
+documents and within the page.  With `webkit`, some are missing:
+
+* on Linux those in frames, and on macOS as well when something on the page has a
+  blend mode,
+* those in a shadow tree, in the same cases,
+* those with a CSS `filter`, which the engine prints as a picture.
+
+A link from one input to another one leads to its URL, and not, as in the
+original, to its page in the PDF.
+
 ### Local files
 
 A local page can use every file that you can read: pictures, style sheets, other

@@ -1425,6 +1425,134 @@ fn visible_headings_are_found_whatever_their_style() {
     }
 }
 
+/// The smallest area that has all parts of a link, as [`green_box`] gives it, and
+/// where the link leads: a URL, or a page and the points from its top.
+type Link = ([f32; 4], Result<String, (u32, f32)>);
+
+/// The links on a page.
+fn links(doc: &Document, page: u32) -> Vec<Link> {
+    let get = |dict: &Dictionary, key: &[u8]| -> Option<Object> {
+        Some(doc.dereference(dict.get(key).ok()?).ok()?.1.clone())
+    };
+    let ids = doc.get_pages();
+    let height = page_size(doc, page).1;
+    let page = doc.get_dictionary(ids[&page]).expect("page");
+    let annotations = get(page, b"Annots").unwrap_or(Object::Array(Vec::new()));
+    let mut found: Vec<Link> = Vec::new();
+    for link in annotations.as_array().expect("a list") {
+        let link = doc.dereference(link).expect("a link").1;
+        let link = link.as_dict().expect("a dictionary");
+        let action = get(link, b"A").and_then(|action| action.as_dict().ok().cloned());
+        let url = action.as_ref().and_then(|action| get(action, b"URI"));
+        let target = if let Some(url) = url {
+            let url = url.as_str().expect("a string");
+            Ok(String::from_utf8_lossy(url).into_owned())
+        } else {
+            let place = get(link, b"Dest").or_else(|| get(action.as_ref()?, b"D"));
+            let mut place = place.expect("a destination");
+            if let Object::Name(name) | Object::String(name, _) = &place {
+                let names = get(doc.catalog().expect("catalog"), b"Dests").expect("names");
+                place = get(names.as_dict().expect("names"), name).expect("the name");
+            }
+            let place = place.as_array().expect("a place");
+            let page = place[0].as_reference().expect("a page");
+            let (number, _) = ids.iter().find(|(_, id)| **id == page).expect("a page");
+            Err((*number, height - place[3].as_float().expect("a height")))
+        };
+        let sides = get(link, b"Rect").expect("Rect");
+        let sides = sides.as_array().expect("four numbers").iter();
+        let sides: Vec<f32> = sides.map(|side| side.as_float().expect("one")).collect();
+        let (left, right) = (sides[0].min(sides[2]), sides[0].max(sides[2]));
+        let (top, bottom) = (sides[1].max(sides[3]), sides[1].min(sides[3]));
+        let area = [left, height - top, right - left, top - bottom];
+        match found.iter_mut().find(|(_, other)| *other == target) {
+            Some((known, _)) => {
+                let [x, y, width, height] = *known;
+                let (right, bottom) = (x + width, y + height);
+                let (left, top) = (x.min(area[0]), y.min(area[1]));
+                let (right, bottom) = (right.max(area[0] + area[2]), bottom.max(area[1] + area[3]));
+                *known = [left, top, right - left, bottom - top];
+            }
+            None => found.push((area, target)),
+        }
+    }
+    found
+}
+
+#[track_caller]
+fn assert_near(actual: [f32; 4], expected: [f32; 4]) {
+    let differs = |(a, b): (f32, f32)| (a - b).abs() > 2.0;
+    assert!(
+        !actual.into_iter().zip(expected).any(differs),
+        "{actual:?} is not {expected:?}"
+    );
+}
+
+#[test]
+fn links_are_in_the_pdf() {
+    let next = "<div style='break-before: page'></div>";
+    let text = "a link that goes on in the next line";
+    let body = format!(
+        "<style>a {{ transition: all 1s }} .green {{ background: #0a0; color: #000 }}</style>\
+         <div style='width: 150px; margin-left: 200px'>\
+         Text <a href='http://example.com/a?b=(c)'><span class=green>{text}</span></a></div>\
+         <p><a href='#id'>To the third page</a>\
+         {next}<a href='http://example.com/picture'>\
+         <img class=green width=100 height=60 src=\"data:image/svg+xml,\
+         <svg xmlns='http://www.w3.org/2000/svg'/>\"></a>\
+         <p><a href='#name'>To the last page</a>\
+         {next}<p>Text<table><tr id=id><td>Row</table>\
+         {next}<p>Text<p>Text <a name=name></a>"
+    );
+    // Without layers WebKit writes links on macOS, and with them it does not.
+    for style in ["", "mix-blend-mode: multiply"] {
+        let body = format!("{body}<p style='{style}'>Text");
+        for backend in backends() {
+            let doc = page_pdf(&backend, &[], &body);
+            assert_eq!(doc.get_pages().len(), 4, "{backend}");
+            let [(place, url), (_, inner)] = &links(&doc, 1)[..] else {
+                panic!("{backend} {style}: {:?}", links(&doc, 1));
+            };
+            assert_eq!(url.as_deref(), Ok("http://example.com/a?b=(c)"));
+            assert_near(*place, green_box(&doc, 1));
+            let (page, top) = inner.clone().expect_err("a place in the document");
+            assert_eq!(page, 3, "{backend} {style}");
+            // The row is below the margin and a paragraph.
+            assert!((35.0..80.0).contains(&top), "{backend} {style}: {top}");
+
+            let [(place, url), (_, inner)] = &links(&doc, 2)[..] else {
+                panic!("{backend} {style}: {:?}", links(&doc, 2));
+            };
+            assert_eq!(url.as_deref(), Ok("http://example.com/picture"));
+            let picture = green_box(&doc, 2);
+            assert_near([place[0], place[1], place[2], picture[3]], picture);
+            // The link is also as high as its text, which may be lower.
+            assert!((0.0..9.0).contains(&(place[3] - picture[3])), "{backend}");
+            let (page, top) = inner.clone().expect_err("a place in the document");
+            assert_eq!(page, 4, "{backend} {style}");
+            assert!((45.0..90.0).contains(&top), "{backend} {style}: {top}");
+        }
+    }
+}
+
+#[test]
+fn links_in_html_footers_are_in_the_pdf() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "Text");
+        let footer = "<a style='background: #0a0' href='http://example.com/'>Us</a>";
+        let footer = pages.add("footer.html", footer);
+        let footer = footer.to_str().expect("UTF-8");
+        let args = ["--backend", &backend, "--footer-html", footer];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        let [(place, url)] = &links(&doc, 1)[..] else {
+            panic!("{backend}: {:?}", links(&doc, 1));
+        };
+        assert_eq!(url.as_deref(), Ok("http://example.com/"));
+        assert_near(*place, green_box(&doc, 1));
+    }
+}
+
 #[test]
 fn headers_and_footers_know_their_section() {
     for backend in backends() {

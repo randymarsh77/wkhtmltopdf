@@ -313,7 +313,7 @@ impl PdfConverter {
                     Some(sheet) => sheet,
                     None => {
                         self.page_warnings.add_new(&printed.warnings);
-                        Sheet::load(&printed.pdf, printed.scale).map_err(failed)?
+                        Sheet::load(&printed).map_err(failed)?
                     }
                 };
                 let stamp = sheet.stamp(0, doc).map_err(failed)?;
@@ -442,7 +442,7 @@ impl PdfConverter {
         let file = temporary_page(&mut html.as_bytes())?;
         let printed = self.print(&HtmlInput::File(file.to_path_buf()), &object, paper, false)?;
         let failed = |e: String| ConvertError::Render(format!("could not print headers: {e}"));
-        let sheet = Sheet::load(&printed.pdf, printed.scale).map_err(|e| failed(e.to_string()))?;
+        let sheet = Sheet::load(&printed).map_err(|e| failed(e.to_string()))?;
         if sheet.page_count() != on_pages.len() {
             let (is, should) = (sheet.page_count(), on_pages.len());
             return Err(failed(format!("{is} pages instead of {should}")));
