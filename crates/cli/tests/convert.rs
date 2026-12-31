@@ -157,40 +157,50 @@ fn assert_page_size(doc: &Document, expected: (f32, f32)) {
 
 /// Where the green shapes are on a page: left, top, width and height in points.
 fn green_box(doc: &Document, page: u32) -> [f32; 4] {
+    let is_green = |[r, g, b]: [f32; 3]| g > 0.4 && r.max(b) < 0.4;
+    filled_box(doc, page, is_green).expect("nothing is green")
+}
+
+/// The same for shapes of any colour.  `None` if there are none.
+fn filled_box(doc: &Document, page: u32, is_wanted: fn([f32; 3]) -> bool) -> Option<[f32; 4]> {
     let id = doc.get_pages()[&page];
     let (own, inherited) = doc.get_page_resources(id).expect("resources");
     let inherited = inherited.first().map(|id| doc.get_dictionary(*id));
     let resources = own.unwrap_or_else(|| inherited.expect("resources").expect("a dictionary"));
     let mut points = Vec::new();
     let start = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    find_green(
+    find_filled(
         doc,
         &doc.get_page_content(id),
         resources,
         start,
+        is_wanted,
         &mut points,
     );
-    assert!(!points.is_empty(), "nothing is green");
+    if points.is_empty() {
+        return None;
+    }
     let side = |of: fn(f32, f32) -> f32, axis: usize| {
         let values = points.iter().map(|point: &[f32; 2]| point[axis]);
         values.reduce(of).expect("a point")
     };
     let (left, top) = (side(f32::min, 0), side(f32::max, 1));
-    [
+    Some([
         left,
         page_size(doc, page).1 - top,
         side(f32::max, 0) - left,
         top - side(f32::min, 1),
-    ]
+    ])
 }
 
 /// Follow the drawing in `content`, and collect the corners of what is filled
-/// with green.
-fn find_green(
+/// with a colour.
+fn find_filled(
     doc: &Document,
     content: &[u8],
     resources: &Dictionary,
     mut matrix: [f32; 6],
+    is_wanted: fn([f32; 3]) -> bool,
     points: &mut Vec<[f32; 2]>,
 ) {
     let concat = |m: &[f32], n: [f32; 6]| {
@@ -206,7 +216,7 @@ fn find_green(
     let floats = |values: &[Object]| -> Vec<f32> {
         values.iter().flat_map(|value| value.as_float()).collect()
     };
-    let mut is_green = false;
+    let mut is_filled = is_wanted([0.0; 3]);
     let mut saved = Vec::new();
     let mut path = Vec::new();
     for operation in Content::decode(content).expect("content").operations {
@@ -216,17 +226,18 @@ fn find_green(
             path.push([a * x + c * y + e, b * x + d * y + f]);
         };
         match operation.operator.as_str() {
-            "q" => saved.push((matrix, is_green)),
-            "Q" => (matrix, is_green) = saved.pop().expect("something to restore"),
+            "q" => saved.push((matrix, is_filled)),
+            "Q" => (matrix, is_filled) = saved.pop().expect("something to restore"),
             "cm" => matrix = concat(&n, matrix),
-            "rg" | "sc" | "scn" => is_green = n.len() == 3 && n[1] > 0.4 && n[0].max(n[2]) < 0.4,
-            "g" | "k" | "cs" => is_green = false,
+            "rg" | "sc" | "scn" if n.len() == 3 => is_filled = is_wanted([n[0], n[1], n[2]]),
+            "g" | "sc" | "scn" if n.len() == 1 => is_filled = is_wanted([n[0]; 3]),
+            "sc" | "scn" | "k" | "cs" => is_filled = false,
             "m" | "l" => add(n[0], n[1]),
             "re" => {
                 add(n[0], n[1]);
                 add(n[0] + n[2], n[1] + n[3]);
             }
-            "f" | "F" | "f*" | "B" | "B*" if is_green => points.append(&mut path),
+            "f" | "F" | "f*" | "B" | "B*" if is_filled => points.append(&mut path),
             "f" | "F" | "f*" | "B" | "B*" | "S" | "n" => path.clear(),
             "Do" => {
                 let name = operation.operands[0].as_name().expect("a name");
@@ -242,11 +253,34 @@ fn find_green(
                 let content = form.get_plain_content().expect("content");
                 let resources = doc.get_dict_in_dict(&form.dict, b"Resources");
                 let resources = resources.expect("resources");
-                find_green(doc, &content, resources, matrix, points);
+                find_filled(doc, &content, resources, matrix, is_wanted, points);
             }
             _ => {}
         }
     }
+}
+
+/// The words in the headers and footers of a page, without the spaces.  They are
+/// drawings of their own: first the texts, then an HTML header and footer.
+fn bands(doc: &Document, page: u32) -> Vec<String> {
+    let id = doc.get_pages()[&page];
+    let (resources, _) = doc.get_page_resources(id).expect("resources");
+    let forms = doc.get_dict_in_dict(resources.expect("resources"), b"XObject");
+    let forms = forms.expect("drawings");
+    let stamps = (0..).map_while(|index| forms.get(format!("WkStamp{index}").as_bytes()).ok());
+    let stamps = stamps.map(|form| {
+        let form = doc.dereference(form).expect("a drawing").1;
+        let form = form.as_stream().expect("a stream").clone();
+        // A page with nothing else.
+        let mut doc = doc.clone();
+        let resources = form.dict.get(b"Resources").expect("resources").clone();
+        let content = doc.add_object(form);
+        let page_dict = doc.get_dictionary_mut(id).expect("page");
+        page_dict.set("Contents", content);
+        page_dict.set("Resources", resources);
+        text(&doc, page)
+    });
+    stamps.collect()
 }
 
 /// Convert one page with one backend.
@@ -929,6 +963,217 @@ fn scripts_see_the_width_of_the_paper() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Headers and footers
+// ---------------------------------------------------------------------------
+
+/// Three pages with a title.
+const LONG_PAGE: &str = "<title>Tom &amp; Jerry</title><style>p + p { break-before: page }</style>\
+                         <p>First</p><p>Second</p><p>Third</p>";
+
+#[test]
+fn headers_and_footers_know_their_page() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let long = pages.add("long.html", LONG_PAGE);
+        let short = pages.add("short.html", "<title>Short</title><p>Last</p>");
+        let doc = pdf(
+            &[
+                "--backend",
+                &backend,
+                "--header-left",
+                "[page]/[toPage]",
+                "--header-center",
+                "[title]",
+                "--header-right",
+                "([sitepage]/[sitepages])",
+                "--header-line",
+                "--footer-left",
+                "[doctitle]",
+                "--footer-center",
+                "[who] <b>",
+                "--footer-right",
+                "[unknown]",
+                "--replace",
+                "who",
+                "me",
+                "--page-offset",
+                "10",
+            ],
+            &[&long, &short, &pages.output("out.pdf")],
+        );
+        let expected = [
+            ("First", "11/14Tom&Jerry(1/3)"),
+            ("Second", "12/14Tom&Jerry(2/3)"),
+            ("Third", "13/14Tom&Jerry(3/3)"),
+            ("Last", "14/14Short(1/1)"),
+        ];
+        assert_eq!(doc.get_pages().len(), expected.len(), "{backend}");
+        assert_page_size(&doc, A4);
+        for (page, (body, header)) in (1..).zip(expected) {
+            assert_eq!(text(&doc, page), body, "{backend}");
+            let footer = "Tom&Jerryme<b>[unknown]";
+            assert_eq!(
+                bands(&doc, page),
+                [format!("{header}{footer}")],
+                "{backend}"
+            );
+        }
+    }
+}
+
+#[test]
+fn html_headers_and_footers_get_the_names_in_their_url() {
+    const SCRIPT: &str = "<p id=p></p><script>\
+                          const [, page] = /[?&]page=([^&]*)/.exec(location.search);\
+                          const [, title] = /[?&]title=([^&]*)/.exec(location.search);\
+                          p.textContent = page + ':' + decodeURI(title)</script>";
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", LONG_PAGE);
+        let header = pages.add("header.html", &format!("H{SCRIPT}"));
+        let footer = pages.add("footer.html", "<a href='http://example.com/a'>F</a>");
+        let doc = pdf(
+            &[
+                "--backend",
+                &backend,
+                "--header-html",
+                header.to_str().expect("UTF-8"),
+                "--footer-html",
+                footer.to_str().expect("UTF-8"),
+                "--footer-left",
+                "[page]",
+            ],
+            &[&page, &pages.output("out.pdf")],
+        );
+        assert_eq!(doc.get_pages().len(), 3, "{backend}");
+        for (page, body) in (1..).zip(["First", "Second", "Third"]) {
+            assert_eq!(text(&doc, page), body, "{backend}");
+            // decodeURI leaves what means something in a URL.
+            let header = format!("H{page}:Tom%26Jerry");
+            let expected = [page.to_string(), header, "F".into()];
+            assert_eq!(bands(&doc, page), expected, "{backend}");
+
+            // WebKitGTK writes no links at all.
+            if backend != "webkit" || cfg!(target_os = "macos") {
+                let links = doc.get_page_annotations(doc.get_pages()[&page]);
+                assert_eq!(links.expect("links").len(), 1, "{backend}");
+            }
+        }
+    }
+}
+
+/// Convert a page with a green header or footer of 100 pixels.
+fn green_band(backend: &str, args: &[&str]) -> Document {
+    println!("{backend} {args:?}");
+    let pages = Pages::new();
+    let page = pages.add(
+        "page.html",
+        "<div style='height:50px;background:#00f'></div>",
+    );
+    pages.add(
+        "band.html",
+        "<div style='height:100px;background:#0a0'></div>",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+        .current_dir(pages.0.path())
+        .args(["--backend", backend])
+        .args(args)
+        .args([page, pages.output("out.pdf")])
+        .output()
+        .expect("run the binary");
+    assert!(output.status.success(), "{output:?}");
+    Document::load(pages.output("out.pdf")).expect("a PDF")
+}
+
+#[test]
+fn html_headers_and_footers_are_where_the_original_has_them() {
+    let is_blue = |[r, g, b]: [f32; 3]| b > 0.9 && r.max(g) < 0.1;
+    let is_white = |[r, g, b]: [f32; 3]| r.min(g).min(b) > 0.99;
+    let header = ["--header-html", "band.html"];
+    let footer = ["--footer-html", "band.html"];
+    // Measured with wkhtmltopdf 0.12.6.1: the top of the header or footer and
+    // that of the page.
+    let cases: &[(&[&[&str]], f32, f32)] = &[
+        (&[&header], 20.0, 80.0),
+        (&[&header, &["-T", "40mm"]], 53.4, 113.4),
+        (
+            &[&header, &["-T", "40mm", "--header-spacing", "5"]],
+            39.2,
+            113.4,
+        ),
+        (&[&header, &["--zoom", "2"]], 40.0, 160.0),
+        (&[&footer, &["-T", "10mm"]], 762.0, 28.3),
+        (
+            &[
+                &footer,
+                &["-T", "10mm", "-B", "50mm", "--footer-spacing", "5"],
+            ],
+            714.5,
+            28.3,
+        ),
+    ];
+    for backend in backends() {
+        for (args, band_top, page_top) in cases {
+            let doc = green_band(&backend, &args.concat());
+            let [left, top, width, _] = green_box(&doc, 1);
+            assert!((top - band_top).abs() < 2.0, "{backend} {args:?}: {top}");
+            assert!((left - 28.3).abs() < 1.0, "{backend} {args:?}: {left}");
+            assert!((width - 538.5).abs() < 2.0, "{backend} {args:?}: {width}");
+
+            let page = filled_box(&doc, 1, is_blue).expect("the page");
+            assert!((page[1] - page_top).abs() < 2.0, "{backend}: {page:?}");
+            // It would hide the page.
+            assert_eq!(filled_box(&doc, 1, is_white), None, "{backend}");
+        }
+    }
+}
+
+#[test]
+fn a_text_header_does_not_hide_the_page() {
+    let is_white = |[r, g, b]: [f32; 3]| r.min(g).min(b) > 0.99;
+    for backend in backends() {
+        let body = "<div style='height:100px;background:#0a0'></div>";
+        let doc = page_pdf(&backend, &["--header-left", "H", "--footer-line"], body);
+        assert_eq!(bands(&doc, 1), ["H"], "{backend}");
+        assert!((green_box(&doc, 1)[1] - 28.3).abs() < 2.0, "{backend}");
+        assert_eq!(filled_box(&doc, 1, is_white), None, "{backend}");
+    }
+}
+
+#[test]
+fn headers_that_cannot_be_printed_are_errors() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "Page");
+        for (header, message) in [("<b>Header</b>", "--header-html"), ("missing.html", "")] {
+            let output = run(
+                env!("CARGO_BIN_EXE_wkhtmltopdf"),
+                &["--backend", &backend, "--header-html", header],
+                &[&page, &pages.output("out.pdf")],
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{backend}: {stderr}");
+            assert!(stderr.contains(message), "{backend}: {stderr}");
+            assert!(!pages.output("out.pdf").exists(), "{backend}");
+        }
+    }
+}
+
+#[test]
+fn names_of_sections_are_reported() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<h1>One</h1>");
+        let output = succeed(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &["--backend", &backend, "--header-left", "In [section]"],
+            &[&page, &pages.output("out.pdf")],
+        );
+        assert_eq!(reported(&output), ["[section], [subsection]"], "{backend}");
+    }
+}
+
 #[test]
 fn dialogs_do_not_stop_the_conversion() {
     let body = "<p id=p>Before</p><script>alert('Hello'); p.textContent = 'After'</script>";
@@ -1001,11 +1246,13 @@ fn pdf_options_without_effect_are_reported() {
         ),
         (&["--no-stop-slow-scripts"], "--no-stop-slow-scripts"),
         (&["--orientation", "Landscape"], "--orientation"),
+        (&["--page-offset", "1"], "--page-offset"),
         (&["--page-size", "A5"], PAPER_SIZE),
         (&["--post", "a", "b"], "--post"),
         (&["--post-file", "a", "b"], "--post-file"),
         (&["--print-media-type"], "--print-media-type"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
+        (&["--replace", "a", "b"], "--replace"),
         (&["--run-script", "1"], "--run-script"),
         (&["--toc"], "--toc"),
         (&["--use-xserver"], "--use-xserver"),
@@ -1018,22 +1265,30 @@ fn pdf_options_without_effect_are_reported() {
         let followed: &[&str] = match backend.as_str() {
             "chrome" | "webkit" => &[
                 "--disable-smart-shrinking",
+                "--footer-*",
+                "--header-*",
                 "--javascript-delay",
                 "--margin-*",
                 "--orientation",
+                "--page-offset",
                 PAPER_SIZE,
                 "--print-media-type",
+                "--replace",
                 "--zoom",
             ],
             "qt" => &[
                 "--disable-smart-shrinking",
+                "--footer-*",
+                "--header-*",
                 "--javascript-delay",
                 "--margin-*",
                 "--no-background",
                 "--no-images",
                 "--orientation",
+                "--page-offset",
                 PAPER_SIZE,
                 "--print-media-type",
+                "--replace",
                 "--run-script",
                 "--zoom",
             ],

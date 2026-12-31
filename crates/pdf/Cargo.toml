@@ -18,3 +18,7 @@ printpdf = ">=0.13.2, <0.13.3"
 lopdf = "0.47"
 ureq = "3.2.0"
 base64 = "0.22"
+percent-encoding = "2"
+# The dates of other languages, which chrono may change in a minor version.
+chrono = { version = "0.4.35", default-features = false, features = ["clock", "unstable-locales"] }
+sys-locale = "0.3"

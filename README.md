@@ -61,6 +61,23 @@ Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.
 
+### Headers and footers
+
+`--header-left`, `--footer-html` and the others work as in the original with the
+browser engines, and so do the names in brackets, such as `[page]`, `[toPage]`,
+`[title]` and `[date]`.  An HTML header or footer gets them in the query of its
+URL, for its scripts.
+
+* `[section]`, `[subsection]` and `[subsubsection]` are empty so far, also in the
+  query.
+* Without `--margin-top`, an HTML header gets as much room as it needs, and the
+  same goes for `--margin-bottom` and a footer.  The original often leaves too
+  little.
+* An HTML header with scripts is printed anew for each page, which takes up to a
+  second a page.  One without scripts is printed once.
+
+`printpdf` replaces only `[page]`, `[toPage]`, `[title]`, `[date]` and `[url]`.
+
 ### Local files
 
 A local page can use every file that you can read: pictures, style sheets, other

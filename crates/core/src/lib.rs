@@ -16,7 +16,8 @@ pub mod webkit;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use file_access::FileAccess;
 pub use renderer::{
-    HeadlessRenderer, HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer,
+    HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
+    Renderer,
 };
 pub use scale::PrintScale;
 pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
@@ -78,6 +79,17 @@ impl PageWarnings {
 
     pub fn add(&self, warnings: &[String]) {
         self.with(|list| list.extend_from_slice(warnings));
+    }
+
+    /// Add those that are not there yet.
+    pub fn add_new(&self, warnings: &[String]) {
+        self.with(|list| {
+            for warning in warnings {
+                if !list.contains(warning) {
+                    list.push(warning.clone());
+                }
+            }
+        });
     }
 
     pub fn to_vec(&self) -> Vec<String> {

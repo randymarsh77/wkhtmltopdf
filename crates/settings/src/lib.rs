@@ -342,25 +342,26 @@ impl Default for LoadPage {
 // ---------------------------------------------------------------------------
 
 /// Page margin values.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Margin {
-    pub top: UnitReal,
+    /// `None` makes room for the HTML header, or is 10 mm if there is none.
+    pub top: Option<UnitReal>,
     pub right: UnitReal,
-    pub bottom: UnitReal,
+    /// `None` makes room for the HTML footer, or is 10 mm if there is none.
+    pub bottom: Option<UnitReal>,
     pub left: UnitReal,
 }
 
-impl Margin {
-    /// The same margin on all sides, in millimetres.
-    pub fn all(value: f64) -> Self {
+impl Default for Margin {
+    fn default() -> Self {
         let side = UnitReal {
-            value,
+            value: 10.0,
             unit: Unit::Millimeter,
         };
         Self {
-            top: side.clone(),
+            top: None,
             right: side.clone(),
-            bottom: side.clone(),
+            bottom: None,
             left: side,
         }
     }
@@ -524,7 +525,7 @@ impl Default for PdfGlobal {
             subject: None,
             pdf_a_conformance: PdfAConformance::default(),
             use_compression: true,
-            margin: Margin::all(10.0),
+            margin: Margin::default(),
             viewport_size: None,
             image_dpi: 600,
             image_quality: 94,
@@ -1062,25 +1063,21 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn margin_default_is_zero() {
+    fn margins_are_those_of_the_original_by_default() {
         let m = Margin::default();
-        assert!((m.top.value - 0.0).abs() < f64::EPSILON);
-        assert!((m.right.value - 0.0).abs() < f64::EPSILON);
-        assert!((m.bottom.value - 0.0).abs() < f64::EPSILON);
-        assert!((m.left.value - 0.0).abs() < f64::EPSILON);
+        assert!(m.top.is_none() && m.bottom.is_none());
+        assert_eq!(m.right.to_string(), "10mm");
+        assert_eq!(m.left.to_string(), "10mm");
     }
 
     #[test]
     fn margin_can_be_set_with_mixed_units() {
         let m = Margin {
-            top: UnitReal {
+            top: Some(UnitReal {
                 value: 20.0,
                 unit: Unit::Millimeter,
-            },
-            bottom: UnitReal {
-                value: 20.0,
-                unit: Unit::Millimeter,
-            },
+            }),
+            bottom: None,
             left: UnitReal {
                 value: 1.0,
                 unit: Unit::Inch,
@@ -1090,7 +1087,7 @@ mod tests {
                 unit: Unit::Point,
             },
         };
-        assert!((m.top.value - 20.0).abs() < f64::EPSILON);
+        assert_eq!(m.top.expect("a margin").to_string(), "20mm");
         assert_eq!(m.left.unit, Unit::Inch);
         assert_eq!(m.right.unit, Unit::Point);
     }

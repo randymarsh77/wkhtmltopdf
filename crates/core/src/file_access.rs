@@ -47,13 +47,9 @@ impl FileAccess {
 
     /// What to ask while this page loads.
     pub(crate) fn guard(&self, page: &HtmlInput) -> FileGuard {
-        let page = match page {
-            HtmlInput::File(path) => Some(path),
-            HtmlInput::Url(_) => None,
-        };
         // What does not exist is not found later either.
         let allowed = self.allowed.as_ref().map(|allowed| {
-            let paths = allowed.iter().chain(page);
+            let paths = allowed.iter().map(PathBuf::as_path).chain(page.path());
             paths.filter_map(|path| path.canonicalize().ok()).collect()
         });
         FileGuard {
@@ -109,7 +105,7 @@ fn allowed_urls(allowed: &[PathBuf], page: &HtmlInput) -> BTreeSet<String> {
         // Links that everybody uses, to folders in /private.
         folders.extend(["/tmp", "/var", "/etc"].map(PathBuf::from));
     }
-    if let HtmlInput::File(path) = page {
+    if let Some(path) = page.path() {
         let path = lexical(path);
         page_folder.extend(path.parent());
         folders.extend(path.ancestors().skip(1).map(Path::to_owned));

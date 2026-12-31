@@ -14,7 +14,7 @@
 
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
-use crate::renderer::SCREEN_STYLES_SCRIPT;
+use crate::renderer::{page_facts_script, PageFacts, SCREEN_STYLES_SCRIPT};
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
 #[cfg(has_webkit)]
 use crate::scale::EngineScale;
@@ -52,6 +52,7 @@ mod ffi {
         pub print_media_type: c_int,
         pub screen_styles: *const c_char,
         pub content_rules: *const c_char,
+        pub page_facts: *const c_char,
     }
 
     extern "C" {
@@ -61,6 +62,7 @@ mod ffi {
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
             out_is_wide: *mut c_int,
+            out_facts: *mut *mut c_char,
             out_unread: *mut *mut c_char,
         ) -> c_int;
 
@@ -91,6 +93,21 @@ fn last_error() -> String {
             return "unknown error".into();
         }
         std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+/// Take over a string of the C side, which may be null.
+#[cfg(has_webkit)]
+fn take_string(text: *mut std::os::raw::c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    unsafe {
+        let copy = std::ffi::CStr::from_ptr(text)
+            .to_string_lossy()
+            .into_owned();
+        ffi::wk_free(text.cast());
+        Some(copy)
     }
 }
 
@@ -191,6 +208,9 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
+    let page_facts =
+        CString::new(page_facts_script()).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+
     let content_rules = content_rules(&opts.files, input)?;
 
     let c_opts = ffi::WkPdfOptions {
@@ -205,11 +225,13 @@ pub fn webkit_print_to_pdf(
         print_media_type: opts.print_media_type as c_int,
         screen_styles: screen_styles.as_ptr(),
         content_rules: pointer_or_null(&content_rules),
+        page_facts: page_facts.as_ptr(),
     };
 
     let mut data: *mut u8 = ptr::null_mut();
     let mut len: usize = 0;
     let mut is_wide: c_int = 0;
+    let mut facts = ptr::null_mut();
     let mut unread = ptr::null_mut();
 
     let rc = unsafe {
@@ -219,6 +241,7 @@ pub fn webkit_print_to_pdf(
             &mut data,
             &mut len,
             &mut is_wide,
+            &mut facts,
             &mut unread,
         )
     };
@@ -246,12 +269,10 @@ pub fn webkit_print_to_pdf(
     } else {
         scale.normal
     };
-    if unread.is_null() {
-        return Ok(PrintedPage::new(bytes, scale, []));
-    }
-    let urls = unsafe { CStr::from_ptr(unread).to_string_lossy().into_owned() };
-    unsafe { ffi::wk_free(unread.cast()) };
-    Ok(PrintedPage::new(bytes, scale, urls.lines()))
+    let facts = take_string(facts);
+    let facts = facts.and_then(|facts| PageFacts::read(&facts, &opts.scale, &opts.geometry));
+    let unread = take_string(unread).unwrap_or_default();
+    Ok(PrintedPage::new(bytes, scale, facts, unread.lines()))
 }
 
 /// Stub when native WebKit was not found at build time.

@@ -349,6 +349,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "pure-rust-locales",
  "windows-link 0.2.1",
 ]
 
@@ -1228,6 +1229,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pure-rust-locales"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "869675ad2d7541aea90c6d88c81f46a7f4ea9af8cd0395d38f11a95126998a0d"
+
+[[package]]
 name = "pxfm"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1586,6 +1593,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2137,8 +2153,11 @@ name = "wkhtmltopdf-pdf"
 version = "0.13.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "lopdf",
+ "percent-encoding",
  "printpdf",
+ "sys-locale",
  "thiserror 2.0.27",
  "ureq",
  "wkhtmltopdf-core",

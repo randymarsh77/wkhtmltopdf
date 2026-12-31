@@ -166,15 +166,6 @@ fn unit_real_default_is_zero_millimeters() {
     assert!(matches!(ur.unit, Unit::Millimeter));
 }
 
-#[test]
-fn margin_default_is_all_zero() {
-    let m = Margin::default();
-    assert!((m.top.value - 0.0).abs() < f64::EPSILON);
-    assert!((m.right.value - 0.0).abs() < f64::EPSILON);
-    assert!((m.bottom.value - 0.0).abs() < f64::EPSILON);
-    assert!((m.left.value - 0.0).abs() < f64::EPSILON);
-}
-
 // ---------------------------------------------------------------------------
 // Serde round-trip tests (JSON)
 // ---------------------------------------------------------------------------
@@ -583,18 +574,18 @@ fn size_serializes_and_deserializes_with_custom_page() {
 #[test]
 fn margin_with_mixed_units_serializes_and_deserializes() {
     let margin = Margin {
-        top: UnitReal {
+        top: Some(UnitReal {
             value: 10.0,
             unit: Unit::Millimeter,
-        },
+        }),
         right: UnitReal {
             value: 1.0,
             unit: Unit::Inch,
         },
-        bottom: UnitReal {
+        bottom: Some(UnitReal {
             value: 1.5,
             unit: Unit::Centimeter,
-        },
+        }),
         left: UnitReal {
             value: 72.0,
             unit: Unit::Point,
@@ -604,12 +595,10 @@ fn margin_with_mixed_units_serializes_and_deserializes() {
     let json = serde_json::to_string(&margin).expect("serialize");
     let restored: Margin = serde_json::from_str(&json).expect("deserialize");
 
-    assert!((restored.top.value - 10.0).abs() < f64::EPSILON);
-    assert!(matches!(restored.top.unit, Unit::Millimeter));
+    assert_eq!(restored.top.expect("a margin").to_string(), "10mm");
     assert!((restored.right.value - 1.0).abs() < f64::EPSILON);
     assert!(matches!(restored.right.unit, Unit::Inch));
-    assert!((restored.bottom.value - 1.5).abs() < f64::EPSILON);
-    assert!(matches!(restored.bottom.unit, Unit::Centimeter));
+    assert_eq!(restored.bottom.expect("a margin").to_string(), "1.5cm");
     assert!((restored.left.value - 72.0).abs() < f64::EPSILON);
     assert!(matches!(restored.left.unit, Unit::Point));
 }
@@ -833,18 +822,18 @@ fn pdf_converter_grayscale_color_mode() {
 fn pdf_converter_custom_margins() {
     let global = PdfGlobal {
         margin: Margin {
-            top: UnitReal {
+            top: Some(UnitReal {
                 value: 20.0,
                 unit: Unit::Millimeter,
-            },
+            }),
             right: UnitReal {
                 value: 15.0,
                 unit: Unit::Millimeter,
             },
-            bottom: UnitReal {
+            bottom: Some(UnitReal {
                 value: 20.0,
                 unit: Unit::Millimeter,
-            },
+            }),
             left: UnitReal {
                 value: 15.0,
                 unit: Unit::Millimeter,
@@ -1324,18 +1313,18 @@ fn pdf_converter_landscape_with_margins_and_metadata() {
     let global = PdfGlobal {
         orientation: Orientation::Landscape,
         margin: Margin {
-            top: UnitReal {
+            top: Some(UnitReal {
                 value: 10.0,
                 unit: Unit::Millimeter,
-            },
+            }),
             right: UnitReal {
                 value: 10.0,
                 unit: Unit::Millimeter,
             },
-            bottom: UnitReal {
+            bottom: Some(UnitReal {
                 value: 10.0,
                 unit: Unit::Millimeter,
-            },
+            }),
             left: UnitReal {
                 value: 10.0,
                 unit: Unit::Millimeter,

@@ -18,7 +18,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::file_access::FileGuard;
-use crate::renderer::RenderError;
+use crate::renderer::{RenderError, PAGE_SIZE_SCRIPT};
 
 /// How long Chrome may take for a step that does not load, print or
 /// take a picture.
@@ -28,19 +28,6 @@ const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long Chrome may take to end when asked to.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Gives the width and height of all of the page.  A page that cannot be
-/// scrolled sideways is as wide as its view, whatever sticks out of it.
-/// The same as `WK_PAGE_SIZE_SCRIPT` in webkit_render.h.
-const PAGE_SIZE_SCRIPT: &str = "(() => {
-    const root = document.documentElement;
-    const page = document.scrollingElement || root;
-    const styles = [root, document.body].filter(Boolean)
-        .map(element => getComputedStyle(element).overflowX);
-    const overflow = styles.find(value => value !== 'visible');
-    const isFixed = overflow === 'hidden' || overflow === 'clip';
-    return [isFixed ? page.clientWidth : page.scrollWidth, page.scrollHeight];
-})()";
 
 fn failed(message: impl Into<String>) -> RenderError {
     RenderError::RenderFailed(message.into())
@@ -203,15 +190,20 @@ impl ChromePage {
     /// Width and height of all of the page, which is at least as large as the
     /// view.
     pub(crate) fn size(&mut self) -> Result<(i32, i32), RenderError> {
-        let result = self.call(
-            "Runtime.evaluate",
-            json!({ "expression": PAGE_SIZE_SCRIPT, "returnByValue": true }),
-        )?;
-        let size = &result["result"]["value"];
+        let size = self.evaluate(PAGE_SIZE_SCRIPT)?;
         match (size[0].as_i64(), size[1].as_i64()) {
             (Some(width), Some(height)) => Ok((width as i32, height as i32)),
             _ => Err(failed("Chrome did not say how large the page is")),
         }
+    }
+
+    /// Evaluate a script in the page.  What it throws is null.
+    pub(crate) fn evaluate(&mut self, script: &str) -> Result<Value, RenderError> {
+        let mut result = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": script, "returnByValue": true }),
+        )?;
+        Ok(result["result"]["value"].take())
     }
 
     /// Take a picture of the page from its top left corner on, as PNG.  It may
