@@ -1,4 +1,4 @@
-//! Writes the links that an engine did not write itself.
+//! Writes the links that an engine does not write itself, or not well.
 
 use lopdf::{dictionary, Document, Error, Object, ObjectId, StringFormat};
 use wkhtmltopdf_core::renderer::{LinkTarget, PageFacts};
@@ -29,10 +29,7 @@ fn write(
         return Ok(());
     }
     let pages: Vec<ObjectId> = doc.page_iter().collect();
-    // On macOS WebKit writes links, but not those of every page.
-    let own = pages.iter().map(|page| link_areas(doc, *page));
-    let own: Vec<Vec<[f64; 4]>> = own.collect();
-    let mut added: Vec<Vec<Object>> = vec![Vec::new(); pages.len()];
+    let mut added: Vec<Vec<([f64; 4], Object)>> = vec![Vec::new(); pages.len()];
     for (link, areas) in links.iter().zip(areas) {
         let Some((key, target)) = target(doc, &pages, link, elements) else {
             continue;
@@ -45,11 +42,7 @@ fn write(
                     && contains(outer.sides, area.sides)
                     && (other < index || !contains(area.sides, outer.sides))
             };
-            let [left, bottom, right, top] = area.sides;
-            let middle = [(left + right) / 2.0, (bottom + top) / 2.0];
-            let middle = [middle[0], middle[1], middle[0], middle[1]];
-            let mut own = own[area.page].iter();
-            if areas.iter().enumerate().any(is_in) || own.any(|own| contains(*own, middle)) {
+            if areas.iter().enumerate().any(is_in) {
                 continue;
             }
             let sides = area.sides.map(|side| Object::Real(side as f32));
@@ -60,15 +53,22 @@ fn write(
                 "Border" => vec![0.into(), 0.into(), 0.into()],
             };
             link.set(key, target.clone());
-            added[area.page].push(doc.add_object(link).into());
+            added[area.page].push((area.sides, doc.add_object(link).into()));
         }
     }
     for (page, added) in pages.into_iter().zip(added) {
         if added.is_empty() {
             continue;
         }
+        // On macOS WebKit writes links, but not those of every page.  One that goes
+        // over several lines has one area around them, and more in wrong places if
+        // it has an outline.  Those that have no mark, as in frames, stay.
         let mut annotations = annotations(doc, page).unwrap_or_default();
-        annotations.extend(added);
+        annotations.retain(|own| {
+            let own = link_area(doc, own);
+            !own.is_some_and(|own| added.iter().any(|(sides, _)| overlaps(own, *sides)))
+        });
+        annotations.extend(added.into_iter().map(|(_, link)| link));
         doc.get_dictionary_mut(page)?.set("Annots", annotations);
     }
     Ok(())
@@ -109,25 +109,28 @@ fn annotations(doc: &Document, page: ObjectId) -> Option<Vec<Object>> {
     Some(annotations.as_array().ok()?.clone())
 }
 
-/// Where the links are that a page has already.
-fn link_areas(doc: &Document, page: ObjectId) -> Vec<[f64; 4]> {
-    let area = |link: &Object| {
-        let link = doc.dereference(link).ok()?.1.as_dict().ok()?;
-        if link.get(b"Subtype").ok()?.as_name().ok()? != b"Link" {
-            return None;
-        }
-        let sides = doc.dereference(link.get(b"Rect").ok()?).ok()?.1;
-        let sides = sides.as_array().ok()?.iter().flat_map(Object::as_float);
-        let [a, b, c, d]: [f32; 4] = sides.collect::<Vec<_>>().try_into().ok()?;
-        Some([a.min(c), b.min(d), a.max(c), b.max(d)].map(f64::from))
-    };
-    let annotations = annotations(doc, page).unwrap_or_default();
-    annotations.iter().filter_map(area).collect()
+/// Where an annotation is, if it is a link.
+fn link_area(doc: &Document, link: &Object) -> Option<[f64; 4]> {
+    let link = doc.dereference(link).ok()?.1.as_dict().ok()?;
+    if link.get(b"Subtype").ok()?.as_name().ok()? != b"Link" {
+        return None;
+    }
+    let sides = doc.dereference(link.get(b"Rect").ok()?).ok()?.1;
+    let sides = sides.as_array().ok()?.iter().flat_map(Object::as_float);
+    let [a, b, c, d]: [f32; 4] = sides.collect::<Vec<_>>().try_into().ok()?;
+    Some([a.min(c), b.min(d), a.max(c), b.max(d)].map(f64::from))
 }
 
-/// Whether one area is in another, to a fraction of a point.
+/// Areas that differ by less, in points, are the same.
+const REST: f64 = 0.5;
+
+/// Whether two areas have more in common than a side.
+fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] + REST < b[2] && b[0] + REST < a[2] && a[1] + REST < b[3] && b[1] + REST < a[3]
+}
+
+/// Whether one area is in another.
 fn contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
-    const REST: f64 = 0.5;
     outer[0] - REST <= inner[0]
         && outer[1] - REST <= inner[1]
         && outer[2] + REST >= inner[2]
@@ -141,14 +144,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_what_is_missing_is_added() {
+    fn links_without_a_mark_stay() {
         let mut doc = Document::new();
-        let own = dictionary! {
-            "Subtype" => "Link",
-            "Rect" => vec![0.into(), 0.into(), 50.into(), 10.into()],
+        let own = |left: i32| {
+            let sides = [left, 0, left + 20, 10].map(Object::from);
+            Object::from(dictionary! { "Subtype" => "Link", "Rect" => sides.to_vec() })
         };
         let pages = [
-            dictionary! { "Annots" => vec![own.into()] },
+            dictionary! { "Annots" => vec![own(0), own(20)] },
             Dictionary::new(),
         ];
         let pages = pages.map(|mut page| {
@@ -173,8 +176,8 @@ mod tests {
         ];
         let areas = [
             vec![
-                // The page has a link there.
-                area(0, [1.0, 0.0, 30.0, 10.0]),
+                // Instead of the second one there.
+                area(0, [20.2, 0.0, 30.0, 10.0]),
                 area(1, [10.0, 10.0, 20.0, 20.0]),
                 area(1, [0.0, 0.0, 30.0, 30.0]),
                 area(1, [0.0, 0.0, 30.2, 30.0]),
@@ -187,10 +190,18 @@ mod tests {
         write(&mut doc, &links, &areas, &elements).expect("written");
 
         let [first, second] = pages;
-        let found = [first, second].map(|page| link_areas(&doc, page));
+        let found = [first, second].map(|page| {
+            let links = annotations(&doc, page).expect("links");
+            let areas = links
+                .iter()
+                .map(|link| link_area(&doc, link).expect("Rect"));
+            let areas = areas.map(|area| area.map(|side| side.round()));
+            areas.collect::<Vec<_>>()
+        });
         let expected = [
             vec![
-                [0.0, 0.0, 50.0, 10.0],
+                [0.0, 0.0, 20.0, 10.0],
+                [20.0, 0.0, 30.0, 10.0],
                 [60.0, 0.0, 70.0, 10.0],
                 [100.0, 0.0, 110.0, 10.0],
             ],
@@ -207,8 +218,8 @@ mod tests {
             Object::from([place, vec![Object::Null]].concat())
         };
         let dest = |index| link(first, index).and_then(|link| link.get(b"Dest").cloned());
-        assert_eq!(dest(1).expect("a place"), place(first, 0.0, 400.0));
-        assert_eq!(dest(2).expect("a place"), place(second, 5.0, 8.0));
+        assert_eq!(dest(2).expect("a place"), place(first, 0.0, 400.0));
+        assert_eq!(dest(3).expect("a place"), place(second, 5.0, 8.0));
         let link = link(second, 0).expect("a link");
         let action = link.get(b"A").and_then(Object::as_dict).expect("an action");
         let url = action.get(b"URI").and_then(Object::as_str);
