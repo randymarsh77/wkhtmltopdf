@@ -32,6 +32,7 @@ fn main() {
 
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=Network");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-cfg=has_webkit");
     }

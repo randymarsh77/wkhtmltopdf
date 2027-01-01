@@ -12,6 +12,7 @@ pub mod file_access;
 pub mod http;
 pub mod io;
 pub mod options;
+pub mod proxy;
 pub mod renderer;
 pub mod requests;
 pub mod scale;
@@ -20,6 +21,7 @@ pub mod webkit;
 pub use appearance::Appearance;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use file_access::FileAccess;
+pub use proxy::ProxyServer;
 pub use renderer::{
     HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
     Renderer,

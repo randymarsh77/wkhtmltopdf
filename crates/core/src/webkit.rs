@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use crate::appearance::Appearance;
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
+use crate::proxy::ProxyServer;
+#[cfg(has_webkit)]
 use crate::renderer::{page_facts_script, AfterLoad, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
 use crate::requests::PageRequests;
@@ -89,6 +91,20 @@ mod ffi {
         pub body: *const c_uchar,
         pub body_len: usize,
         pub form_script: *const c_char,
+        pub proxy: WkProxy,
+    }
+
+    #[repr(C)]
+    pub(super) struct WkProxy {
+        pub url: *const c_char,
+        pub host: *const c_char,
+        pub port: c_int,
+        pub is_socks: c_int,
+        pub username: *const c_char,
+        pub password: *const c_char,
+        pub bypass: *const *const c_char,
+        pub wants_password: *const c_char,
+        pub refused_password: *const c_char,
     }
 
     extern "C" {
@@ -242,6 +258,7 @@ struct CRequests {
     password: Option<std::ffi::CString>,
     body: Option<Vec<u8>>,
     form_script: Option<std::ffi::CString>,
+    proxy: CProxy,
 }
 
 #[cfg(has_webkit)]
@@ -273,6 +290,7 @@ impl CRequests {
             password: optional(password)?,
             body,
             form_script: optional(form_script)?,
+            proxy: CProxy::new(requests.proxy.as_ref())?,
         })
     }
 
@@ -290,6 +308,56 @@ impl CRequests {
                 .map_or(std::ptr::null(), |body| body.as_ptr()),
             body_len: self.body.as_ref().map_or(0, Vec::len),
             form_script: pointer_or_null(&self.form_script),
+            proxy: self.proxy.to_ffi(),
+        }
+    }
+}
+
+/// A [`ProxyServer`] as the C side takes it, and the strings it points to.
+#[cfg(has_webkit)]
+struct CProxy {
+    url: Option<std::ffi::CString>,
+    host: Option<std::ffi::CString>,
+    port: u16,
+    is_socks: bool,
+    username: Option<std::ffi::CString>,
+    password: Option<std::ffi::CString>,
+    bypass: CStrings,
+    wants_password: Option<std::ffi::CString>,
+    refused_password: Option<std::ffi::CString>,
+}
+
+#[cfg(has_webkit)]
+impl CProxy {
+    fn new(proxy: Option<&ProxyServer>) -> Result<Self, RenderError> {
+        let optional = |text: Option<String>| text.as_deref().map(c_string).transpose();
+        let (username, password) = proxy.and_then(|proxy| proxy.login.clone()).unzip();
+        let bypass = proxy.map_or(Vec::new(), ProxyServer::bypassed_hosts);
+        Ok(Self {
+            url: optional(proxy.map(ProxyServer::url))?,
+            host: optional(proxy.map(|proxy| proxy.host.clone()))?,
+            port: proxy.map_or(0, |proxy| proxy.port),
+            is_socks: proxy.is_some_and(|proxy| proxy.is_socks),
+            username: optional(username)?,
+            password: optional(password)?,
+            bypass: CStrings::new(bypass.iter().map(String::as_str))?,
+            wants_password: optional(proxy.map(|proxy| proxy.login_failed(false)))?,
+            refused_password: optional(proxy.map(|proxy| proxy.login_failed(true)))?,
+        })
+    }
+
+    /// Valid for as long as `self`.
+    fn to_ffi(&self) -> ffi::WkProxy {
+        ffi::WkProxy {
+            url: pointer_or_null(&self.url),
+            host: pointer_or_null(&self.host),
+            port: self.port.into(),
+            is_socks: self.is_socks.into(),
+            username: pointer_or_null(&self.username),
+            password: pointer_or_null(&self.password),
+            bypass: self.bypass.pointers.as_ptr(),
+            wants_password: pointer_or_null(&self.wants_password),
+            refused_password: pointer_or_null(&self.refused_password),
         }
     }
 }

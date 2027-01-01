@@ -142,12 +142,11 @@ static gboolean is_trusted(const WkRequests *requests, const char *name) {
     return trusted;
 }
 
-/* `what` a host did, so that there is nothing to show. */
+/* There is nothing to show. */
 static void fail_login(LoginCtx *ctx, WebKitAuthenticationRequest *request,
-                       const char *what) {
+                       const char *message) {
     ctx->failed = TRUE;
-    snprintf(ctx->msg, sizeof(ctx->msg), "%s %s",
-             webkit_authentication_request_get_host(request), what);
+    snprintf(ctx->msg, sizeof(ctx->msg), "%s", message);
     if (ctx->load) {
         snprintf(ctx->load->msg, sizeof(ctx->load->msg), "%s", ctx->msg);
         ctx->load->failed = TRUE;
@@ -157,29 +156,55 @@ static void fail_login(LoginCtx *ctx, WebKitAuthenticationRequest *request,
     webkit_authentication_request_cancel(request);
 }
 
+/* `what` the host of a request did. */
+static void fail_server_login(LoginCtx *ctx,
+                              WebKitAuthenticationRequest *request,
+                              const char *what) {
+    char *message = g_strdup_printf(
+        "%s %s", webkit_authentication_request_get_host(request), what);
+    fail_login(ctx, request, message);
+    g_free(message);
+}
+
+static void log_in(WebKitAuthenticationRequest *request, const char *username,
+                   const char *password) {
+    WebKitCredential *credential = webkit_credential_new(
+        username, password, WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
+    webkit_authentication_request_authenticate(request, credential);
+    webkit_credential_free(credential);
+}
+
 static gboolean on_authenticate(WebKitWebView *wv,
                                 WebKitAuthenticationRequest *request,
                                 gpointer data) {
     LoginCtx         *ctx      = data;
     const WkRequests *requests = ctx->requests;
-    gboolean is_for_proxy = webkit_authentication_request_is_for_proxy(request);
-    gboolean is_ours =
-        !is_for_proxy && requests->username &&
-        is_trusted(requests, webkit_authentication_request_get_host(request));
-    if (!is_ours && !is_for_proxy && ctx->load && !ctx->load->committed) {
+    const char *host = webkit_authentication_request_get_host(request);
+    gboolean is_retry = webkit_authentication_request_is_retry(request);
+    if (webkit_authentication_request_is_for_proxy(request)) {
+        const WkProxy *proxy = &requests->proxy;
+        if (!proxy->url) {
+            webkit_authentication_request_authenticate(request, NULL);
+        } else if (!proxy->username || is_retry) {
+            /* Nothing would load. */
+            fail_login(ctx, request, is_retry ? proxy->refused_password
+                                              : proxy->wants_password);
+        } else {
+            log_in(request, proxy->username, proxy->password);
+        }
+        return TRUE;   /* handled */
+    }
+    gboolean is_ours = requests->username && is_trusted(requests, host);
+    if (!is_ours && ctx->load && !ctx->load->committed) {
         /* That is for the page itself. */
-        fail_login(ctx, request, WK_WANTS_PASSWORD);
+        fail_server_login(ctx, request, WK_WANTS_PASSWORD);
     } else if (!is_ours) {
         /* Go on without one.  Otherwise a dialog would wait for somebody. */
         webkit_authentication_request_authenticate(request, NULL);
-    } else if (webkit_authentication_request_is_retry(request)) {
-        fail_login(ctx, request, WK_REFUSED_PASSWORD);
+    } else if (is_retry) {
+        fail_server_login(ctx, request, WK_REFUSED_PASSWORD);
     } else {
-        WebKitCredential *credential = webkit_credential_new(
-            requests->username, requests->password,
-            WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
-        webkit_authentication_request_authenticate(request, credential);
-        webkit_credential_free(credential);
+        log_in(request, requests->username, requests->password);
     }
     return TRUE;   /* handled */
 }
@@ -470,6 +495,34 @@ static void on_cookie_added(GObject *src, GAsyncResult *res, gpointer data) {
     g_main_loop_quit(ctx->loop);
 }
 
+/* Load everything through the proxy. */
+static void set_proxy(WebKitWebContext *context, const WkProxy *proxy) {
+    if (!proxy->url) return;
+    char *url = g_strdup(proxy->url);
+    if (proxy->is_socks && proxy->username) {
+        /* Nobody asks for it later.  One of HTTP does: see on_authenticate. */
+        char *username = g_uri_escape_string(proxy->username, NULL, FALSE);
+        char *password = g_uri_escape_string(proxy->password, NULL, FALSE);
+        g_free(url);
+        url = g_strdup_printf("socks5://%s:%s@%s", username, password,
+                              proxy->url + strlen("socks5://"));
+        g_free(password);
+        g_free(username);
+    }
+    WebKitNetworkProxySettings *settings =
+        webkit_network_proxy_settings_new(url, proxy->bypass);
+#if WEBKIT_CHECK_VERSION(2, 32, 0)
+    webkit_website_data_manager_set_network_proxy_settings(
+        webkit_web_context_get_website_data_manager(context),
+        WEBKIT_NETWORK_PROXY_MODE_CUSTOM, settings);
+#else
+    webkit_web_context_set_network_proxy_settings(
+        context, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, settings);
+#endif
+    webkit_network_proxy_settings_free(settings);
+    g_free(url);
+}
+
 static int add_cookies(WebKitWebView *wv, GMainLoop *loop,
                        const WkRequests *requests) {
     WebKitCookieManager *manager = webkit_web_context_get_cookie_manager(
@@ -575,6 +628,7 @@ static int load_page(const char *url, int width, int height,
     /* A context of its own, so that no cookies and passwords are left for the
      * next page. */
     WebKitWebContext *context = webkit_web_context_new_ephemeral();
+    set_proxy(context, &requests->proxy);
     WebKitWebView *wv = WEBKIT_WEB_VIEW(
         g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context,
                      "user-content-manager", content, NULL));

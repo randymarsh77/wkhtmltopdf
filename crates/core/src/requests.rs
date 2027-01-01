@@ -1,5 +1,5 @@
 //! What goes along with the requests of a page: `--cookie`, `--custom-header`,
-//! `--username`, `--password`, `--post` and `--post-file`.
+//! `--username`, `--password`, `--post` and `--post-file`, and the proxy to ask.
 //!
 //! The original sends cookies and passwords to whoever the page loads something
 //! from.  Here they are for the page's own host only, and for those below it, so
@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 
 use wkhtmltopdf_settings::{LoadPage, PostItem};
 
+use crate::proxy::ProxyServer;
 use crate::renderer::{HtmlInput, RenderError};
 
 /// Names and values.
@@ -28,6 +29,8 @@ pub struct PageRequests {
     pub login: Option<(String, String)>,
     /// What to post to the page.  Empty to get it instead.
     pub post: Vec<PostItem>,
+    /// The proxy to send them to.  Without one the engine does what the system says.
+    pub proxy: Option<ProxyServer>,
 }
 
 impl PageRequests {
@@ -42,6 +45,7 @@ impl PageRequests {
             repeat_headers: load.repeat_custom_headers,
             login: username.map(|name| (name, password)),
             post: load.post.clone(),
+            proxy: ProxyServer::from_settings(load),
         }
     }
 
@@ -75,6 +79,7 @@ impl PageRequests {
         Ok(Requests {
             hosts: Host::of(page),
             is_local: page.path().is_some(),
+            skips_proxy: self.skips_proxy(page),
             cookies: self.cookies.clone(),
             headers,
             repeat_headers: self.repeat_headers,
@@ -85,6 +90,22 @@ impl PageRequests {
             } else {
                 fields
             },
+            proxy: self.proxy.clone(),
+        })
+    }
+
+    /// Whether a page is from a server that an engine may ask without the proxy.
+    fn skips_proxy(&self, page: &HtmlInput) -> bool {
+        let (Some(proxy), HtmlInput::Url(url)) = (&self.proxy, page) else {
+            return false;
+        };
+        host_of_url(url).is_some_and(|host| {
+            // Some engines never ask a proxy for what is on this machine.
+            let is_this_machine = host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "[::1]"
+                || host.parse().is_ok_and(|ip: Ipv4Addr| ip.is_loopback());
+            is_this_machine || proxy.bypassed_hosts().contains(&host)
         })
     }
 }
@@ -97,11 +118,14 @@ pub(crate) struct Requests {
     /// Whether the page is a local file.
     pub is_local: bool,
     pub cookies: Vec<(String, String)>,
+    /// Whether the page is from a server that may be asked without the proxy.
+    skips_proxy: bool,
     /// One for each name.
     pub headers: Vec<(String, String)>,
     pub repeat_headers: bool,
     pub login: Option<(String, String)>,
     fields: Vec<Field>,
+    pub proxy: Option<ProxyServer>,
 }
 
 impl Requests {
@@ -110,13 +134,30 @@ impl Requests {
         host_of_url(url).is_some_and(|host| self.hosts.iter().any(|own| own.has(&host)))
     }
 
+    /// Whether an engine has to log in to the proxy before it loads the page, by asking it
+    /// for [`crate::proxy::LOGIN_URL`].
+    ///
+    /// Chromium gives a proxy the password when a page wants it, but not when a picture
+    /// from another server than its page does.  Those would be missing without a word when
+    /// the page itself does not come through the proxy.
+    pub(crate) fn logs_in_to_proxy_first(&self) -> bool {
+        let Some(proxy) = &self.proxy else {
+            return false;
+        };
+        // Who cannot log in to one of SOCKS says so.
+        let needs_login = proxy.login.is_some() && !proxy.is_socks;
+        let needs_servers = !self.hosts.is_empty();
+        needs_login && needs_servers && (self.is_local || self.skips_proxy)
+    }
+
     /// What an engine may not do with them, for the user.  `sends_cookies` is whether it
     /// always sends cookies for what a local page loads.
     ///
     /// For a browser, what such a page loads is that of others.  Engines differ in what
     /// they leave out then, also from version to version, and do not say so.
     pub(crate) fn warnings(&self, sends_cookies: bool) -> Vec<String> {
-        let mut warnings = Vec::new();
+        let proxy = self.proxy.as_ref();
+        let mut warnings = proxy.map_or(Vec::new(), ProxyServer::warnings);
         if self.is_local && !self.hosts.is_empty() {
             if !self.cookies.is_empty() && !sends_cookies {
                 warnings.push(
@@ -418,6 +459,23 @@ mod tests {
     fn for_url(requests: &PageRequests, url: &str) -> Requests {
         let page = HtmlInput::Url(url.into());
         requests.for_page(&page).expect("requests")
+    }
+
+    #[test]
+    fn chromium_logs_in_to_the_proxy_when_the_page_does_not_come_through_it() {
+        let asks_first = |proxy: &str, url: &str| {
+            let load = LoadPage {
+                proxy: proxy.parse().expect("a proxy"),
+                bypass_proxy_for_hosts: vec!["near.example".into()],
+                ..LoadPage::default()
+            };
+            for_url(&PageRequests::from_settings(&load), url).logs_in_to_proxy_first()
+        };
+        assert!(asks_first("me:secret@proxy", "http://near.example/a"));
+        assert!(asks_first("me:secret@proxy", "http://127.0.0.1:8000/a"));
+        assert!(!asks_first("me:secret@proxy", "http://far.example/a"));
+        assert!(!asks_first("proxy", "http://near.example/a"));
+        assert!(!asks_first("none", "http://near.example/a"));
     }
 
     #[test]
