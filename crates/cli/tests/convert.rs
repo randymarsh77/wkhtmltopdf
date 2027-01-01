@@ -2588,6 +2588,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--post",
                 "--post-file",
                 "--print-media-type",
+                "--proxy",
                 "--replace",
                 "--run-script",
                 "--user-style-sheet",
@@ -2612,6 +2613,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--post",
                 "--post-file",
                 "--print-media-type",
+                "--proxy",
                 "--replace",
                 "--run-script",
                 "--user-style-sheet",
@@ -2637,6 +2639,7 @@ fn pdf_options_without_effect_are_reported() {
                 "--post",
                 "--post-file",
                 "--print-media-type",
+                "--proxy",
                 "--replace",
                 "--run-script",
                 "--user-style-sheet",
@@ -2737,6 +2740,8 @@ fn image_options_without_effect_are_reported() {
             "--no-images",
             "--post",
             "--post-file",
+            "--proxy",
+            "--proxy-hostname-lookup",
             "--quality",
             "--run-script",
             "--user-style-sheet",
@@ -2747,6 +2752,8 @@ fn image_options_without_effect_are_reported() {
         }
         if backend == "qt" {
             followed.extend(["--debug-javascript", "--enable-plugins"]);
+        } else {
+            followed.push("--bypass-proxy-for");
         }
         let pages = Pages::new();
         let page = pages.add("page.html", "<p>Hello</p>");
@@ -3503,6 +3510,293 @@ fn a_page_is_posted_to_once() {
 // ---------------------------------------------------------------------------
 // Local files
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Proxies
+// ---------------------------------------------------------------------------
+
+/// A proxy of HTTP and of SOCKS 5.  It asks nobody, and is every server itself: each has
+/// the same page with a picture from `other.example`.  Only those that end with `.invalid`
+/// are not there.
+struct TestProxy {
+    address: String,
+    /// The URLs that it was asked for.
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    /// With `needs_login` it wants the password `secret` of `me`.
+    fn new(needs_login: bool) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let proxy = Self {
+            address: listener.local_addr().expect("its address").to_string(),
+            asked: std::sync::Arc::default(),
+        };
+        let asked = proxy.asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let asked = asked.clone();
+                std::thread::spawn(move || Self::answer(stream, needs_login, &asked));
+            }
+        });
+        proxy
+    }
+
+    fn answer(
+        mut stream: std::net::TcpStream,
+        needs_login: bool,
+        asked: &std::sync::Mutex<Vec<String>>,
+    ) -> Option<()> {
+        let mut first = [0];
+        stream.peek(&mut first).ok()?;
+        // The server, when the connection is for one only.
+        let mut server = None;
+        if first == [5] {
+            server = Some(Self::shake_hands(&mut stream, needs_login)?);
+        }
+        let expected = if needs_login { LOGIN } else { "" };
+        let request = loop {
+            let request = Request::read(&stream)?;
+            if server.is_none() && request.header("proxy-authorization") != expected {
+                let refused = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+                               Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
+                stream.write_all(refused.as_bytes()).ok()?;
+            } else if request.method == "CONNECT" {
+                server = Some(request.path);
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").ok()?;
+            } else {
+                break request;
+            }
+        };
+        let url = match server {
+            Some(server) => {
+                let server = server.strip_suffix(":80").unwrap_or(&server);
+                format!("http://{server}{}", request.path)
+            }
+            None => request.path,
+        };
+        if url.contains(".invalid") {
+            let nobody = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+            return stream.write_all(nobody.as_bytes()).ok();
+        }
+        let (kind, body) = if url.ends_with(".svg") {
+            let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'></svg>";
+            ("image/svg+xml", svg)
+        } else if url.ends_with(".css") {
+            ("text/css", "body { background: #0a0 }")
+        } else {
+            let html = "<html><body><p>Through</p>\
+                        <img src=\"http://other.example/a.svg\"/></body></html>";
+            ("text/html", html)
+        };
+        asked.lock().expect("the URLs").push(url);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).ok()
+    }
+
+    /// How a connection to a proxy of SOCKS 5 begins (RFC 1928, RFC 1929).  Gives the
+    /// server that it is for.
+    fn shake_hands(stream: &mut std::net::TcpStream, needs_login: bool) -> Option<String> {
+        /// A text after its length, which comes after some other bytes.
+        fn read(stream: &mut std::net::TcpStream, before: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+            let mut start = vec![0; before + 1];
+            stream.read_exact(&mut start).ok()?;
+            let mut text = vec![0; start.pop()?.into()];
+            stream.read_exact(&mut text).ok()?;
+            Some((start, text))
+        }
+        let (_, methods) = read(stream, 1)?;
+        let method = if needs_login { 2 } else { 0 };
+        if !methods.contains(&method) {
+            stream.write_all(&[5, 255]).ok()?;
+            return None;
+        }
+        stream.write_all(&[5, method]).ok()?;
+        if needs_login {
+            let (_, username) = read(stream, 1)?;
+            let (_, password) = read(stream, 0)?;
+            let is_right = (&username[..], &password[..]) == (b"me", b"secret");
+            stream.write_all(&[1, u8::from(!is_right)]).ok()?;
+            if !is_right {
+                return None;
+            }
+        }
+        let (start, name) = read(stream, 4)?;
+        let mut port = [0; 2];
+        stream.read_exact(&mut port).ok()?;
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).ok()?;
+        // Otherwise it is an address: nobody else should look up the name.
+        (start == [5, 1, 0, 3]).then_some(())?;
+        let name = String::from_utf8(name).ok()?;
+        Some(format!("{name}:{}", u16::from_be_bytes(port)))
+    }
+
+    /// The pages, pictures and style sheets that it was asked for since the last call,
+    /// each once, in the order of their URLs.  Browsers ask for more.
+    fn take(&self) -> Vec<String> {
+        let mut urls = std::mem::take(&mut *self.asked.lock().expect("the URLs"));
+        urls.retain(|url| url.contains(".example") && !url.ends_with(".ico"));
+        urls.sort();
+        urls.dedup();
+        urls
+    }
+}
+
+const THE_PAGE: &str = "http://page.example/";
+const ITS_PICTURE: &str = "http://other.example/a.svg";
+
+#[test]
+fn pages_come_through_the_proxy() {
+    let proxy = TestProxy::new(false);
+    for backend in backends() {
+        for scheme in ["", "http://", "socks5://"] {
+            let pages = Pages::new();
+            let address = format!("{scheme}{}", proxy.address);
+            let args = ["--backend", &backend, "--proxy", &address, THE_PAGE];
+            let doc = pdf(&args, &[&pages.output("out.pdf")]);
+            assert_eq!(text(&doc, 1), "Through", "{backend}: {scheme}");
+            assert_eq!(proxy.take(), [ITS_PICTURE, THE_PAGE], "{backend}: {scheme}");
+
+            png(&args, &[&pages.output("out.png")]);
+            assert_eq!(proxy.take(), [ITS_PICTURE, THE_PAGE], "{backend}: {scheme}");
+        }
+    }
+}
+
+#[test]
+fn printpdf_asks_the_proxy() {
+    let (open, closed) = (TestProxy::new(false), TestProxy::new(true));
+    for (proxy, login) in [(&open, ""), (&closed, "me:secret@")] {
+        for scheme in ["http://", "socks5://"] {
+            let pages = Pages::new();
+            let address = format!("{scheme}{login}{}", proxy.address);
+            let args = ["--backend", "printpdf", "--proxy", &address, THE_PAGE];
+            let doc = pdf(&args, &[&pages.output("out.pdf")]);
+            assert_eq!(text(&doc, 1), "Through", "{scheme}{login}");
+            assert!(proxy.take().contains(&THE_PAGE.to_owned()), "{scheme}");
+        }
+    }
+}
+
+#[test]
+fn headers_and_style_sheets_come_through_the_proxy() {
+    let proxy = TestProxy::new(false);
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Text</p>");
+    let header = pages.add("header.html", "<img src='http://header.example/a.svg'>");
+    let header = header.to_str().expect("a path");
+    let style = "http://style.example/a.css";
+    for backend in backends() {
+        let args = ["--backend", &backend, "--proxy", &proxy.address];
+        let options = ["--header-html", header, "--user-style-sheet", style];
+        let doc = pdf(
+            &[&args[..], &options].concat(),
+            &[&page, &pages.output("out.pdf")],
+        );
+        green_box(&doc, 1);
+        let expected = ["http://header.example/a.svg", style];
+        assert_eq!(proxy.take(), expected, "{backend}");
+    }
+}
+
+#[test]
+fn a_proxy_gets_its_password() {
+    let proxy = TestProxy::new(true);
+    let pages = Pages::new();
+    // Chromium itself gives no password for a picture that is not from the page's server.
+    let local = pages.add("page.html", "<p>Text</p><img src='http://a.example/a.svg'>");
+    let local = local.to_str().expect("a path");
+    for backend in backends() {
+        let has_socks_login = backend == "webkit";
+        for (page, expected) in [
+            (THE_PAGE, &[ITS_PICTURE, THE_PAGE][..]),
+            (local, &["http://a.example/a.svg"]),
+        ] {
+            let convert = |address: &str| {
+                let args = ["--backend", &backend, "--proxy", address, page];
+                let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+                let output = run(binary, &args, &[&pages.output("out.pdf")]);
+                let messages = String::from_utf8_lossy(&output.stderr).into_owned();
+                (output.status.success(), messages)
+            };
+
+            let (is_done, messages) = convert(&format!("me:secret@{}", proxy.address));
+            assert!(is_done, "{backend}: {page}: {messages}");
+            assert_eq!(proxy.take(), expected, "{backend}: {page}");
+
+            let (is_done, messages) = convert(&format!("me:wrong@{}", proxy.address));
+            assert!(!is_done, "{backend}: {page}");
+            let message = format!("the proxy {} refused the username", proxy.address);
+            assert!(messages.contains(&message), "{backend}: {messages}");
+
+            let address = format!("socks5://me:secret@{}", proxy.address);
+            let (is_done, messages) = convert(&address);
+            assert_eq!(is_done, has_socks_login, "{backend}: {page}: {messages}");
+            if is_done {
+                assert_eq!(proxy.take(), expected, "{backend}: {page}");
+            } else {
+                assert!(messages.contains("SOCKS"), "{backend}: {messages}");
+            }
+        }
+
+        let args = ["--backend", &backend, "--proxy", &proxy.address, THE_PAGE];
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let output = run(binary, &args, &[&pages.output("out.pdf")]);
+        assert!(!output.status.success(), "{backend}");
+        let messages = String::from_utf8_lossy(&output.stderr).into_owned();
+        let message = format!("the proxy {} wants a username", proxy.address);
+        assert!(messages.contains(&message), "{backend}: {messages}");
+        assert!(proxy.take().is_empty(), "{backend}");
+    }
+}
+
+#[test]
+fn hosts_can_be_asked_without_the_proxy() {
+    let proxy = TestProxy::new(false);
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let args = ["--backend", &backend, "--proxy", &proxy.address];
+        let bypass = ["--bypass-proxy-for", "127.0.0.1"];
+        let page = asked.url("/page");
+        pdf(
+            &[&args[..], &bypass, &[&page]].concat(),
+            &[&pages.output("out.pdf")],
+        );
+        let paths = asked.values("host").into_iter().map(|(path, _)| path);
+        assert!(paths.into_iter().any(|path| path == "/page"), "{backend}");
+
+        // A pattern is no name.  For `webkit`, a name stands for those below it too.
+        let mut bypass = vec!["Other.example", "*.example"];
+        if backend != "webkit" {
+            bypass.push("example");
+        }
+        let bypass = bypass.iter().map(|host| ["--bypass-proxy-for", host]);
+        let bypass: Vec<&str> = bypass.flatten().collect();
+        let output = succeed(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &[&args[..], &bypass, &[THE_PAGE]].concat(),
+            &[&pages.output("out.pdf")],
+        );
+        let warnings = warnings(&output);
+        if backend == "qt" {
+            assert_eq!(reported(&output), ["--bypass-proxy-for"]);
+            assert_eq!(proxy.take(), [ITS_PICTURE, THE_PAGE], "{backend}");
+        } else {
+            assert_eq!(proxy.take(), [THE_PAGE], "{backend}");
+            assert_eq!(warnings.len(), 1, "{backend}: {warnings:?}");
+        }
+        assert!(
+            warnings.iter().any(|text| text.contains("*.example")),
+            "{backend}: {warnings:?}"
+        );
+    }
+}
 
 #[test]
 fn a_page_is_printed_when_all_of_its_frames_have_loaded() {

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::appearance::Appearance;
 use crate::file_access::FileGuard;
+use crate::proxy::{ProxyServer, LOGIN_URL};
 use crate::renderer::{AfterLoad, RenderError, PAGE_SIZE_SCRIPT};
 use crate::requests::Requests;
 
@@ -30,6 +31,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a proxy may take to say that there is no such server.
+const PROXY_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long Chrome may take to end when asked to.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to look at `window.status`, as in the original.
@@ -68,8 +71,9 @@ pub(crate) struct ChromePage<'a> {
     /// answers to Chrome about it.
     page_request: Value,
     page_answers: Vec<u64>,
-    /// The requests that the password was sent with, each with its session.
-    logins: Vec<(Value, Value)>,
+    /// The requests that a password was sent with, each with its session and with whether
+    /// it was that of the proxy.
+    logins: Vec<(Value, Value, bool)>,
     /// The scripts that failed, for the user.
     script_errors: Vec<String>,
     /// Chrome's profile and its messages.  Removed after Chrome has ended.
@@ -132,6 +136,9 @@ impl<'a> ChromePage<'a> {
         ];
         if no_sandbox {
             args.push("--no-sandbox".into());
+        }
+        if let Some(proxy) = &requests.proxy {
+            args.extend(proxy_arguments(proxy)?);
         }
         if let Some(settings) = blink_settings(appearance) {
             write_preferences(&directory.path().join("Default"), appearance)?;
@@ -216,6 +223,9 @@ impl<'a> ChromePage<'a> {
         if !self.sends_cookies_itself() {
             self.add_cookies(url)?;
         }
+        if self.requests.logs_in_to_proxy_first() {
+            self.log_in_to_proxy()?;
+        }
         let result =
             self.call_with_timeout("Page.navigate", json!({ "url": url }), LOAD_TIMEOUT)?;
         if let Some(error) = result["errorText"].as_str() {
@@ -247,6 +257,29 @@ impl<'a> ChromePage<'a> {
         }
         self.pause(then.js_delay)?;
         self.add_style_sheet()
+    }
+
+    /// Make Chrome know that the proxy takes the password, in a page of its own.
+    fn log_in_to_proxy(&mut self) -> Result<(), RenderError> {
+        let target = json!({ "url": "about:blank" });
+        let mut target = self.ask_in(Value::Null, "Target.createTarget", target, STEP_TIMEOUT)?;
+        let target = target["result"]["targetId"].take();
+        let attach = json!({ "targetId": target, "flatten": true });
+        let answer = self.ask_in(Value::Null, "Target.attachToTarget", attach, STEP_TIMEOUT)?;
+        let session = answer["result"]["sessionId"].clone();
+        // The event for it has come before the answer, and with it all that
+        // `Self::login_to` needs: see `Self::next_message`.
+        let id = self.send_to(session, "Page.navigate", json!({ "url": LOGIN_URL }))?;
+        // Whatever else the proxy says, it has taken the password.
+        let deadline = Instant::now() + PROXY_LOGIN_TIMEOUT;
+        while let Some(message) = self.next_message(deadline)? {
+            if message["id"] == id {
+                break;
+            }
+        }
+        let close = json!({ "targetId": target });
+        self.ask_in(Value::Null, "Target.closeTarget", close, STEP_TIMEOUT)?;
+        Ok(())
     }
 
     /// Chrome does not send cookies of a server to it when a local page asks.
@@ -582,6 +615,9 @@ impl<'a> ChromePage<'a> {
 
         let requests = self.requests;
         let mut answer = json!({ "requestId": id });
+        if url == LOGIN_URL {
+            return ("Fetch.continueRequest", answer);
+        }
         let mut headers = Vec::new();
         let is_first =
             self.page_request.is_null() && is_document && paused["frameId"] == self.main_frame;
@@ -627,16 +663,31 @@ impl<'a> ChromePage<'a> {
 
     /// The answer to a server that wants a password.
     fn login_to(&mut self, parameters: &Value, session: &Value) -> Result<Value, RenderError> {
-        let challenge = &parameters["authChallenge"];
+        let from_proxy = parameters["authChallenge"]["source"] == "Proxy";
+        let proxy = self.requests.proxy.as_ref().filter(|_| from_proxy);
         let url = parameters["request"]["url"].as_str().unwrap_or_default();
-        let login = self.requests.login.as_ref();
-        let login = login.filter(|_| challenge["source"] != "Proxy" && self.requests.trusts(url));
+        let login_failed = |is_refused| match proxy {
+            Some(proxy) => proxy.login_failed(is_refused),
+            None => Requests::login_failed(url, is_refused),
+        };
+        let login = match proxy {
+            Some(proxy) => proxy.login.as_ref(),
+            None => {
+                let login = self.requests.login.as_ref();
+                login.filter(|_| !from_proxy && self.requests.trusts(url))
+            }
+        };
         let Some((username, password)) = login else {
+            if proxy.is_some() {
+                // Nothing would load.
+                return Err(failed(login_failed(false)));
+            }
             return Ok(json!({ "response": "Default" }));
         };
-        let id = (session.clone(), parameters["requestId"].clone());
+        // A server behind a proxy can want one too.
+        let id = (session.clone(), parameters["requestId"].clone(), from_proxy);
         if self.logins.contains(&id) {
-            return Err(failed(Requests::login_failed(url, true)));
+            return Err(failed(login_failed(true)));
         }
         self.logins.push(id);
         Ok(json!({
@@ -657,7 +708,8 @@ impl<'a> ChromePage<'a> {
         if self.files.is_needed() {
             patterns.push(json!({ "urlPattern": "file:*" }));
         }
-        let has_login = requests.login.is_some();
+        // A proxy can want a password too, or refuse it.
+        let has_login = requests.login.is_some() || requests.proxy.is_some();
         let has_headers = !requests.headers.is_empty();
         if has_login || (has_headers && requests.repeat_headers) || self.sends_cookies_itself() {
             patterns.push(json!({ "urlPattern": "http*" }));
@@ -726,6 +778,22 @@ fn write_preferences(folder: &Path, appearance: &Appearance) -> std::io::Result<
     }
     std::fs::create_dir(folder)?;
     std::fs::write(folder.join("Preferences"), preferences.to_string())
+}
+
+/// How to tell Chrome which proxy to use.
+fn proxy_arguments(proxy: &ProxyServer) -> Result<[String; 2], RenderError> {
+    if proxy.is_socks && proxy.login.is_some() {
+        return Err(failed(
+            "chrome cannot give a SOCKS proxy a username and a password; webkit can",
+        ));
+    }
+    // Otherwise it asks this machine without the proxy, which the original does not.
+    let bypass = ["<-loopback>".to_owned()];
+    let bypass = [&bypass[..], &proxy.bypassed_hosts()].concat();
+    Ok([
+        format!("--proxy-server={}", proxy.url()),
+        format!("--proxy-bypass-list={}", bypass.join(";")),
+    ])
 }
 
 /// The same settings as an argument, if there are any.  The small Chrome that is called

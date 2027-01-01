@@ -15,10 +15,13 @@
 #include <QColor>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QHostAddress>
 #include <QImage>
 #include <QMarginsF>
 #include <QNetworkAccessManager>
 #include <QNetworkCookie>
+#include <QNetworkProxy>
+#include <QNetworkProxyFactory>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPageLayout>
@@ -296,6 +299,9 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
             }
             return;
         }
+        if (info.requestUrl() == QUrl(to_qstring(requests_.proxy.login_url))) {
+            return;
+        }
         const bool is_trusted = trusts(trusted_, info.requestUrl());
         const bool is_page =
             !has_loaded_ && info.resourceType() ==
@@ -342,6 +348,60 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
     bool stopped_page_ = false;
 };
 
+/// Whether Chromium asks for this URL without the proxy, because it is on this
+/// machine.
+bool is_local_server(const QUrl &url) {
+    const QString host = url.host();
+    return host == QLatin1String("localhost") ||
+           host.endsWith(QLatin1String(".localhost")) ||
+           QHostAddress(host).isLoopback();
+}
+
+QNetworkProxy to_qt(const QtProxy &proxy) {
+    return QNetworkProxy(proxy.is_socks ? QNetworkProxy::Socks5Proxy
+                                        : QNetworkProxy::HttpProxy,
+                         to_qstring(proxy.host), proxy.port);
+}
+
+/// Loads everything through the proxy for as long as it lives.  Qt has one proxy for
+/// the whole program, which a host program may have set.
+class ProxyInUse {
+  public:
+    explicit ProxyInUse(const QtRequests &requests)
+        : is_set_(requests.has_proxy), before_(QNetworkProxy::applicationProxy()),
+          used_system_(QNetworkProxyFactory::usesSystemConfiguration()) {
+        if (!is_set_) {
+            return;
+        }
+        const QtProxy &proxy = requests.proxy;
+        if (proxy.is_socks && proxy.has_login) {
+            throw std::runtime_error("qt cannot give a SOCKS proxy a username and "
+                                     "a password; webkit can");
+        }
+        // Not the username and the password: Qt would try them again and again when
+        // the proxy refuses them.  See `Login::answer_proxy`.
+        QNetworkProxy::setApplicationProxy(to_qt(proxy));
+    }
+
+    ~ProxyInUse() {
+        if (!is_set_) {
+            return;
+        }
+        QNetworkProxy::setApplicationProxy(before_);
+        if (used_system_) {
+            QNetworkProxyFactory::setUseSystemConfiguration(true);
+        }
+    }
+
+    ProxyInUse(const ProxyInUse &) = delete;
+    ProxyInUse &operator=(const ProxyInUse &) = delete;
+
+  private:
+    bool is_set_;
+    QNetworkProxy before_;
+    bool used_system_;
+};
+
 /// Gives the password to servers that ask for it.
 class Login {
   public:
@@ -366,6 +426,24 @@ class Login {
         *authenticator = QAuthenticator();
     }
 
+    /// The same for the proxy.
+    void answer_proxy(const QUrl &url, QAuthenticator *authenticator) {
+        const QtProxy &proxy = requests_.proxy;
+        if (requests_.has_proxy && proxy.has_login &&
+            !asked_by_proxy_.contains(url)) {
+            asked_by_proxy_.append(url);
+            authenticator->setUser(to_qstring(proxy.username));
+            authenticator->setPassword(to_qstring(proxy.password));
+            return;
+        }
+        if (requests_.has_proxy) {
+            // Nothing would load.
+            error_ = std::string(proxy.has_login ? proxy.refused_password
+                                                 : proxy.wants_password);
+        }
+        *authenticator = QAuthenticator();
+    }
+
     /// Throws when a server wants another one.
     void check() const {
         if (!error_.empty()) {
@@ -377,6 +455,7 @@ class Login {
     const Requests &trusted_;
     const QtRequests &requests_;
     QList<QUrl> asked_;
+    QList<QUrl> asked_by_proxy_;
     std::string error_;
 };
 
@@ -393,6 +472,11 @@ class Page : public QWebEnginePage {
                     login_.answer(url, url == interceptor_.page_url(),
                                   authenticator);
                 });
+        connect(this, &QWebEnginePage::proxyAuthenticationRequired, this,
+                [this](const QUrl &url, QAuthenticator *authenticator,
+                       const QString &) {
+                    login_.answer_proxy(url, authenticator);
+                });
         connect(this, &QWebEnginePage::renderProcessTerminated, this,
                 [this] { crashed_ = true; });
     }
@@ -406,6 +490,9 @@ class Page : public QWebEnginePage {
                 ok = result;
             });
         add_cookies(request);
+        if (!request.requests.proxy.login_url.empty()) {
+            log_in_to_proxy(to_qstring(request.requests.proxy.login_url));
+        }
         load(http_request(request));
         // Nobody sees it, but Chromium slows down the timers of hidden pages.
         // It has to be told after there is something to show.
@@ -505,6 +592,25 @@ class Page : public QWebEnginePage {
     }
 
   private:
+    /// Make Chromium know that the proxy takes the password.
+    void log_in_to_proxy(const QString &url) {
+        QWebEnginePage page(profile());
+        connect(&page, &QWebEnginePage::proxyAuthenticationRequired, this,
+                [this](const QUrl &asked, QAuthenticator *authenticator,
+                       const QString &) {
+                    login_.answer_proxy(asked, authenticator);
+                });
+        bool loaded = false;
+        connect(&page, &QWebEnginePage::loadFinished, this,
+                [&](bool) { loaded = true; });
+        page.load(QUrl(url));
+        QElapsedTimer timer;
+        timer.start();
+        // Whatever else the proxy says, it has taken the password.
+        wait_until([&] { return loaded || timer.elapsed() > 10000; });
+        login_.check();
+    }
+
     /// Give the page the cookies of the user, which its scripts see too.
     void add_cookies(const QtPageRequest &request) {
         const QtRequests &requests = request.requests;
@@ -689,6 +795,16 @@ QString load_style_sheet(Page &page, QNetworkAccessManager &network,
     if (!own.cookie_header.empty() && trusts(trusted, url)) {
         request.setRawHeader("Cookie", to_bytes(own.cookie_header));
     }
+    if (own.has_proxy) {
+        // As the page did.
+        QNetworkProxy proxy(QNetworkProxy::NoProxy);
+        if (!is_local_server(url)) {
+            proxy = to_qt(own.proxy);
+            proxy.setUser(to_qstring(own.proxy.username));
+            proxy.setPassword(to_qstring(own.proxy.password));
+        }
+        network.setProxy(proxy);
+    }
     const std::unique_ptr<QNetworkReply> reply(network.get(request));
     page.wait_until([&] { return reply->isFinished(); });
     // As strict as browsers are with what comes from elsewhere.
@@ -744,6 +860,7 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
                               const Requests &requests) {
     return render_on_qt_thread(request.sandbox, [&] {
         // These outlive what uses them.
+        const ProxyInUse proxy(request.requests);
         Interceptor interceptor(files, requests, request.requests);
         Login login(requests, request.requests);
         QWebEngineProfile profile;      // off the record
@@ -789,6 +906,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
     printed.is_wide = false;
     printed.pdf = render_on_qt_thread(request.sandbox, [&] {
         // These outlive what uses them.
+        const ProxyInUse proxy(request.requests);
         Interceptor interceptor(files, requests, request.requests);
         Login login(requests, request.requests);
         QWebEngineProfile profile;      // off the record

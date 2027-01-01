@@ -12,6 +12,7 @@
 
 #import <WebKit/WebKit.h>
 #import <AppKit/AppKit.h>
+#import <Network/Network.h>
 #include <stdlib.h>
 #include <string.h>
 #include "webkit_render.h"
@@ -116,6 +117,24 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
         [method isEqualToString:NSURLAuthenticationMethodHTTPBasic] ||
         [method isEqualToString:NSURLAuthenticationMethodHTTPDigest] ||
         [method isEqualToString:NSURLAuthenticationMethodNTLM];
+    const WkProxy *proxy = &self.requests->proxy;
+    if (wantsPassword && space.isProxy && proxy->url) {
+        if (proxy->username && challenge.previousFailureCount == 0) {
+            answer(NSURLSessionAuthChallengeUseCredential,
+                   [NSURLCredential
+                       credentialWithUser:@(proxy->username)
+                                 password:@(proxy->password)
+                              persistence:NSURLCredentialPersistenceForSession]);
+            return;
+        }
+        /* Nothing would load. */
+        self.loginError = @(proxy->username ? proxy->refused_password
+                                            : proxy->wants_password);
+        self.loadFailed = YES;
+        self.loadDone = YES;
+        answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+        return;
+    }
     if (!wantsPassword || space.isProxy) {
         answer(NSURLSessionAuthChallengePerformDefaultHandling, nil);
         return;
@@ -248,6 +267,32 @@ static int apply_appearance(WKWebViewConfiguration *config,
               inContentWorld:[WKContentWorld worldWithName:@"wkhtmltopdf"]]];
     }
     return rc;
+}
+
+/* Load everything through the proxy. */
+static int set_proxy(WKWebsiteDataStore *store, const WkProxy *proxy) {
+    if (!proxy->url) return WK_OK;
+    if (@available(macOS 14.0, *)) {
+        char port[16];
+        snprintf(port, sizeof(port), "%d", proxy->port);
+        nw_endpoint_t endpoint = nw_endpoint_create_host(proxy->host, port);
+        nw_proxy_config_t config =
+            proxy->is_socks ? nw_proxy_config_create_socksv5(endpoint)
+                            : nw_proxy_config_create_http_connect(endpoint, NULL);
+        if (proxy->is_socks && proxy->username) {
+            /* Nobody asks for it later.  One of HTTP does: see the delegate. */
+            nw_proxy_config_set_username_and_password(config, proxy->username,
+                                                      proxy->password);
+        }
+        for (const char *const *host = proxy->bypass; *host; host++) {
+            nw_proxy_config_add_excluded_domain(config, *host);
+        }
+        store.proxyConfigurations = @[ config ];
+        return WK_OK;
+    }
+    snprintf(wk_err_buf, sizeof(wk_err_buf),
+             "webkit needs macOS 14 or newer for --proxy; chrome does not");
+    return WK_ERR_RENDER;
 }
 
 static WKWebViewConfiguration *new_configuration(int enable_javascript) {
@@ -422,7 +467,8 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     }
 
     delegate.requests = requests;
-    int rc = add_cookies(webView, requests);
+    int rc = set_proxy(webView.configuration.websiteDataStore, &requests->proxy);
+    if (rc == WK_OK) rc = add_cookies(webView, requests);
     if (rc != WK_OK) return rc;
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:nsUrl];
     for (const char *const *header = requests->headers; *header; header += 2) {

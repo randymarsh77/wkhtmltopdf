@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use wkhtmltopdf_settings::{LoadPage, ProxyType};
+use wkhtmltopdf_settings::LoadPage;
+
+use crate::proxy::ProxyServer;
 
 /// Make requests through the proxy of a page, and as strict about certificates.
 pub fn agent(load: &LoadPage) -> Result<ureq::Agent, String> {
@@ -18,10 +20,27 @@ pub fn agent(load: &LoadPage) -> Result<ureq::Agent, String> {
 
     let mut builder = ureq::Agent::config_builder().tls_config(tls_config);
 
-    if load.proxy.proxy_type != ProxyType::None {
-        let proxy_url = load.proxy.to_string();
-        let proxy = ureq::Proxy::new(&proxy_url)
-            .map_err(|e| format!("invalid proxy URL '{proxy_url}': {e}"))?;
+    if let Some(server) = ProxyServer::from_settings(load) {
+        let protocol = if server.is_socks {
+            // The one of the two that leaves it to the proxy to look up names.
+            ureq::ProxyProtocol::Socks5h
+        } else {
+            ureq::ProxyProtocol::Http
+        };
+        let host = if server.host.contains(':') {
+            format!("[{}]", server.host)
+        } else {
+            server.host.clone()
+        };
+        let mut proxy = ureq::Proxy::builder(protocol).host(&host).port(server.port);
+        if let Some((username, password)) = &server.login {
+            proxy = proxy.username(username).password(password);
+        }
+        for host in server.bypassed_hosts() {
+            proxy = proxy.no_proxy(&host);
+        }
+        let proxy = proxy.build();
+        let proxy = proxy.map_err(|e| format!("no proxy at {}: {e}", server.url()))?;
         builder = builder.proxy(Some(proxy));
     }
 

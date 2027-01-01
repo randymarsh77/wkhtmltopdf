@@ -96,6 +96,7 @@ pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
 pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
         RenderBackend::Chrome => &[
+            "--bypass-proxy-for",
             "--cookie",
             "--custom-header",
             "--custom-header-propagation",
@@ -106,6 +107,8 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--no-images",
             "--post",
             "--post-file",
+            "--proxy",
+            "--proxy-hostname-lookup",
             "--run-script",
             "--user-style-sheet",
             "--username, --password",
@@ -113,6 +116,7 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
         ],
         // It sends the headers with the page only.
         RenderBackend::Webkit => &[
+            "--bypass-proxy-for",
             "--cookie",
             "--custom-header",
             "--encoding",
@@ -122,6 +126,8 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--no-images",
             "--post",
             "--post-file",
+            "--proxy",
+            "--proxy-hostname-lookup",
             "--run-script",
             "--user-style-sheet",
             "--username, --password",
@@ -141,6 +147,8 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--no-images",
             "--post",
             "--post-file",
+            "--proxy",
+            "--proxy-hostname-lookup",
             "--run-script",
             "--user-style-sheet",
             "--username, --password",
@@ -148,11 +156,13 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
         ],
         // It loads the page itself.
         RenderBackend::Printpdf => &[
+            "--bypass-proxy-for",
             "--cookie",
             "--custom-header",
             "--no-ssl-verify-host",
             "--no-ssl-verify-peer",
             "--proxy",
+            "--proxy-hostname-lookup",
             "--username, --password",
         ],
     }
@@ -215,6 +225,8 @@ mod tests {
                 proxy_type: ProxyType::Http,
                 ..Default::default()
             },
+            bypass_proxy_for_hosts: vec!["a".into()],
+            proxy_hostname_lookup: true,
             run_script: vec!["1".into()],
             ssl_verify_peer: false,
             ssl_verify_host: false,

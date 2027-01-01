@@ -89,6 +89,33 @@ The last one is an error, and the others are a warning.
 A page is posted to once.  When a later input links to a name in it that its HTML does
 not show, that link is missing, with a warning.
 
+### Proxies
+
+`--proxy` loads a page, what it loads, its HTML headers and footers and the style sheet
+of `--user-style-sheet` through a proxy of HTTP or SOCKS 5, and `--bypass-proxy-for`
+names hosts to ask without it.  A proxy that refuses the password is an error, and so is
+one that wants a password when none is given.
+
+The proxy looks up the names of hosts itself, with and without
+`--proxy-hostname-lookup`.  The original looks up those of `https` pages itself when that
+is not given.
+
+| What is not as in the original | Where |
+|---|---|
+| A proxy of SOCKS with a username and a password is an error | `chrome`, `qt` |
+| `--bypass-proxy-for` has no effect, with a warning | `qt` |
+| `--bypass-proxy-for example.com` is for `www.example.com` too | `webkit` |
+| What is on `localhost` never comes through the proxy | `webkit` on macOS, `qt` |
+| Pages of `http` need a proxy that allows `CONNECT` to their port, which many allow for `https` only | `webkit` on macOS |
+| `--proxy` needs macOS 14 | `webkit` on macOS |
+| A local page is printed without its pictures, and without a word, when the proxy wants a password and none is given | `chrome`, `qt` |
+
+`chrome` and `qt` ask a proxy with a password for `http://wkhtmltopdf.invalid/` before
+they load a page that does not come through it itself, such as a local one.  No such
+server can exist.  It makes the engine log in, which it does not do for pictures.
+
+Without `--proxy` the engines use the one of the system, if it has one.
+
 ### Scripts
 
 Once a page has loaded, the browser engines do the following in this order, as the

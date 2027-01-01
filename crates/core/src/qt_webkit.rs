@@ -7,6 +7,7 @@
 //! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
 use crate::file_access::FileGuard;
+use crate::proxy::{ProxyServer, LOGIN_URL};
 use crate::requests::{Host, Requests};
 
 #[cxx::bridge(namespace = "wkhtmltopdf")]
@@ -50,6 +51,25 @@ mod ffi {
         is_post: bool,
         post_headers: Vec<QtPair>,
         body: Vec<u8>,
+        has_proxy: bool,
+        proxy: QtProxy,
+    }
+
+    /// What everything comes through: see `proxy.rs`.
+    #[derive(Default)]
+    struct QtProxy {
+        is_socks: bool,
+        host: String,
+        port: u16,
+        has_login: bool,
+        username: String,
+        password: String,
+        /// What to tell the user when it wants a password, and when it refuses the one
+        /// it got.
+        wants_password: String,
+        refused_password: String,
+        /// What to ask it for before the page loads, to log in to it, or empty.
+        login_url: String,
     }
 
     /// What to load, and how.
@@ -145,7 +165,7 @@ mod ffi {
 }
 
 pub use ffi::{
-    render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions,
+    render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions, QtProxy,
     QtRequests,
 };
 
@@ -174,6 +194,35 @@ impl QtRequests {
                 .as_ref()
                 .map_or(Vec::new(), |(headers, _)| pairs(headers)),
             body: post.map_or(Vec::new(), |(_, body)| body),
+            has_proxy: requests.proxy.is_some(),
+            proxy: QtProxy {
+                login_url: if requests.logs_in_to_proxy_first() {
+                    LOGIN_URL.into()
+                } else {
+                    String::new()
+                },
+                ..requests
+                    .proxy
+                    .as_ref()
+                    .map_or(QtProxy::default(), QtProxy::new)
+            },
+        }
+    }
+}
+
+impl QtProxy {
+    fn new(proxy: &ProxyServer) -> Self {
+        let (username, password) = proxy.login.clone().unwrap_or_default();
+        Self {
+            is_socks: proxy.is_socks,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            has_login: proxy.login.is_some(),
+            username,
+            password,
+            wants_password: proxy.login_failed(false),
+            refused_password: proxy.login_failed(true),
+            ..Self::default()
         }
     }
 }

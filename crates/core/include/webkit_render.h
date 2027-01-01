@@ -64,6 +64,28 @@ typedef struct {
     int    js_delay_ms;
 } WkScripts;
 
+/* ── Proxy ───────────────────────────────────────────────────────────────── */
+
+/* What a page and what it loads come through: see proxy.rs. */
+typedef struct {
+    /* NULL if there is none.  Otherwise the URL, without the username and the
+     * password, and the same in parts.  Here an address of IPv6 has no
+     * brackets. */
+    const char *url;
+    const char *host;
+    int         port;
+    int         is_socks;
+    /* NULL if there is no password. */
+    const char *username;
+    const char *password;
+    /* The hosts to ask without it.  The list ends with NULL. */
+    const char *const *bypass;
+    /* What to tell the user when it wants a password, and when it refuses the one
+     * it got. */
+    const char *wants_password;
+    const char *refused_password;
+} WkProxy;
+
 /* ── Requests ────────────────────────────────────────────────────────────── */
 
 /* What goes along with the requests of a page: see requests.rs.  All lists end
@@ -85,6 +107,7 @@ typedef struct {
     const unsigned char *body;
     size_t body_len;
     const char *form_script;
+    WkProxy proxy;
 } WkRequests;
 
 /* What a server did, after its name.  The same as in requests.rs. */
