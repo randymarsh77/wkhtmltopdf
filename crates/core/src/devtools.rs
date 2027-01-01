@@ -23,6 +23,8 @@ use crate::renderer::{RenderError, PAGE_SIZE_SCRIPT};
 /// How long Chrome may take for a step that does not load, print or
 /// take a picture.
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same while it starts for the first time, which takes a second or two.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -41,6 +43,7 @@ pub(crate) struct ChromePage {
     /// From Chrome, read by a thread because a pipe has no timeouts.
     messages: Receiver<Value>,
     last_id: u64,
+    step_timeout: Duration,
     session: Option<String>,
     main_frame: Value,
     /// The main frame's document that is not there any more, or not yet.
@@ -55,10 +58,29 @@ pub(crate) struct ChromePage {
 
 impl ChromePage {
     /// Start Chrome and open an empty page.
+    ///
+    /// Now and then, on a busy machine, a Chrome ends while it starts or never
+    /// answers.  Nobody has seen anything of the page yet, so try another one.
     pub(crate) fn open(
         chrome: &Path,
         no_sandbox: bool,
+        files: impl Fn() -> FileGuard,
+    ) -> Result<Self, RenderError> {
+        let mut page = match Self::start(chrome, no_sandbox, files(), START_TIMEOUT) {
+            Err(RenderError::RenderFailed(_)) => {
+                Self::start(chrome, no_sandbox, files(), STEP_TIMEOUT)?
+            }
+            started => started?,
+        };
+        page.step_timeout = STEP_TIMEOUT;
+        Ok(page)
+    }
+
+    fn start(
+        chrome: &Path,
+        no_sandbox: bool,
         files: FileGuard,
+        step_timeout: Duration,
     ) -> Result<Self, RenderError> {
         let directory = tempfile::tempdir()?;
         let mut args = vec![
@@ -102,6 +124,7 @@ impl ChromePage {
             requests: Some(requests),
             messages,
             last_id: 0,
+            step_timeout,
             session: None,
             main_frame: Value::Null,
             blank_document: Value::Null,
@@ -251,7 +274,7 @@ impl ChromePage {
     }
 
     fn call(&mut self, method: &str, parameters: Value) -> Result<Value, RenderError> {
-        self.call_with_timeout(method, parameters, STEP_TIMEOUT)
+        self.call_with_timeout(method, parameters, self.step_timeout)
     }
 
     /// Send a command and wait for its result.

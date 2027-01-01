@@ -2299,6 +2299,48 @@ fn a_page_is_printed_when_all_of_its_frames_have_loaded() {
     }
 }
 
+/// Chrome now and then does not answer when it starts, or ends.
+#[test]
+#[cfg(unix)]
+fn another_chrome_is_started_if_the_first_one_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !backends().iter().any(|backend| backend == "chrome") {
+        return;
+    }
+    let chrome = std::env::var("CHROME_PATH").unwrap_or_else(|_| {
+        let installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let is_there = Path::new(installed).exists();
+        if is_there { installed } else { "google-chrome" }.into()
+    });
+    for failure in ["exit 1", "exec sleep 600"] {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello");
+        let script = pages.output("chrome");
+        let lines = format!(
+            "#!/bin/sh\necho >> \"$0.starts\"\n\
+             if [ $(wc -l < \"$0.starts\") = 1 ]; then {failure}; fi\n\
+             exec '{chrome}' \"$@\"\n"
+        );
+        std::fs::write(&script, lines).expect("write a script");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&script, executable).expect("make it executable");
+        let out = pages.output("out.pdf");
+        let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+            .args(["--backend", "chrome"])
+            .args([&page, &out])
+            .env("CHROME_PATH", &script)
+            .output()
+            .expect("run wkhtmltopdf");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{failure}: {error}");
+        let doc = Document::load(&out).expect("a PDF");
+        assert_eq!(text(&doc, 1), "Hello", "{failure}");
+        let starts = std::fs::read(pages.output("chrome.starts")).expect("the starts");
+        assert_eq!(starts.len(), 2, "{failure}");
+    }
+}
+
 /// Xvfb refuses clients while it starts anew, after its last one has left.
 #[test]
 #[cfg(target_os = "linux")]

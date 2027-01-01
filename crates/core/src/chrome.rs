@@ -137,7 +137,8 @@ impl Renderer for ChromeRenderer {
             // its view.
             height = 10;
         }
-        let mut page = ChromePage::open(&find_chrome()?, self.no_sandbox, self.files.guard(input))?;
+        let mut page =
+            ChromePage::open(&find_chrome()?, self.no_sandbox, || self.files.guard(input))?;
         page.set_view(width, height)?;
         page.load(
             &input.to_url_string(),
@@ -219,7 +220,7 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<PrintedPage, RenderError> {
-    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox, opts.files.guard(input))?;
+    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox, || opts.files.guard(input))?;
     // Before it loads, because its scripts can ask.
     page.set_media_type(if opts.print_media_type {
         "print"
