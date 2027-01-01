@@ -235,6 +235,24 @@ pub const RULERS: [&str; 2] = ["wkhtmltopdf-ruler-0", "wkhtmltopdf-ruler-1"];
 /// The opacity of the areas that are marks.  It is the lowest that there is.
 pub const MARK_OPACITY: f64 = 1.0 / 255.0;
 
+/// The green and the blue of the gradients that say how opaque another one is: see
+/// `gradient_alphas.js`.  Their red is its opacity.
+pub const OPACITY_GRADIENT: [u8; 2] = [7, 203];
+
+/// The same for the gradients that say that what they are in is a CSS mask.  They have
+/// no red.
+pub const MASK_GRADIENT: [u8; 2] = [11, 203];
+
+/// Puts gradients of these colours on a page before it prints.  Whoever prints it has
+/// to take them out of the PDF.
+#[cfg(all(has_webkit, target_os = "macos"))]
+pub(crate) fn gradient_alphas_script() -> String {
+    let rest = |[green, blue]: [u8; 2]| format!("{green}, {blue}");
+    include_str!("gradient_alphas.js")
+        .replace("OPACITY_REST", &rest(OPACITY_GRADIENT))
+        .replace("MASK_REST", &rest(MASK_GRADIENT))
+}
+
 /// Gives what [`PageFacts::read`] takes.
 pub(crate) fn page_facts_script(
     marks: Marks,

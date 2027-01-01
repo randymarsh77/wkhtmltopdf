@@ -116,13 +116,13 @@ fn read_link(doc: &Document, link: &Object) -> Option<(usize, [f64; 4], Vec<Obje
     Some((mark.parse().ok()?, rect.try_into().ok()?, objects))
 }
 
-fn floats(values: &[Object]) -> Vec<f64> {
+pub(crate) fn floats(values: &[Object]) -> Vec<f64> {
     let values = values.iter().flat_map(Object::as_float);
     values.map(f64::from).collect()
 }
 
 /// The smallest area that has all these points.
-fn around(points: &[(f64, f64)]) -> [f64; 4] {
+pub(crate) fn around(points: &[(f64, f64)]) -> [f64; 4] {
     let first = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     points
         .iter()
@@ -132,7 +132,7 @@ fn around(points: &[(f64, f64)]) -> [f64; 4] {
 }
 
 /// What two areas have in common, if anything.
-fn common(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+pub(crate) fn common(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let both = [
         a[0].max(b[0]),
         a[1].max(b[1]),

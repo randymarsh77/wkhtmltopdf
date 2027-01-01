@@ -679,6 +679,177 @@ fn assert_media_types(backend: &str, args: &[&str], page: &Path) {
     }
 }
 
+/// Draw the first page of a PDF as the system's own viewer does, a pixel for each
+/// point.
+#[cfg(target_os = "macos")]
+fn draw(pdf: &Path) -> image::RgbImage {
+    let png = pdf.with_extension("png");
+    let status = Command::new("sips")
+        .args(["-s", "format", "png", "--matchTo"])
+        // Otherwise it has the colours of the screen.
+        .arg("/System/Library/ColorSync/Profiles/sRGB Profile.icc")
+        .arg(pdf)
+        .arg("--out")
+        .arg(&png)
+        .stdout(Stdio::null())
+        .status()
+        .expect("run sips");
+    assert!(status.success(), "sips ended with {status}");
+    let picture = image::open(&png).expect("a picture").to_rgba8();
+    let (width, height) = picture.dimensions();
+    let mut paper = image::RgbaImage::from_pixel(width, height, image::Rgba([255; 4]));
+    image::imageops::overlay(&mut paper, &picture, 0, 0);
+    image::DynamicImage::from(paper).to_rgb8()
+}
+
+/// The PDF writer of macOS knows neither CSS masks nor the opacity of gradients, and
+/// its viewer does not find soft masks where others do.
+#[cfg(target_os = "macos")]
+#[test]
+fn masks_and_transparent_gradients_look_as_on_the_screen() {
+    const WHITE: [u8; 3] = [255; 3];
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const PALE_RED: [u8; 3] = [255, 128, 128];
+    const PALE_BLUE: [u8; 3] = [128, 128, 255];
+
+    // Each is 200 x 100 pixels: its style, what is in it, and the colours at some
+    // places in it.
+    type Box = (&'static str, &'static str, &'static [(u32, u32, [u8; 3])]);
+    let boxes: &[Box] = &[
+        (
+            "background: linear-gradient(90deg, #f00, transparent)",
+            "",
+            &[(5, 50, RED), (100, 50, PALE_RED), (195, 50, WHITE)],
+        ),
+        (
+            "background: linear-gradient(90deg, #f00, transparent) 0 0/40px 100%",
+            "",
+            &[
+                (90, 50, [255, 64, 64]),
+                (100, 50, PALE_RED),
+                (110, 50, [255, 191, 191]),
+            ],
+        ),
+        (
+            "background: #00f; -webkit-mask: linear-gradient(90deg, #000, transparent)",
+            "",
+            &[(5, 50, BLUE), (100, 50, PALE_BLUE), (195, 50, WHITE)],
+        ),
+        // An icon.  No browser takes one from another local file.
+        (
+            "background: #00f; -webkit-mask: center/contain no-repeat url(data:image/svg+xml,%3Csvg\
+                %20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2040%2040%22%3E\
+                %3Ccircle%20cx=%2220%22%20cy=%2220%22%20r=%2215%22/%3E%3C/svg%3E)",
+            "",
+            &[(100, 50, BLUE), (55, 5, WHITE), (10, 50, WHITE)],
+        ),
+        // A mask in something that is half transparent, with a gradient in it.
+        (
+            "opacity: 0.5",
+            "<div style='height: 100px; background: linear-gradient(90deg, #f00, transparent);
+                -webkit-mask: linear-gradient(#000 50%, transparent 50%)'></div>",
+            &[(5, 25, PALE_RED), (195, 25, WHITE), (5, 75, WHITE)],
+        ),
+        // Only the letter has the gradient.
+        (
+            "background: linear-gradient(#f00, #f00); -webkit-background-clip: text;
+                color: transparent; font: 100px/100px Menlo",
+            "\u{2588}",
+            &[(20, 50, RED), (150, 50, WHITE)],
+        ),
+        (
+            "background: #00f; clip-path: url(#clip)",
+            "",
+            &[(25, 50, BLUE), (150, 50, WHITE)],
+        ),
+        // The last thing in a group is no mask if nobody said so.
+        (
+            "opacity: 0.5; background: #f00",
+            "<svg width=100 height=100><g style='isolation: isolate'>
+                <rect width=100 height=100 fill='#00f' /></g></svg>",
+            &[(50, 50, PALE_BLUE), (150, 50, PALE_RED)],
+        ),
+        (
+            "background: #f00",
+            "<div class=fade></div>",
+            &[(5, 50, RED), (100, 50, PALE_RED), (195, 50, WHITE)],
+        ),
+    ];
+    let mut body = String::from(
+        "<style>
+            .box { position: absolute; width: 200px; height: 100px }
+            .fade { position: relative; height: 100px }
+            .fade::after { content: ''; position: absolute; inset: 0;
+                background: linear-gradient(90deg, transparent, #fff) }
+        </style>
+        <svg width=0 height=0><clipPath id=clip><circle cx=25 cy=50 r=20 /></clipPath></svg>",
+    );
+    let place = |index: usize| ((index % 2 * 220) as u32, (index / 2 * 110 + 50) as u32);
+    for (index, (style, content, _)) in boxes.iter().enumerate() {
+        let (left, top) = place(index);
+        body += &format!(
+            "<div class=box style=\"left: {left}px; top: {top}px; {style}\">{content}</div>"
+        );
+    }
+    // A heading has a mark in the PDF, which is in its mask as well.
+    body += "<h1 class=box style='left: 0; top: 700px; margin: 0; background: #00f;
+        -webkit-mask: linear-gradient(90deg, #000, transparent)'>H</h1>";
+
+    if !backends().iter().any(|backend| backend == "webkit") {
+        return;
+    }
+    let pages = Pages::new();
+    let page = pages.add("page.html", &body);
+    let band = "<div style='height: 20px; background: linear-gradient(90deg, #f00, transparent)'>";
+    let header = pages.add("header.html", band);
+    let header = header.to_str().expect("a path");
+    for (args, zoom) in [
+        (&["--margin-top", "20mm"][..], 1.0),
+        (&["--margin-top", "20mm", "--zoom", "1.2"], 1.2),
+        (&["--margin-top", "20mm", "--header-html", header], 1.0),
+    ] {
+        println!("{args:?}");
+        let out = pages.output("out.pdf");
+        let args = [&["--backend", "webkit"], args].concat();
+        pdf(&args, &[&page, &out]);
+        let picture = draw(&out);
+        // How large the original prints a pixel: see scale.rs in the core crate.
+        let points = zoom * 72.0 / 96.0 * 0.8005688;
+        let colour_at = |x: u32, y: u32| {
+            let x = 10.0 * 72.0 / 25.4 + f64::from(x) * points;
+            let y = 20.0 * 72.0 / 25.4 + f64::from(y) * points;
+            *picture.get_pixel(x as u32, y as u32)
+        };
+        let check = |what: &str, x: u32, y: u32, expected: [u8; 3]| {
+            let colour = colour_at(x, y);
+            assert!(
+                is_near(&colour, expected),
+                "{what}: {colour:?} at {x}, {y}, and not {expected:?}"
+            );
+        };
+        for (index, (style, _, colours)) in boxes.iter().enumerate() {
+            let (left, top) = place(index);
+            for (x, y, expected) in *colours {
+                check(style, left + x, top + y, *expected);
+            }
+        }
+        check("heading", 100, 780, PALE_BLUE);
+        check("heading", 195, 780, WHITE);
+        if args.contains(&"--header-html") {
+            // It ends where the page starts.
+            let y = (20.0 * 72.0 / 25.4 - 6.0) as u32;
+            let colours = [40, 297, 555].map(|x| *picture.get_pixel(x, y));
+            for (colour, expected) in colours.iter().zip([RED, PALE_RED, WHITE]) {
+                assert!(
+                    is_near(colour, expected),
+                    "header: {colour:?}, {expected:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn print_styles_apply_only_when_asked() {
     for backend in backends() {

@@ -113,6 +113,16 @@ there works here as well:
 
 `printpdf` has a table of contents without page numbers, and only its own style.
 
+### Masks and gradients
+
+With `webkit` on macOS, CSS masks and gradients that are partly transparent look as on
+the screen, in Preview and in other viewers.  These do not yet: conic gradients are
+missing, and gradients in an SVG or a `border-image` are opaque.  In a frame with a page
+from elsewhere, which every other local file is, masks are black and gradients opaque.
+
+As on the screen, an element whose mask is a picture in another local file is not shown:
+browsers do not load those.  A `data:` URL works.
+
 ### Links
 
 As in the original, links work in the PDF with the browser engines, to other

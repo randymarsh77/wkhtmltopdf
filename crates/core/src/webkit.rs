@@ -216,12 +216,12 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
-    let page_facts = CString::new(page_facts_script(
-        Marks::Areas,
-        opts.find_headings,
-        &opts.find_names,
-    ))
-    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let page_facts = page_facts_script(Marks::Areas, opts.find_headings, &opts.find_names);
+    // The answer is that of the last script.
+    #[cfg(target_os = "macos")]
+    let page_facts = crate::renderer::gradient_alphas_script() + &page_facts;
+    let page_facts =
+        CString::new(page_facts).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let content_rules = content_rules(&opts.files, input)?;
 
