@@ -20,7 +20,8 @@ use wkhtmltopdf_core::options::{
 };
 use wkhtmltopdf_core::ChromeRenderer;
 use wkhtmltopdf_core::{
-    ConvertError, Converter, FileAccess, HeadlessRenderer, PageRequests, PageWarnings, Renderer,
+    Appearance, ConvertError, Converter, FileAccess, HeadlessRenderer, PageRequests, PageWarnings,
+    Renderer, UserStyles,
 };
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
@@ -44,6 +45,7 @@ pub struct ImageConverter {
     settings: ImageGlobal,
     backend: RenderBackend,
     page_warnings: PageWarnings,
+    user_styles: UserStyles,
 }
 
 impl ImageConverter {
@@ -53,6 +55,7 @@ impl ImageConverter {
             settings,
             backend: RenderBackend::default(),
             page_warnings: PageWarnings::default(),
+            user_styles: UserStyles::default(),
         }
     }
 
@@ -62,6 +65,7 @@ impl ImageConverter {
             settings,
             backend,
             page_warnings: PageWarnings::default(),
+            user_styles: UserStyles::default(),
         }
     }
 
@@ -100,6 +104,7 @@ impl Converter for ImageConverter {
         })?;
 
         self.page_warnings.clear();
+        self.user_styles.clear();
 
         // Render the HTML to a PNG screenshot via the headless browser,
         // passing through the JavaScript settings from the global config.
@@ -112,11 +117,14 @@ impl Converter for ImageConverter {
         let (web, load) = (&self.settings.web, &self.settings.load_page);
         let files = FileAccess::from_settings(load);
         let requests = PageRequests::from_settings(load);
+        let appearance = Appearance::from_settings(web, load, &self.user_styles);
+        self.page_warnings.add(&appearance.warnings);
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.files = files;
                 renderer.requests = requests;
+                renderer.appearance = appearance;
                 renderer.enable_javascript = web.enable_javascript;
                 renderer.run_scripts = load.run_script.clone();
                 renderer.window_status = load.window_status.clone();
@@ -132,6 +140,7 @@ impl Converter for ImageConverter {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.files = files;
                 renderer.requests = requests;
+                renderer.appearance = appearance;
                 renderer.enable_javascript = web.enable_javascript;
                 renderer.run_scripts = load.run_script.clone();
                 renderer.window_status = load.window_status.clone();
@@ -146,6 +155,7 @@ impl Converter for ImageConverter {
             RenderBackend::Qt | RenderBackend::Printpdf => {
                 let mut renderer = HeadlessRenderer::from_settings(web, load)
                     .map_err(|e| ConvertError::Render(e.to_string()))?;
+                renderer.appearance = appearance;
                 renderer.viewport_width = width;
                 renderer.viewport_height = height;
                 renderer.smart_width = self.settings.smart_width;

@@ -210,6 +210,46 @@ static int add_content_rules(WKWebViewConfiguration *config,
     return WK_OK;
 }
 
+/* Follow an option of the user that WebKit has no public setting for.  `key` is the
+ * name of the one it has. */
+static int set_preference(WKPreferences *preferences, NSString *key, id value,
+                          const char *option) {
+    @try {
+        [preferences setValue:value forKey:key];
+        return WK_OK;
+    } @catch (NSException *exception) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "WebKit of this version of macOS cannot do %s", option);
+        return WK_ERR_RENDER;
+    }
+}
+
+static int apply_appearance(WKWebViewConfiguration *config,
+                            const WkAppearance *appearance) {
+    WKPreferences *preferences = config.preferences;
+    int rc = WK_OK;
+    if (appearance->minimum_font_size > 0) {
+        preferences.minimumFontSize = appearance->minimum_font_size;
+    }
+    if (!appearance->load_images) {
+        rc = set_preference(preferences, @"loadsImagesAutomatically", @NO,
+                            "--no-images");
+    }
+    if (rc == WK_OK && appearance->default_encoding) {
+        rc = set_preference(preferences, @"defaultTextEncodingName",
+                            @(appearance->default_encoding), "--encoding");
+    }
+    if (appearance->style_script) {
+        /* In a world of its own, where the page cannot see it. */
+        [config.userContentController addUserScript:[[WKUserScript alloc]
+              initWithSource:@(appearance->style_script)
+               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+            forMainFrameOnly:NO
+              inContentWorld:[WKContentWorld worldWithName:@"wkhtmltopdf"]]];
+    }
+    return rc;
+}
+
 static WKWebViewConfiguration *new_configuration(int enable_javascript) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     /* Otherwise cookies and passwords would still be there for the next page. */
@@ -373,7 +413,8 @@ static int login_failed(WKRenderDelegate *delegate) {
 
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
                     const char *url, const WkScripts *scripts,
-                    const WkRequests *requests, char **out_script_errors) {
+                    const WkRequests *requests,
+                    const WkAppearance *appearance, char **out_script_errors) {
     NSURL *nsUrl = url_from_c_string(url);
     if (!nsUrl) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "invalid URL: %s", url);
@@ -416,6 +457,10 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     if (rc == WK_OK && delegate.loginError) rc = login_failed(delegate);
     if (rc == WK_OK && errors.length > 0) {
         *out_script_errors = strdup(errors.UTF8String);
+    }
+    if (rc == WK_OK && appearance->style_script) {
+        /* The page may have thrown it away. */
+        rc = run_script(webView, @(appearance->style_script));
     }
     return rc;
 }
@@ -502,13 +547,14 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
 
         WKWebViewConfiguration *config =
             new_configuration(opts->scripts.enable_javascript);
-        if (opts->content_rules) {
-            int rc = add_content_rules(config, opts->content_rules);
-            if (rc != WK_OK) return rc;
+        int rc = apply_appearance(config, &opts->appearance);
+        if (rc == WK_OK && opts->content_rules) {
+            rc = add_content_rules(config, opts->content_rules);
         }
+        if (rc != WK_OK) return rc;
         if (@available(macOS 13.3, *)) {
             config.preferences.shouldPrintBackgrounds =
-                opts->print_backgrounds != 0;
+                opts->appearance.print_backgrounds != 0;
         }
         WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
                                                 configuration:config];
@@ -531,8 +577,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        int rc = load_url(webView, delegate, url, &opts->scripts,
-                          &opts->requests, out_script_errors);
+        rc = load_url(webView, delegate, url, &opts->scripts,
+                      &opts->requests, &opts->appearance, out_script_errors);
         if (rc != WK_OK) return rc;
 
         NSString *facts = evaluate(webView, @(opts->page_facts));
@@ -571,7 +617,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         NSString *css = [NSString stringWithUTF8String:paper->css];
         if (@available(macOS 13.3, *)) {
             /* See shouldPrintBackgrounds above. */
-        } else if (opts->print_backgrounds) {
+        } else if (opts->appearance.print_backgrounds) {
             css = [css stringByAppendingString:
                 @" :root { -webkit-print-color-adjust: exact }"];
         }
@@ -729,6 +775,7 @@ int wk_render_png(const char *url,
                   const WkScripts *scripts,
                   const char *content_rules,
                   const WkRequests *requests,
+                  const WkAppearance *appearance,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors) {
     @autoreleasepool {
@@ -749,10 +796,11 @@ int wk_render_png(const char *url,
 
         WKWebViewConfiguration *config =
             new_configuration(scripts->enable_javascript);
-        if (content_rules) {
-            int rc = add_content_rules(config, content_rules);
-            if (rc != WK_OK) return rc;
+        int rc = apply_appearance(config, appearance);
+        if (rc == WK_OK && content_rules) {
+            rc = add_content_rules(config, content_rules);
         }
+        if (rc != WK_OK) return rc;
         WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
                                                 configuration:config];
 
@@ -766,8 +814,8 @@ int wk_render_png(const char *url,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        int rc = load_url(webView, delegate, url, scripts, requests,
-                          out_script_errors);
+        rc = load_url(webView, delegate, url, scripts, requests, appearance,
+                      out_script_errors);
         if (rc != WK_OK) return rc;
 
         /* They would take room from the page. */

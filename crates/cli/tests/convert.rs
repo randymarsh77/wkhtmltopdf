@@ -2455,12 +2455,14 @@ fn pdf_options_without_effect_are_reported() {
             "--custom-header-propagation",
         ),
         (&["--disable-smart-shrinking"], "--disable-smart-shrinking"),
+        (&["--encoding", "utf-8"], "--encoding"),
         (&["--footer-right", "[page]"], "--footer-*"),
         (&["--grayscale"], "--grayscale"),
         (&["--header-left", "[title]"], "--header-*"),
         (&["--javascript-delay", "300"], "--javascript-delay"),
         (&["--lowquality"], "--lowquality"),
         (&["--margin-top", "20mm"], "--margin-*"),
+        (&["--minimum-font-size", "9"], "--minimum-font-size"),
         (&["--no-background"], "--no-background"),
         (&["--no-collate"], "--no-collate"),
         (&["--no-images"], "--no-images"),
@@ -2480,6 +2482,7 @@ fn pdf_options_without_effect_are_reported() {
         (&["--replace", "a", "b"], "--replace"),
         (&["--run-script", "1"], "--run-script"),
         (&["--use-xserver"], "--use-xserver"),
+        (&["--user-style-sheet", A_FILE], "--user-style-sheet"),
         (&["--zoom", "2"], "--zoom"),
     ];
     // printpdf is in every build.
@@ -2492,49 +2495,12 @@ fn pdf_options_without_effect_are_reported() {
                 "--custom-header",
                 "--custom-header-propagation",
                 "--disable-smart-shrinking",
+                "--encoding",
                 "--footer-*",
                 "--header-*",
                 "--javascript-delay",
                 "--margin-*",
-                "--orientation",
-                "--outline-depth",
-                "--page-offset",
-                PAPER_SIZE,
-                "--post",
-                "--post-file",
-                "--print-media-type",
-                "--replace",
-                "--run-script",
-                "--zoom",
-            ],
-            "webkit" => &[
-                "--cookie",
-                "--custom-header",
-                "--disable-smart-shrinking",
-                "--footer-*",
-                "--header-*",
-                "--javascript-delay",
-                "--margin-*",
-                "--orientation",
-                "--outline-depth",
-                "--page-offset",
-                PAPER_SIZE,
-                "--post",
-                "--post-file",
-                "--print-media-type",
-                "--replace",
-                "--run-script",
-                "--zoom",
-            ],
-            "qt" => &[
-                "--cookie",
-                "--custom-header",
-                "--custom-header-propagation",
-                "--disable-smart-shrinking",
-                "--footer-*",
-                "--header-*",
-                "--javascript-delay",
-                "--margin-*",
+                "--minimum-font-size",
                 "--no-background",
                 "--no-images",
                 "--orientation",
@@ -2546,6 +2512,56 @@ fn pdf_options_without_effect_are_reported() {
                 "--print-media-type",
                 "--replace",
                 "--run-script",
+                "--user-style-sheet",
+                "--zoom",
+            ],
+            "webkit" => &[
+                "--cookie",
+                "--custom-header",
+                "--disable-smart-shrinking",
+                "--encoding",
+                "--footer-*",
+                "--header-*",
+                "--javascript-delay",
+                "--margin-*",
+                "--minimum-font-size",
+                "--no-background",
+                "--no-images",
+                "--orientation",
+                "--outline-depth",
+                "--page-offset",
+                PAPER_SIZE,
+                "--post",
+                "--post-file",
+                "--print-media-type",
+                "--replace",
+                "--run-script",
+                "--user-style-sheet",
+                "--zoom",
+            ],
+            "qt" => &[
+                "--cookie",
+                "--custom-header",
+                "--custom-header-propagation",
+                "--disable-smart-shrinking",
+                "--encoding",
+                "--footer-*",
+                "--header-*",
+                "--javascript-delay",
+                "--margin-*",
+                "--minimum-font-size",
+                "--no-background",
+                "--no-images",
+                "--orientation",
+                "--outline-depth",
+                "--page-offset",
+                PAPER_SIZE,
+                "--post",
+                "--post-file",
+                "--print-media-type",
+                "--replace",
+                "--run-script",
+                "--user-style-sheet",
                 "--zoom",
             ],
             "printpdf" => &[
@@ -2586,14 +2602,18 @@ fn image_options_without_effect_are_reported() {
         ),
         (&["--disable-smart-width"], "--disable-smart-width"),
         (&["--dpi", "200"], "--dpi"),
+        (&["--encoding", "utf-8"], "--encoding"),
         (&["--height", "300"], "--height"),
         (&["--javascript-delay", "300"], "--javascript-delay"),
+        (&["--minimum-font-size", "9"], "--minimum-font-size"),
+        (&["--no-images"], "--no-images"),
         (&["--post", "a", "b"], "--post"),
         (&["--post-file", "a", A_FILE], "--post-file"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--quality", "50"], "--quality"),
         (&["--run-script", "1"], "--run-script"),
         (&["--transparent"], "--transparent"),
+        (&["--user-style-sheet", A_FILE], "--user-style-sheet"),
         (&["--width", "400"], "--width"),
     ];
     for backend in backends() {
@@ -2601,12 +2621,16 @@ fn image_options_without_effect_are_reported() {
             "--cookie",
             "--custom-header",
             "--disable-smart-width",
+            "--encoding",
             "--height",
             "--javascript-delay",
+            "--minimum-font-size",
+            "--no-images",
             "--post",
             "--post-file",
             "--quality",
             "--run-script",
+            "--user-style-sheet",
             "--width",
         ];
         if backend != "webkit" {
@@ -2621,6 +2645,331 @@ fn image_options_without_effect_are_reported() {
             options,
             &followed,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+const GREEN: [u8; 3] = [0, 170, 0];
+
+/// Whether something of a picture has this colour.
+fn has_colour(picture: &image::RgbImage, colour: [u8; 3]) -> bool {
+    picture.pixels().any(|pixel| is_near(pixel, colour))
+}
+
+/// The warnings, without those for options that have no effect.
+fn warnings(output: &Output) -> Vec<String> {
+    let messages = String::from_utf8_lossy(&output.stderr);
+    let messages = messages.lines();
+    let warnings = messages.filter_map(|line| line.strip_prefix("Warning: "));
+    warnings.map(String::from).collect()
+}
+
+/// A picture that is a green square of this size, as a URL.
+fn green_square(size: u32) -> String {
+    format!(
+        "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='{size}' \
+         height='{size}'><rect width='{size}' height='{size}' fill='%2300aa00'/></svg>"
+    )
+}
+
+#[test]
+fn pages_that_do_not_say_their_encoding_get_the_one_asked_for() {
+    // Green if the text is read right.
+    let body = "<p id=p>5 \u{20ac} caf\u{e9}</p><script>\
+                if (p.textContent === '5 \\u20ac caf\\u00e9') \
+                document.body.style.background = '#0a0'</script>";
+    let html = format!("<!DOCTYPE html><title>Page</title><body>{body}");
+    let says_it = format!("<!DOCTYPE html><meta charset=utf-8><body>{body}");
+    let server = serve(vec![
+        ("/", "text/html", html),
+        ("/says-it", "text/html", says_it),
+    ]);
+    for backend in backends() {
+        let is_right = |path: &str, args: &[&str]| {
+            let pages = Pages::new();
+            let url = format!("{server}{path}");
+            let args = [&["--backend", &backend], args].concat();
+            let picture = png(&args, &[Path::new(&url), &pages.output("out.png")]);
+            is_near(picture.get_pixel(500, 2), GREEN)
+        };
+        assert!(!is_right("/", &[]), "{backend}");
+        assert!(is_right("/", &["--encoding", "utf-8"]), "{backend}");
+        assert!(is_right("/", &["--encoding", "UTF8"]), "{backend}");
+        assert!(is_right("/says-it", &["--encoding", "latin1"]), "{backend}");
+
+        let pages = Pages::new();
+        let args = ["--backend", &backend, "--encoding", "utf-8"];
+        let doc = pdf(&args, &[Path::new(&server), &pages.output("out.pdf")]);
+        green_box(&doc, 1);
+
+        let args = ["--backend", &backend, "--encoding", "nonsense"];
+        let files: [&Path; 2] = [Path::new(&server), &pages.output("out.png")];
+        let output = succeed(env!("CARGO_BIN_EXE_wkhtmltoimage"), &args, &files);
+        let [warning] = &warnings(&output)[..] else {
+            panic!("{backend}: {output:?}");
+        };
+        assert!(warning.contains("nonsense"), "{backend}: {warning}");
+    }
+}
+
+#[test]
+fn small_text_is_enlarged() {
+    let body = "<div id=a style='float: left; padding-top: 20px; background: #0a0; \
+                font: 5px/1 monospace'>\
+                12345678901234567890</div>";
+    for backend in backends() {
+        let width = |args: &[&str]| {
+            let [_, _, width, _] = green_box(&page_pdf(&backend, args, body), 1);
+            width
+        };
+        let ratio = width(&["--minimum-font-size", "20"]) / width(&[]);
+        assert!((3.5..4.5).contains(&ratio), "{backend}: {ratio}");
+
+        let picture = page_png(&backend, &["--minimum-font-size", "20"], body);
+        assert!(is_near(picture.get_pixel(200, 2), GREEN), "{backend}");
+        let picture = page_png(&backend, &[], body);
+        assert!(!is_near(picture.get_pixel(200, 2), GREEN), "{backend}");
+    }
+}
+
+#[test]
+fn backgrounds_can_be_left_out() {
+    let body = "<div style='background: #0a0; height: 50px'></div>\
+                <p style='background: #0a0'><a href='http://example.com/'>Link</a></p>\
+                <h1 style='background: #0a0'>Heading</h1>";
+    for backend in backends() {
+        let doc = page_pdf(&backend, &[], body);
+        green_box(&doc, 1);
+        let doc = page_pdf(&backend, &["--no-background"], body);
+        let green = filled_box(&doc, 1, |[r, g, b]| g > 0.4 && r.max(b) < 0.4);
+        assert_eq!(green, None, "{backend}");
+        // What is found by way of marks is still there.
+        assert_eq!(links(&doc, 1).len(), 1, "{backend}");
+        let headings = outline(&doc);
+        assert!(
+            headings.iter().any(|(_, text, _)| text == "Heading"),
+            "{backend}: {headings:?}"
+        );
+    }
+}
+
+#[test]
+fn pictures_can_be_left_out() {
+    let square = green_square(50);
+    let pages = Pages::new();
+    let svg = square.split_once(',').expect("a data URL").1;
+    std::fs::write(pages.output("a.svg"), svg.replace("%23", "#")).expect("write it");
+    // The picture with a size keeps its room, as in the original.
+    let body = format!(
+        "<div id=box style='float: left; background: #00f'><img src=a.svg alt=Text>\
+         <img src=\"{square}\"></div><div style='clear: both; height: 50px; \
+         background: url(a.svg)'></div><img src=a.svg width=50 height=70>\
+         <p>Text</p>"
+    );
+    let page = pages.add("page.html", &body);
+    for backend in backends() {
+        let picture = |args: &[&str]| {
+            let args = [&["--backend", &backend], args].concat();
+            png(&args, &[&page, &pages.output("out.png")])
+        };
+        let (with, without) = (picture(&[]), picture(&["--no-images"]));
+        assert!(has_colour(&with, GREEN), "{backend}");
+        assert!(!has_colour(&without, GREEN), "{backend}");
+        // Nothing is in their place, such as the text of `alt`.
+        assert!(!has_colour(&without, [0, 0, 255]), "{backend}");
+        let heights = (with.height(), without.height());
+        assert!(
+            heights.0 > heights.1 + 30 && heights.1 > 120,
+            "{backend}: {heights:?}"
+        );
+
+        let args = ["--backend", &backend, "--no-images"];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        assert_eq!(text(&doc, 1), "Text", "{backend}");
+        let green = filled_box(&doc, 1, |[r, g, b]| g > 0.4 && r.max(b) < 0.4);
+        assert_eq!(green, None, "{backend}");
+    }
+}
+
+/// Add a style sheet to a folder with pages, and give its path.
+fn add_style(pages: &Pages, name: &str, css: &str) -> String {
+    let path = pages.output(name);
+    std::fs::create_dir_all(path.parent().expect("a folder")).expect("make it");
+    std::fs::write(&path, css).expect("write a style sheet");
+    path.to_str().expect("UTF-8").into()
+}
+
+#[test]
+fn a_style_sheet_of_the_user_is_added_to_every_page() {
+    let pages = Pages::new();
+    let frame = "<p id=p>Frame</p>";
+    std::fs::write(
+        pages.output("frame.html"),
+        format!("<!DOCTYPE html><body style='margin: 0'>{frame}"),
+    )
+    .expect("write a frame");
+    // The page wins where the style sheet has no `!important`.  Scripts see it, and
+    // cannot get rid of it.
+    let body = "<style>.own { width: 300px; height: 20px !important }</style>\
+                <div class=own></div><div id=picture></div><div id=script></div>\
+                <iframe src=frame.html style='border: 0; display: block'></iframe>\
+                <script>const { width } = getComputedStyle(picture);\
+                script.style.cssText = 'height: 20px; width:' + width;\
+                document.adoptedStyleSheets = []</script>";
+    let page = pages.add("page.html", body);
+    let main = "@import '../imported.css';\
+                .own { width: 9px; height: 40px !important; background: #0a0 }\
+                #picture { height: 50px; background: url(green.svg) }\
+                #script { background: #0a0 }\
+                @media print { .own { background: #f00 } }\
+                @media screen { #p { width: 60px; margin: 0; background: #0a0 } }";
+    let style = add_style(&pages, "styles/main.css", main);
+    add_style(&pages, "imported.css", "#picture { width: 50px }");
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
+               <rect width='50' height='50' fill='#0a0'/></svg>";
+    add_style(&pages, "styles/green.svg", svg);
+
+    for backend in backends() {
+        let args = ["--backend", &backend, "--user-style-sheet", &style];
+        let picture = png(&args, &[&page, &pages.output("out.png")]);
+        let is_green = |x, y| is_near(picture.get_pixel(x, y), GREEN);
+        for (what, [width, top, height]) in [
+            ("the page", [300, 0, 40]),
+            ("a picture, and what is imported", [50, 40, 50]),
+            ("a script", [50, 90, 20]),
+            ("a frame", [60, 110, 15]),
+        ] {
+            assert!(is_green(0, top + 1), "{backend}: {what}");
+            assert!(is_green(width - 2, top + height - 2), "{backend}: {what}");
+            assert!(!is_green(width + 2, top + 1), "{backend}: {what}");
+        }
+
+        // On paper, and without scripts.
+        for args in [&args[..], &[&args[..], &["--disable-javascript"]].concat()] {
+            let doc = pdf(args, &[&page, &pages.output("out.pdf")]);
+            let red = filled_box(&doc, 1, |[r, g, b]| r > 0.6 && g.max(b) < 0.4);
+            assert_eq!(red, None, "{backend} {args:?}");
+            let [left, top, width, _] = green_box(&doc, 1);
+            assert_near([left, top, width, 0.0], [28.0, 28.0, 180.0, 0.0]);
+        }
+        let args = [&args[..], &["--print-media-type"]].concat();
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        let red = filled_box(&doc, 1, |[r, g, b]| r > 0.6 && g.max(b) < 0.4);
+        assert!(red.is_some(), "{backend} {args:?}");
+    }
+}
+
+#[test]
+fn a_style_sheet_of_the_user_is_for_frames_from_elsewhere() {
+    let frame = "<!DOCTYPE html><body style='margin: 0'><p>Frame</p>";
+    let server = serve(vec![("/frame.html", "text/html", frame.into())]);
+    // Another host, and a sandboxed frame: browsers give them processes of their own.
+    let other_host = server.replace("127.0.0.1", "localhost");
+    let body = format!(
+        "<style>iframe {{ float: left; border: 0; width: 100px; height: 40px }}</style>\
+         <iframe src='{server}/frame.html'></iframe>\
+         <iframe src='{other_host}/frame.html'></iframe>\
+         <iframe sandbox src='{server}/frame.html'></iframe>"
+    );
+    let html = format!("<!DOCTYPE html><body style='margin: 0'>{body}");
+    let page = serve(vec![("/", "text/html", html)]);
+    let pages = Pages::new();
+    let style = "p { margin: 0; height: 40px; background: #0a0 }";
+    let style = add_style(&pages, "green.css", style);
+    for backend in backends() {
+        for javascript in ["--enable-javascript", "--disable-javascript"] {
+            let args = ["--backend", &backend, javascript];
+            let args = [&args[..], &["--user-style-sheet", &style]].concat();
+            let picture = png(&args, &[Path::new(&page), &pages.output("out.png")]);
+            for x in [90, 190, 290] {
+                let pixel = picture.get_pixel(x, 30);
+                assert!(is_near(pixel, GREEN), "{backend} {javascript}: {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_style_sheet_of_the_user_does_not_hide_links_and_headings() {
+    let pages = Pages::new();
+    let style = "* { background: none !important; color: #000 !important }";
+    let style = add_style(&pages, "plain.css", style);
+    let body = "<h1 style='background: #0a0'>Heading</h1>\
+                <p><a href='http://example.com/'>Link</a>";
+    let page = pages.add("page.html", body);
+    for backend in backends() {
+        let args = ["--backend", &backend, "--user-style-sheet", &style];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        let green = filled_box(&doc, 1, |[r, g, b]| g > 0.4 && r.max(b) < 0.4);
+        assert_eq!(green, None, "{backend}");
+        assert_eq!(links(&doc, 1).len(), 1, "{backend}");
+        let headings = outline(&doc);
+        assert!(
+            headings.iter().any(|(_, text, _)| text == "Heading"),
+            "{backend}: {headings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_style_sheet_of_the_user_is_for_headers_and_the_toc() {
+    let pages = Pages::new();
+    let style = add_style(&pages, "green.css", "b, h1 { background: #0a0 }");
+    let page = pages.add("page.html", "<h2>Heading</h2>");
+    let header = pages.add("header.html", "<b>Header</b>");
+    let header = header.to_str().expect("UTF-8");
+    for backend in backends() {
+        let args = ["--backend", &backend, "--user-style-sheet", &style];
+        let args = [&args[..], &["--header-html", header]].concat();
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        // It is in the margin.
+        assert!(green_box(&doc, 1)[1] < 60.0, "{backend}");
+        let args = ["--backend", &backend, "--user-style-sheet", &style, "--toc"];
+        let doc = pdf(&args, &[&page, &pages.output("out.pdf")]);
+        green_box(&doc, 1);
+    }
+}
+
+#[test]
+fn a_style_sheet_of_the_user_can_be_on_a_server() {
+    let server = serve(vec![
+        (
+            "/styles/main.css",
+            "text/css",
+            "@import 'more.css'; @import 'file:///more.css';".into(),
+        ),
+        (
+            "/styles/more.css",
+            "text/css",
+            "body { background: #0a0 }".into(),
+        ),
+    ]);
+    let url = format!("{server}/styles/main.css");
+    let missing = format!("{server}/missing.css");
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Text</p>");
+    let files: [&Path; 2] = [&page, &pages.output("out.png")];
+    for backend in backends() {
+        let args = ["--backend", &backend, "--user-style-sheet"];
+        let binary = env!("CARGO_BIN_EXE_wkhtmltoimage");
+        let output = succeed(binary, &[&args[..], &[&url]].concat(), &files);
+        let picture = image::open(files[1]).expect("an image").to_rgb8();
+        assert!(is_near(picture.get_pixel(500, 2), GREEN), "{backend}");
+        let [warning] = &warnings(&output)[..] else {
+            panic!("{backend}: {output:?}");
+        };
+        assert!(warning.contains("file:///more.css"), "{backend}: {warning}");
+
+        for missing in [&missing, "missing.css"] {
+            let output = succeed(binary, &[&args[..], &[missing]].concat(), &files);
+            let [warning] = &warnings(&output)[..] else {
+                panic!("{backend}: {output:?}");
+            };
+            assert!(warning.contains(missing), "{backend}: {warning}");
+        }
     }
 }
 

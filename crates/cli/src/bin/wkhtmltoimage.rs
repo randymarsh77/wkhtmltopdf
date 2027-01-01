@@ -175,6 +175,26 @@ pub struct Cli {
     #[arg(long = "enable-javascript", overrides_with = "disable_javascript")]
     pub enable_javascript: bool,
 
+    /// Set the default text encoding, for input.
+    #[arg(long, value_name = "encoding")]
+    pub encoding: Option<String>,
+
+    /// Do load or print images [default: enabled].
+    #[arg(long, overrides_with = "no_images")]
+    pub images: bool,
+
+    /// Do not load or print images.
+    #[arg(long = "no-images", overrides_with = "images")]
+    pub no_images: bool,
+
+    /// Minimum font size.
+    #[arg(long, value_name = "int")]
+    pub minimum_font_size: Option<i32>,
+
+    /// Specify a user style sheet, to load with every page.
+    #[arg(long, value_name = "path")]
+    pub user_style_sheet: Option<String>,
+
     /// Do not allow a local page to use other local files, unless allowed with --allow.
     #[arg(
         long = "disable-local-file-access",
@@ -286,6 +306,10 @@ fn main() {
     if cli.disable_javascript {
         settings.web.enable_javascript = false;
     }
+    settings.web.default_encoding = cli.encoding;
+    settings.web.load_images = !cli.no_images;
+    settings.web.minimum_font_size = cli.minimum_font_size;
+    settings.web.user_style_sheet = cli.user_style_sheet;
     for pair in cli.cookie.chunks(2) {
         if pair.len() == 2 {
             settings

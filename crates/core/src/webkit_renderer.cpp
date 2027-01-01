@@ -37,6 +37,7 @@
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
+#include <QWebEngineScriptCollection>
 #include <QWebEngineSettings>
 #include <QWebEngineUrlRequestInfo>
 #include <QWebEngineUrlRequestInterceptor>
@@ -434,6 +435,11 @@ class Page : public QWebEnginePage {
         }
         pause(static_cast<int>(request.js_delay_ms));
         login_.check();
+        if (!request.style_script.empty()) {
+            // The page may have thrown it away.
+            evaluate(to_qstring(request.style_script),
+                     QWebEngineScript::ApplicationWorld);
+        }
     }
 
     const QtRequests &requests() const { return interceptor_.requests(); }
@@ -556,7 +562,8 @@ class Page : public QWebEnginePage {
     bool crashed_ = false;
 };
 
-void apply_settings(QWebEngineSettings &settings, const QtPageRequest &request) {
+void apply_settings(Page &page, const QtPageRequest &request) {
+    QWebEngineSettings &settings = *page.settings();
     settings.setAttribute(QWebEngineSettings::JavascriptEnabled,
                           request.enable_javascript);
     settings.setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
@@ -579,6 +586,14 @@ void apply_settings(QWebEngineSettings &settings, const QtPageRequest &request) 
     }
     if (!request.default_encoding.empty()) {
         settings.setDefaultTextEncoding(to_qstring(request.default_encoding));
+    }
+    if (!request.style_script.empty()) {
+        QWebEngineScript script;
+        script.setInjectionPoint(QWebEngineScript::DocumentCreation);
+        script.setWorldId(QWebEngineScript::ApplicationWorld);
+        script.setRunsOnSubFrames(true);
+        script.setSourceCode(to_qstring(request.style_script));
+        page.scripts().insert(script);
     }
 }
 
@@ -734,7 +749,7 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
         QWebEngineProfile profile;      // off the record
         profile.setUrlRequestInterceptor(&interceptor);
         Page page(&profile, interceptor, login, request.debug_javascript);
-        apply_settings(*page.settings(), request);
+        apply_settings(page, request);
 
         QWebEngineView view;
         view.setPage(&page);
@@ -779,7 +794,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         QWebEngineProfile profile;      // off the record
         profile.setUrlRequestInterceptor(&interceptor);
         Page page(&profile, interceptor, login, request.debug_javascript);
-        apply_settings(*page.settings(), request);
+        apply_settings(page, request);
         // The paper is white already.  Headers and footers are printed on
         // their own, and would cover the page.
         page.setBackgroundColor(Qt::transparent);

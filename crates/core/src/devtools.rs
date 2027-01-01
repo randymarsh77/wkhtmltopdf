@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::appearance::Appearance;
 use crate::file_access::FileGuard;
 use crate::renderer::{AfterLoad, RenderError, PAGE_SIZE_SCRIPT};
 use crate::requests::Requests;
@@ -34,6 +35,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to look at `window.status`, as in the original.
 const STATUS_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Where the script that adds our style sheet runs, so that the page cannot see it.
+const STYLE_WORLD: &str = "wkhtmltopdf";
+
 fn failed(message: impl Into<String>) -> RenderError {
     RenderError::RenderFailed(message.into())
 }
@@ -48,6 +52,8 @@ pub(crate) struct ChromePage<'a> {
     last_id: u64,
     step_timeout: Duration,
     session: Option<String>,
+    /// Those of the frames with a process of their own.
+    frame_sessions: Vec<Value>,
     main_frame: Value,
     /// The main frame's document that is not there any more, or not yet.
     blank_document: Value,
@@ -55,6 +61,7 @@ pub(crate) struct ChromePage<'a> {
     is_loaded: bool,
     has_crashed: bool,
     enable_javascript: bool,
+    appearance: &'a Appearance,
     files: FileGuard,
     requests: &'a Requests,
     /// The request for the page itself, the last one if it is redirected, and the
@@ -78,12 +85,20 @@ impl<'a> ChromePage<'a> {
         chrome: &Path,
         no_sandbox: bool,
         enable_javascript: bool,
+        appearance: &'a Appearance,
         requests: &'a Requests,
         files: impl Fn() -> FileGuard,
     ) -> Result<Self, RenderError> {
         let start = |timeout| {
-            let (files, script) = (files(), enable_javascript);
-            Self::start(chrome, no_sandbox, script, requests, files, timeout)
+            Self::start(
+                chrome,
+                no_sandbox,
+                enable_javascript,
+                appearance,
+                requests,
+                files(),
+                timeout,
+            )
         };
         let mut page = match start(START_TIMEOUT) {
             Err(RenderError::RenderFailed(_)) => start(STEP_TIMEOUT)?,
@@ -97,6 +112,7 @@ impl<'a> ChromePage<'a> {
         chrome: &Path,
         no_sandbox: bool,
         enable_javascript: bool,
+        appearance: &'a Appearance,
         requests: &'a Requests,
         files: FileGuard,
         step_timeout: Duration,
@@ -116,6 +132,10 @@ impl<'a> ChromePage<'a> {
         ];
         if no_sandbox {
             args.push("--no-sandbox".into());
+        }
+        if let Some(settings) = blink_settings(appearance) {
+            write_preferences(&directory.path().join("Default"), appearance)?;
+            args.push(settings);
         }
         let stderr = File::create(directory.path().join("stderr"))?;
         let (child, commands, responses) = spawn(chrome, &args, stderr).map_err(|e| {
@@ -145,11 +165,13 @@ impl<'a> ChromePage<'a> {
             last_id: 0,
             step_timeout,
             session: None,
+            frame_sessions: Vec::new(),
             main_frame: Value::Null,
             blank_document: Value::Null,
             is_loaded: false,
             has_crashed: false,
             enable_javascript,
+            appearance,
             files,
             requests,
             page_request: Value::Null,
@@ -223,7 +245,8 @@ impl<'a> ChromePage<'a> {
                 self.pause(STATUS_INTERVAL)?;
             }
         }
-        self.pause(then.js_delay)
+        self.pause(then.js_delay)?;
+        self.add_style_sheet()
     }
 
     /// Chrome does not send cookies of a server to it when a local page asks.
@@ -280,6 +303,38 @@ impl<'a> ChromePage<'a> {
             None => Ok(()),
             Some(error) => Err(failed(format!("could not style the page: {error}"))),
         }
+    }
+
+    /// Add our style sheet to the page and its frames where it is not: a page can throw
+    /// it away, and where no scripts may run ours did not either.
+    fn add_style_sheet(&mut self) -> Result<(), RenderError> {
+        let Some(css) = self.appearance.style_sheet() else {
+            return Ok(());
+        };
+        let script = Appearance::style_script(&css);
+        let result = self.call("Runtime.evaluate", json!({ "expression": script }))?;
+        if let Some(error) = thrown(&result) {
+            return Err(failed(format!("could not style the page: {error}")));
+        }
+        let mut sessions = self.frame_sessions.clone();
+        sessions.push(self.session.as_deref().into());
+        for session in sessions {
+            let mut ask = |method, parameters| {
+                // A frame can be gone in the meantime, which is an answer too.
+                self.ask_in(session.clone(), method, parameters, self.step_timeout)
+            };
+            let tree = ask("Page.getFrameTree", json!({}))?;
+            for frame in frames_in(&tree["result"]["frameTree"]) {
+                let world = json!({ "frameId": frame, "worldName": STYLE_WORLD });
+                let world = ask("Page.createIsolatedWorld", world)?;
+                let world = &world["result"]["executionContextId"];
+                if !world.is_null() {
+                    let script = json!({ "expression": script, "contextId": world });
+                    ask("Runtime.evaluate", script)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lay the page out for a view of this size in CSS pixels, with as many
@@ -376,7 +431,19 @@ impl<'a> ChromePage<'a> {
         parameters: Value,
         timeout: Duration,
     ) -> Result<Value, RenderError> {
-        let id = self.send(method, parameters)?;
+        let session = Value::from(self.session.as_deref());
+        self.ask_in(session, method, parameters, timeout)
+    }
+
+    /// The same in a session, or in the browser if that is null.
+    fn ask_in(
+        &mut self,
+        session: Value,
+        method: &str,
+        parameters: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
+        let id = self.send_to(session, method, parameters)?;
         let deadline = Instant::now() + timeout;
         loop {
             let Some(message) = self.next_message(deadline)? else {
@@ -468,6 +535,7 @@ impl<'a> ChromePage<'a> {
             // A frame with a process of its own, which waits too.
             Some("Target.attachedToTarget") if self.session.is_some() => {
                 let session = &parameters["sessionId"];
+                self.frame_sessions.push(session.clone());
                 for (method, parameters) in self.preparation() {
                     self.send_to(session.clone(), method, parameters)?;
                 }
@@ -476,6 +544,10 @@ impl<'a> ChromePage<'a> {
                     "Runtime.runIfWaitingForDebugger",
                     json!({}),
                 )?;
+            }
+            Some("Target.detachedFromTarget") => {
+                let session = &parameters["sessionId"];
+                self.frame_sessions.retain(|other| other != session);
             }
             // The page would wait forever.
             None if self.page_answers.iter().any(|id| message["id"] == *id) => {
@@ -576,8 +648,8 @@ impl<'a> ChromePage<'a> {
 
     /// The commands that a page needs before it loads, and each frame of it with a
     /// process of its own: to ask before it loads something that [`Self::answer_to`]
-    /// and [`Self::login_to`] have to do with, and not to run scripts.  There are
-    /// none if nobody wants any of that.
+    /// and [`Self::login_to`] have to do with, not to run scripts, and to add a style
+    /// sheet.  There are none if nobody wants any of that.
     fn preparation(&self) -> Vec<(&'static str, Value)> {
         let requests = self.requests;
         let mut commands = Vec::new();
@@ -601,6 +673,13 @@ impl<'a> ChromePage<'a> {
             let disabled = json!({ "value": true });
             commands.push(("Emulation.setScriptExecutionDisabled", disabled));
         }
+        if let Some(css) = self.appearance.style_sheet() {
+            let script = Appearance::style_script(&css);
+            let script = json!({ "source": script, "worldName": STYLE_WORLD });
+            // Otherwise the frames do not run it.
+            commands.push(("Page.enable", json!({})));
+            commands.push(("Page.addScriptToEvaluateOnNewDocument", script));
+        }
         if !commands.is_empty() {
             commands.push((
                 "Target.setAutoAttach",
@@ -622,6 +701,49 @@ impl<'a> ChromePage<'a> {
         let last = lines[lines.len().saturating_sub(10)..].join("\n");
         failed(format!("Chrome ended unexpectedly: {last}"))
     }
+}
+
+/// The ids of all frames in an answer of `Page.getFrameTree`.
+fn frames_in(tree: &Value) -> Vec<Value> {
+    let mut frames = vec![tree["frame"]["id"].clone()];
+    let children = tree["childFrames"].as_array();
+    frames.extend(children.into_iter().flatten().flat_map(frames_in));
+    frames
+}
+
+/// Write the settings that DevTools do not know into the profile, which is in `folder`.
+fn write_preferences(folder: &Path, appearance: &Appearance) -> std::io::Result<()> {
+    let mut preferences = json!({});
+    if !appearance.load_images {
+        const BLOCK: u8 = 2;
+        preferences["profile"]["default_content_setting_values"]["images"] = BLOCK.into();
+    }
+    if let Some(size) = appearance.minimum_font_size {
+        preferences["webkit"]["webprefs"]["minimum_font_size"] = size.into();
+    }
+    if let Some(encoding) = appearance.default_encoding {
+        preferences["intl"]["charset_default"] = encoding.into();
+    }
+    std::fs::create_dir(folder)?;
+    std::fs::write(folder.join("Preferences"), preferences.to_string())
+}
+
+/// The same settings as an argument, if there are any.  The small Chrome that is called
+/// `chrome-headless-shell` has no preferences, and the large one forgets these now and
+/// then, such as before a picture.
+fn blink_settings(appearance: &Appearance) -> Option<String> {
+    let mut settings = Vec::new();
+    if !appearance.load_images {
+        // `loadsImagesAutomatically` would still show those of `data:` URLs.
+        settings.push("imagesEnabled=false".to_owned());
+    }
+    if let Some(size) = appearance.minimum_font_size {
+        settings.push(format!("minimumFontSize={size}"));
+    }
+    if let Some(encoding) = appearance.default_encoding {
+        settings.push(format!("defaultTextEncodingName={encoding}"));
+    }
+    (!settings.is_empty()).then(|| format!("--blink-settings={}", settings.join(",")))
 }
 
 /// What a script threw, from the result of `Runtime.evaluate`.

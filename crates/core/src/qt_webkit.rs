@@ -65,6 +65,8 @@ mod ffi {
         minimum_font_size: i32,
         /// Empty leaves the engine's default.
         default_encoding: String,
+        /// The script that adds a style sheet to a page, or empty.
+        style_script: String,
         /// Evaluated in order as soon as the page has loaded.
         run_scripts: Vec<String>,
         /// When not empty, wait until `window.status` is this string.

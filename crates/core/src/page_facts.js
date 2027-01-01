@@ -5,9 +5,11 @@
 // contents.  FIND_NAMES has the names that other pages may link to.  MARK_COLOUR is
 // null where links are the marks.  Otherwise it is a function that gives the colour
 // of a mark for its number, and the links of the page are marked as well.
+// PRINT_BACKGROUNDS says whether the engine prints backgrounds.
 
 (() => {
     const markColour = MARK_COLOUR;
+    const printBackgrounds = PRINT_BACKGROUNDS;
     const findHeadings = FIND_HEADINGS;
     const findNames = FIND_NAMES;
 
@@ -56,7 +58,7 @@
                 !/^(transparent|rgba\(.*, 0\))$/.test(style.backgroundColor);
             // It would start as it was and change bit by bit.
             set('transition', 'none');
-            if (!hasBackground) {
+            if (printBackgrounds && !hasBackground) {
                 set('background-color', colour);
             } else if (style.outlineStyle === 'none') {
                 // Just inside of the box, or around all of its boxes.  A shadow that

@@ -257,6 +257,38 @@ static void add_style(WebKitUserContentManager *content, const char *css) {
     webkit_user_style_sheet_unref(sheet);
 }
 
+/* Load the page the way the user wants it to look. */
+static void apply_appearance(WebKitSettings *settings,
+                             WebKitUserContentManager *content,
+                             const WkAppearance *appearance) {
+    webkit_settings_set_print_backgrounds(settings,
+                                          appearance->print_backgrounds != 0);
+    webkit_settings_set_auto_load_images(settings,
+                                         appearance->load_images != 0);
+    if (appearance->minimum_font_size > 0) {
+        webkit_settings_set_minimum_font_size(
+            settings, (guint32)appearance->minimum_font_size);
+    }
+    if (appearance->default_encoding) {
+        webkit_settings_set_default_charset(settings,
+                                            appearance->default_encoding);
+    }
+    if (!appearance->style_sheet) return;
+    if (webkit_settings_get_enable_javascript(settings)) {
+        WebKitUserScript *script = webkit_user_script_new_for_world(
+            appearance->style_script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kWorld, NULL, NULL);
+        webkit_user_content_manager_add_script(content, script);
+        webkit_user_script_unref(script);
+    } else {
+        WebKitUserStyleSheet *sheet = webkit_user_style_sheet_new(
+            appearance->style_sheet, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+        webkit_user_content_manager_add_style_sheet(content, sheet);
+        webkit_user_style_sheet_unref(sheet);
+    }
+}
+
 /* ── Scripts ─────────────────────────────────────────────────────────────── */
 
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
@@ -512,7 +544,7 @@ static void post_form(WebKitWebView *wv, LoadCtx *ctx, const char *url,
  * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
- * requests is the one of WkPdfOptions.
+ * requests and appearance are those of WkPdfOptions.
  * resources gets the WebKitWebResources of the page by URL, or is NULL.
  * out_script_errors is the one of wk_render_pdf. */
 static int load_page(const char *url, int width, int height,
@@ -520,6 +552,7 @@ static int load_page(const char *url, int width, int height,
                      const char *css,
                      const char *content_rules,
                      const WkRequests *requests,
+                     const WkAppearance *appearance,
                      GHashTable *resources,
                      char **out_script_errors,
                      WebKitWebView **out_wv,
@@ -554,6 +587,7 @@ static int load_page(const char *url, int width, int height,
     /* Without them nothing of the page can run while a script of ours does:
      * see use_screen_styles. */
     webkit_settings_set_enable_javascript_markup(settings, enable_javascript);
+    apply_appearance(settings, content, appearance);
     if (resources) {
         g_signal_connect(wv, "resource-load-started",
                          G_CALLBACK(on_resource_load_started), resources);
@@ -641,6 +675,12 @@ static int load_page(const char *url, int width, int height,
         *out_script_errors = strdup(errors->str);
     }
     g_string_free(errors, TRUE);
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    if (rc == WK_OK && appearance->style_script && enable_javascript) {
+        /* The page may have thrown it away. */
+        g_free(evaluate(wv, loop, appearance->style_script));
+    }
+#endif
     if (rc != WK_OK) {
         close_page(wv, loop);
         return rc;
@@ -907,8 +947,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                        /* The paper is white already.  Headers and footers are
                         * printed on their own, and would cover the page. */
                        TRUE, opts->paper.css, opts->content_rules,
-                       &opts->requests, resources, out_script_errors, &wv,
-                       &loop);
+                       &opts->requests, &opts->appearance, resources,
+                       out_script_errors, &wv, &loop);
     char *unread = NULL;
     char *facts  = NULL;
     if (rc == WK_OK) {
@@ -1139,6 +1179,7 @@ int wk_render_png(const char *url,
                   const WkScripts *scripts,
                   const char *content_rules,
                   const WkRequests *requests,
+                  const WkAppearance *appearance,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors) {
     wk_err_buf[0] = '\0';
@@ -1152,8 +1193,8 @@ int wk_render_png(const char *url,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, scripts, FALSE,
-                       WK_HIDE_SCROLL_BARS, content_rules, requests, NULL,
-                       out_script_errors, &wv, &loop);
+                       WK_HIDE_SCROLL_BARS, content_rules, requests, appearance,
+                       NULL, out_script_errors, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,
