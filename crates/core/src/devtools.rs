@@ -140,7 +140,7 @@ impl<'a> ChromePage<'a> {
         if let Some(proxy) = &requests.proxy {
             args.extend(proxy_arguments(proxy)?);
         }
-        if let Some(settings) = blink_settings(appearance) {
+        if let Some(settings) = blink_settings(appearance, enable_javascript) {
             write_preferences(&directory.path().join("Default"), appearance)?;
             args.push(settings);
         }
@@ -799,8 +799,13 @@ fn proxy_arguments(proxy: &ProxyServer) -> Result<[String; 2], RenderError> {
 /// The same settings as an argument, if there are any.  The small Chrome that is called
 /// `chrome-headless-shell` has no preferences, and the large one forgets these now and
 /// then, such as before a picture.
-fn blink_settings(appearance: &Appearance) -> Option<String> {
+fn blink_settings(appearance: &Appearance, enable_javascript: bool) -> Option<String> {
     let mut settings = Vec::new();
+    if !enable_javascript {
+        // DevTools tell each frame with a process of its own too, but now and then that
+        // comes after its scripts have run.  See `ChromePage::preparation`.
+        settings.push("scriptEnabled=false".to_owned());
+    }
     if !appearance.load_images {
         // `loadsImagesAutomatically` would still show those of `data:` URLs.
         settings.push("imagesEnabled=false".to_owned());
