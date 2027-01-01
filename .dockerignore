@@ -1,5 +1,7 @@
-# Only what the Dockerfile copies.
+# Only what the build needs.  The binaries contain AUTHORS and LICENSE.
 *
+!AUTHORS
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !crates

@@ -1,15 +1,12 @@
 mod objects;
+mod stdin_args;
 
-use clap::Parser;
+use std::ffi::OsString;
+
+use clap::{CommandFactory, Parser};
 use objects::{Kind, ObjectArgs, TOC_OPTIONS};
-use wkhtmltopdf_settings::{LogLevel, Orientation, PageSize, Proxy, UnitReal};
-
-/// Builds with Qt WebEngine use it unless told otherwise.
-const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
-    "qt"
-} else {
-    "webkit"
-};
+use wkhtmltopdf_cli::{pairs, CommonOptions, Help};
+use wkhtmltopdf_settings::{Orientation, PageSize, UnitReal};
 
 /// Convert one or more HTML pages into a PDF document.
 ///
@@ -22,8 +19,8 @@ const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
 #[command(
     name = "wkhtmltopdf",
     version,
+    disable_help_flag = true,
     about = "Convert HTML to PDF using Webkit",
-    args_override_self = true,
     override_usage = "wkhtmltopdf [OPTION]... [OBJECT [OPTION]...]... <output file>",
     long_about = "Converts one or more HTML pages into a PDF document.\n\
                   \n\
@@ -41,12 +38,11 @@ const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
                   for stdin or stdout."
 )]
 pub struct Cli {
-    // -----------------------------------------------------------------------
-    // Global options
-    // -----------------------------------------------------------------------
-    /// Rendering backend: qt (Qt WebEngine, in builds with the qt-webkit feature), webkit (native WebKit), chrome (headless Chrome), or printpdf (pure Rust).
-    #[arg(long, value_name = "backend", value_parser = ["qt", "webkit", "chrome", "printpdf"], default_value = DEFAULT_BACKEND)]
-    pub backend: String,
+    #[command(flatten)]
+    pub help: Help,
+
+    #[command(flatten)]
+    pub common: CommonOptions,
 
     /// Collate when printing multiple copies (default: enabled).
     #[arg(long, overrides_with = "no_collate")]
@@ -56,16 +52,12 @@ pub struct Cli {
     #[arg(long = "no-collate", overrides_with = "collate")]
     pub no_collate: bool,
 
-    /// Read and write cookies from and to the supplied cookie jar file.
-    #[arg(long, value_name = "path")]
-    pub cookie_jar: Option<String>,
-
     /// Number of copies to print into the PDF file [default: 1].
     #[arg(long, value_name = "number")]
     pub copies: Option<u32>,
 
     /// Change the DPI explicitly (this has no effect on X11 based systems) [default: 96].
-    #[arg(long, value_name = "dpi")]
+    #[arg(long, short = 'd', value_name = "dpi")]
     pub dpi: Option<i32>,
 
     /// PDF will be generated in grayscale.
@@ -79,10 +71,6 @@ pub struct Cli {
     /// When jpeg compressing images use this quality [default: 94].
     #[arg(long, value_name = "integer")]
     pub image_quality: Option<i32>,
-
-    /// Set log level to: none, error, warn, info or debug [default: warn].
-    #[arg(long, value_name = "level")]
-    pub log_level: Option<LogLevel>,
 
     /// Generates lower quality pdf/ps. Useful to shrink the result document space.
     #[arg(long, short = 'l')]
@@ -124,17 +112,13 @@ pub struct Cli {
     #[arg(long = "no-pdf-compression")]
     pub no_pdf_compression: bool,
 
-    /// Be less verbose (sets log level to none).
-    #[arg(long, short = 'q')]
-    pub quiet: bool,
+    /// Read command lines from stdin, and add each to the arguments given here.
+    #[arg(long)]
+    pub read_args_from_stdin: bool,
 
     /// The title of the generated pdf file (The title of the first document is used if not specified).
     #[arg(long, value_name = "text")]
     pub title: Option<String>,
-
-    /// Use the X server (some plugins and other stuff might not work without X11).
-    #[arg(long)]
-    pub use_xserver: bool,
 
     /// Set viewport size if you are rendering a highly dynamic page e.g. 1280x1024.
     #[arg(long, value_name = "size")]
@@ -165,22 +149,17 @@ pub struct Cli {
     pub page_offset: Option<i32>,
 
     /// Resolve relative external links into absolute links [default: enabled].
-    #[arg(long, overrides_with = "no_resolve_relative_links")]
+    #[arg(long, overrides_with = "keep_relative_links")]
     pub resolve_relative_links: bool,
 
-    /// Do not resolve relative external links into absolute links.
+    /// Keep relative external links as relative external links.
+    // The other name is from before this port knew that of the original.
     #[arg(
-        long = "no-resolve-relative-links",
+        long,
+        alias = "no-resolve-relative-links",
         overrides_with = "resolve_relative_links"
     )]
-    pub no_resolve_relative_links: bool,
-
-    // -----------------------------------------------------------------------
-    // Page object options (applied to all page objects)
-    // -----------------------------------------------------------------------
-    /// Allow local pages to use this file, or the files in this folder, and no others (repeatable).
-    #[arg(long, value_name = "path")]
-    pub allow: Vec<String>,
+    pub keep_relative_links: bool,
 
     /// Do print background [default: enabled].
     #[arg(long, overrides_with = "no_background")]
@@ -189,45 +168,6 @@ pub struct Cli {
     /// Do not print background.
     #[arg(long = "no-background", overrides_with = "background")]
     pub no_background: bool,
-
-    /// Bypass proxy for host (repeatable).
-    #[arg(long, value_name = "value")]
-    pub bypass_proxy_for: Vec<String>,
-
-    /// Web cache directory.
-    #[arg(long, value_name = "path")]
-    pub cache_dir: Option<String>,
-
-    /// Set an additional cookie (repeatable), value should be url encoded.
-    #[arg(long, value_names = ["name", "value"], num_args = 2)]
-    pub cookie: Vec<String>,
-
-    /// Set an additional HTTP header (repeatable).
-    #[arg(long, value_names = ["name", "value"], num_args = 2)]
-    pub custom_header: Vec<String>,
-
-    /// Add HTTP headers specified by --custom-header for each resource request.
-    #[arg(long, overrides_with = "no_custom_header_propagation")]
-    pub custom_header_propagation: bool,
-
-    /// Do not add HTTP headers specified by --custom-header for each resource request.
-    #[arg(
-        long = "no-custom-header-propagation",
-        overrides_with = "custom_header_propagation"
-    )]
-    pub no_custom_header_propagation: bool,
-
-    /// Show javascript debugging output.
-    #[arg(long, overrides_with = "no_debug_javascript")]
-    pub debug_javascript: bool,
-
-    /// Do not show javascript debugging output \[default\].
-    #[arg(long = "no-debug-javascript", overrides_with = "debug_javascript")]
-    pub no_debug_javascript: bool,
-
-    /// Set the default text encoding, for input.
-    #[arg(long, value_name = "encoding")]
-    pub encoding: Option<String>,
 
     /// Do not make links to remote web pages.
     #[arg(
@@ -247,17 +187,9 @@ pub struct Cli {
     #[arg(long = "enable-forms", overrides_with = "disable_forms")]
     pub enable_forms: bool,
 
-    /// Do not turn HTML form fields into pdf form fields \[default\].
+    /// Do not turn HTML form fields into pdf form fields [default: disabled].
     #[arg(long = "disable-forms", overrides_with = "enable_forms")]
     pub disable_forms: bool,
-
-    /// Do load or print images [default: enabled].
-    #[arg(long, overrides_with = "no_images")]
-    pub images: bool,
-
-    /// Do not load or print images.
-    #[arg(long = "no-images", overrides_with = "images")]
-    pub no_images: bool,
 
     /// Do not make local links [default: enabled].
     #[arg(
@@ -273,44 +205,6 @@ pub struct Cli {
     )]
     pub enable_internal_links: bool,
 
-    /// Do not allow web pages to run javascript.
-    #[arg(long = "disable-javascript", overrides_with = "enable_javascript")]
-    pub disable_javascript: bool,
-
-    /// Do allow web pages to run javascript [default: enabled].
-    #[arg(long = "enable-javascript", overrides_with = "disable_javascript")]
-    pub enable_javascript: bool,
-
-    /// Wait some milliseconds for javascript finish [default: 200].
-    #[arg(long, value_name = "msec")]
-    pub javascript_delay: Option<u32>,
-
-    /// Specify how to handle pages that fail to load: abort, ignore or skip [default: abort].
-    #[arg(long, value_name = "handler", value_parser = ["abort", "ignore", "skip"])]
-    pub load_error_handling: Option<String>,
-
-    /// Specify how to handle media files that fail to load: abort, ignore or skip [default: ignore].
-    #[arg(long, value_name = "handler", value_parser = ["abort", "ignore", "skip"])]
-    pub load_media_error_handling: Option<String>,
-
-    /// Do not allowed conversion of a local file to read in other local files, unless explicitly allowed with --allow.
-    #[arg(
-        long = "disable-local-file-access",
-        overrides_with = "enable_local_file_access"
-    )]
-    pub disable_local_file_access: bool,
-
-    /// Allowed conversion of a local file to read in other local files [default: enabled, unless --allow is given].
-    #[arg(
-        long = "enable-local-file-access",
-        overrides_with = "disable_local_file_access"
-    )]
-    pub enable_local_file_access: bool,
-
-    /// Minimum font size [default: none].
-    #[arg(long, value_name = "int")]
-    pub minimum_font_size: Option<i32>,
-
     /// Do not include the page in the table of contents and outlines.
     #[arg(long = "exclude-from-outline", overrides_with = "include_in_outline")]
     pub exclude_from_outline: bool,
@@ -319,26 +213,6 @@ pub struct Cli {
     #[arg(long = "include-in-outline", overrides_with = "exclude_from_outline")]
     pub include_in_outline: bool,
 
-    /// HTTP Authentication password.
-    #[arg(long, value_name = "password")]
-    pub password: Option<String>,
-
-    /// Enable installed plugins (plugins will likely not work).
-    #[arg(long = "enable-plugins", overrides_with = "disable_plugins")]
-    pub enable_plugins: bool,
-
-    /// Disable installed plugins [default: disabled].
-    #[arg(long = "disable-plugins", overrides_with = "enable_plugins")]
-    pub disable_plugins: bool,
-
-    /// Add an additional post field (repeatable).
-    #[arg(long, value_names = ["name", "value"], num_args = 2)]
-    pub post: Vec<String>,
-
-    /// Post a file (repeatable).
-    #[arg(long, value_names = ["name", "path"], num_args = 2)]
-    pub post_file: Vec<String>,
-
     /// Use print media-type instead of screen.
     #[arg(long, overrides_with = "no_print_media_type")]
     pub print_media_type: bool,
@@ -346,41 +220,6 @@ pub struct Cli {
     /// Do not use print media-type instead of screen [default: disabled].
     #[arg(long = "no-print-media-type", overrides_with = "print_media_type")]
     pub no_print_media_type: bool,
-
-    /// Use a proxy.
-    #[arg(long, value_name = "proxy")]
-    pub proxy: Option<Proxy>,
-
-    /// Do lookups for hostnames through the proxy.
-    #[arg(long, overrides_with = "no_proxy_hostname_lookup")]
-    pub proxy_hostname_lookup: bool,
-
-    /// Do not lookups for hostnames through the proxy \[default\].
-    #[arg(
-        long = "no-proxy-hostname-lookup",
-        overrides_with = "proxy_hostname_lookup"
-    )]
-    pub no_proxy_hostname_lookup: bool,
-
-    /// Verify the SSL peer certificate [default: enabled].
-    #[arg(long = "ssl-verify-peer", overrides_with = "no_ssl_verify_peer")]
-    pub ssl_verify_peer: bool,
-
-    /// Do not verify the SSL peer certificate (insecure).
-    #[arg(long = "no-ssl-verify-peer", overrides_with = "ssl_verify_peer")]
-    pub no_ssl_verify_peer: bool,
-
-    /// Verify the SSL certificate hostname [default: enabled].
-    #[arg(long = "ssl-verify-host", overrides_with = "no_ssl_verify_host")]
-    pub ssl_verify_host: bool,
-
-    /// Do not verify the SSL certificate hostname (insecure).
-    #[arg(long = "no-ssl-verify-host", overrides_with = "ssl_verify_host")]
-    pub no_ssl_verify_host: bool,
-
-    /// Run this additional javascript after the page is done loading (repeatable).
-    #[arg(long, value_name = "js")]
-    pub run_script: Vec<String>,
 
     /// Disable the intelligent shrinking strategy used by WebKit that makes the pixel/dpi ratio non-constant.
     #[arg(
@@ -396,26 +235,6 @@ pub struct Cli {
     )]
     pub enable_smart_shrinking: bool,
 
-    /// Path to the ssl client cert public key in OpenSSL PEM format.
-    #[arg(long, value_name = "path")]
-    pub ssl_crt_path: Option<String>,
-
-    /// Password to ssl client cert private key.
-    #[arg(long, value_name = "password")]
-    pub ssl_key_password: Option<String>,
-
-    /// Path to ssl client cert private key in OpenSSL PEM format.
-    #[arg(long, value_name = "path")]
-    pub ssl_key_path: Option<String>,
-
-    /// Stop slow running javascripts [default: enabled].
-    #[arg(long, overrides_with = "no_stop_slow_scripts")]
-    pub stop_slow_scripts: bool,
-
-    /// Do not stop slow running javascripts.
-    #[arg(long = "no-stop-slow-scripts", overrides_with = "stop_slow_scripts")]
-    pub no_stop_slow_scripts: bool,
-
     /// Disable the TOC back-link from each header.
     #[arg(
         long = "disable-toc-back-links",
@@ -430,25 +249,14 @@ pub struct Cli {
     )]
     pub enable_toc_back_links: bool,
 
-    /// Specify a user style sheet, to load with every page.
-    #[arg(long, value_name = "url")]
-    pub user_style_sheet: Option<String>,
-
-    /// HTTP Authentication username.
-    #[arg(long, value_name = "username")]
-    pub username: Option<String>,
-
-    /// Wait until window.status is equal to this string before rendering page.
-    #[arg(long, value_name = "window-status")]
-    pub window_status: Option<String>,
-
-    /// Use this zoom factor [default: 1].
-    #[arg(long, value_name = "float")]
-    pub zoom: Option<f64>,
-
     // -----------------------------------------------------------------------
     // Header options
     // -----------------------------------------------------------------------
+    /// Add a header with the name of the page and the page number, short for `--header-left '[webpage]' --header-right '[page]/[toPage]' --margin-top 2cm --header-line`.
+    // What it is short for is put in its place, see [`objects`].
+    #[arg(long)]
+    pub default_header: bool,
+
     /// Centered header text.
     #[arg(long, value_name = "text")]
     pub header_center: Option<String>,
@@ -570,7 +378,7 @@ pub struct Cli {
     // -----------------------------------------------------------------------
     // Replace option
     // -----------------------------------------------------------------------
-    /// Replace \[name\] with value in headers and footers (repeatable).
+    /// Replace `[name]` with value in headers and footers (repeatable).
     #[arg(long, value_names = ["name", "value"], num_args = 2)]
     pub replace: Vec<String>,
 
@@ -584,53 +392,61 @@ pub struct Cli {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
-    // The options for the whole document can be anywhere.
-    let cli = objects::parse_all(&args).unwrap_or_else(|e| e.exit());
-
-    // --dump-default-toc-xsl: print the default XSL stylesheet and exit.
-    if cli.dump_default_toc_xsl {
-        print!("{}", wkhtmltopdf_pdf::default_toc_xsl(&Default::default()));
-        return;
+    if let Err(message) = run(&args) {
+        eprintln!("{message}");
+        std::process::exit(1);
     }
+}
 
-    let objects = objects::parse_objects(&args).unwrap_or_else(|e| e.exit());
-    let output = objects.output;
+fn run(args: &[OsString]) -> Result<(), String> {
+    let cli = parse(args);
+    if !cli.read_args_from_stdin {
+        return convert(args, &cli);
+    }
+    // One document after the other, so that whoever writes the lines can wait
+    // for each.  As in the original, the first one that fails is the last.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // This leaves stdin unlocked, for a page that is read from there.
+        let length = std::io::stdin().read_line(&mut line);
+        if length.map_err(|e| format!("error reading stdin: {e}"))? == 0 {
+            return Ok(());
+        }
+        let more = stdin_args::split_line(&line);
+        let args: Vec<_> = args
+            .iter()
+            .cloned()
+            .chain(more.into_iter().map(OsString::from))
+            .collect();
+        convert(&args, &parse(&args))?;
+    }
+}
 
-    // Build global settings from CLI flags.
-    let global = build_global(&cli);
+/// Read the options, and show the text that one of them asks for.
+fn parse(args: &[OsString]) -> Cli {
+    // The options for the whole document can be anywhere.
+    let cli = objects::parse_all(args).unwrap_or_else(|e| wkhtmltopdf_cli::exit(&e));
+    let text = if cli.dump_default_toc_xsl {
+        Some(wkhtmltopdf_pdf::default_toc_xsl(&Default::default()))
+    } else {
+        cli.help.text(&mut Cli::command())
+    };
+    if let Some(text) = text {
+        wkhtmltopdf_cli::show(&text);
+    }
+    cli
+}
 
-    // Select rendering backend.
-    let backend =
-        wkhtmltopdf_settings::RenderBackend::from_name(&cli.backend).expect("clap knows the names");
-
-    let mut converter = wkhtmltopdf_pdf::PdfConverter::with_backend(global, backend);
+/// Make the document that a command line asks for.
+fn convert(args: &[OsString], cli: &Cli) -> Result<(), String> {
+    let objects = objects::parse_objects(args).unwrap_or_else(|e| wkhtmltopdf_cli::exit(&e));
+    let backend = cli.common.backend();
+    let mut converter = wkhtmltopdf_pdf::PdfConverter::with_backend(build_global(cli), backend);
     for object in &objects.objects {
         converter.add_object(build_object(object));
     }
-
-    // Run the conversion.
-    use wkhtmltopdf_core::Converter;
-    let shows_warnings = converter.global().log_level >= LogLevel::Warn;
-    let show = |warnings: Vec<String>| {
-        for warning in warnings.iter().filter(|_| shows_warnings) {
-            eprintln!("Warning: {warning}");
-        }
-    };
-    show(converter.warnings());
-    let pdf_bytes = match converter.convert() {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    };
-    show(converter.page_warnings());
-
-    // Write output file.
-    if let Err(e) = wkhtmltopdf_core::io::write_document(&output, &pdf_bytes) {
-        eprintln!("error writing output file '{output}': {e}");
-        std::process::exit(1);
-    }
+    wkhtmltopdf_cli::convert(&converter, cli.common.log_level(), &objects.output)
 }
 
 /// Build [`wkhtmltopdf_settings::PdfGlobal`] from the parsed CLI arguments.
@@ -658,7 +474,7 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     if cli.lowquality {
         g.resolution = PrintResolution::ScreenResolution;
     }
-    if cli.use_xserver {
+    if cli.common.use_xserver {
         g.use_graphics = true;
     }
 
@@ -683,12 +499,7 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
         g.collate = true;
     }
 
-    // Log level
-    if cli.quiet {
-        g.log_level = LogLevel::None;
-    } else if let Some(level) = cli.log_level {
-        g.log_level = level;
-    }
+    g.log_level = cli.common.log_level();
 
     // Margins
     g.margin.top = cli.margin_top.clone();
@@ -721,7 +532,7 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     }
 
     // Links
-    if cli.no_resolve_relative_links {
+    if cli.keep_relative_links {
         g.resolve_relative_links = false;
     }
 
@@ -741,9 +552,7 @@ fn build_global(cli: &Cli) -> wkhtmltopdf_settings::PdfGlobal {
     }
 
     // Load settings
-    if let Some(ref c) = cli.cookie_jar {
-        g.load.cookie_jar = Some(c.clone());
-    }
+    g.load.cookie_jar = cli.common.cookie_jar.clone();
 
     g
 }
@@ -770,7 +579,7 @@ fn build_object(object: &ObjectArgs) -> wkhtmltopdf_settings::PdfObject {
 
 /// The settings of an object that follow from its options.
 fn build_options(cli: &Cli) -> wkhtmltopdf_settings::PdfObject {
-    use wkhtmltopdf_settings::{LoadErrorHandling, PdfObject, PostItem};
+    use wkhtmltopdf_settings::PdfObject;
 
     let mut obj = PdfObject {
         header: build_header_footer(
@@ -798,131 +607,16 @@ fn build_options(cli: &Cli) -> wkhtmltopdf_settings::PdfObject {
         ..Default::default()
     };
 
-    // Web settings
+    cli.common.apply(&mut obj.web, &mut obj.load);
     if cli.no_background {
         obj.web.background = false;
-    }
-    if cli.no_images {
-        obj.web.load_images = false;
-    }
-    if cli.disable_javascript {
-        obj.web.enable_javascript = false;
     }
     if cli.disable_smart_shrinking {
         obj.web.enable_intelligent_shrinking = false;
     }
-    if let Some(s) = cli.minimum_font_size {
-        obj.web.minimum_font_size = Some(s);
-    }
-    if let Some(ref enc) = cli.encoding {
-        obj.web.default_encoding = Some(enc.clone());
-    }
-    if let Some(ref css) = cli.user_style_sheet {
-        obj.web.user_style_sheet = Some(css.clone());
-    }
-    if cli.enable_plugins {
-        obj.web.enable_plugins = true;
-    }
-
-    // Load settings
-    if let Some(ref u) = cli.username {
-        obj.load.username = Some(u.clone());
-    }
-    if let Some(ref p) = cli.password {
-        obj.load.password = Some(p.clone());
-    }
-    if let Some(ms) = cli.javascript_delay {
-        obj.load.js_delay = ms;
-    }
-    if let Some(z) = cli.zoom {
-        obj.load.zoom = z;
-    }
-    if let Some(ref ws) = cli.window_status {
-        obj.load.window_status = Some(ws.clone());
-    }
-    if let Some(ref h) = cli.load_error_handling {
-        obj.load.load_error_handling = match h.as_str() {
-            "skip" => LoadErrorHandling::Skip,
-            "ignore" => LoadErrorHandling::Ignore,
-            _ => LoadErrorHandling::Abort,
-        };
-    }
-    if let Some(ref h) = cli.load_media_error_handling {
-        obj.load.media_load_error_handling = match h.as_str() {
-            "abort" => LoadErrorHandling::Abort,
-            "skip" => LoadErrorHandling::Skip,
-            _ => LoadErrorHandling::Ignore,
-        };
-    }
     if cli.print_media_type {
         obj.load.print_media_type = true;
     }
-    if cli.debug_javascript {
-        obj.load.debug_javascript = true;
-    }
-    if cli.proxy_hostname_lookup {
-        obj.load.proxy_hostname_lookup = true;
-    }
-    // As in the original, --allow means nothing when every file is allowed.
-    if !cli.enable_local_file_access {
-        obj.load.block_local_file_access = cli.disable_local_file_access || !cli.allow.is_empty();
-        obj.load.allowed = cli.allow.clone();
-    }
-    if cli.no_stop_slow_scripts {
-        obj.load.stop_slow_scripts = false;
-    }
-    if let Some(ref c) = cli.cache_dir {
-        obj.load.cache_dir = Some(c.clone());
-    }
-    if let Some(ref key) = cli.ssl_key_path {
-        obj.load.client_ssl_key_path = Some(key.clone());
-    }
-    if let Some(ref pw) = cli.ssl_key_password {
-        obj.load.client_ssl_key_password = Some(pw.clone());
-    }
-    if let Some(ref crt) = cli.ssl_crt_path {
-        obj.load.client_ssl_crt_path = Some(crt.clone());
-    }
-    if cli.custom_header_propagation {
-        obj.load.repeat_custom_headers = true;
-    }
-    // Proxy
-    if let Some(proxy) = &cli.proxy {
-        obj.load.proxy = proxy.clone();
-    }
-    // SSL verification
-    if cli.no_ssl_verify_peer {
-        obj.load.ssl_verify_peer = false;
-    }
-    if cli.no_ssl_verify_host {
-        obj.load.ssl_verify_host = false;
-    }
-    // Custom headers (pairs)
-    obj.load
-        .custom_headers
-        .extend(collect_pairs(&cli.custom_header, "--custom-header"));
-    // Cookies (pairs)
-    obj.load
-        .cookies
-        .extend(collect_pairs(&cli.cookie, "--cookie"));
-    // Form fields and files to post (pairs)
-    for (items, flag, file) in [
-        (&cli.post, "--post", false),
-        (&cli.post_file, "--post-file", true),
-    ] {
-        let pairs = collect_pairs(items, flag);
-        obj.load.post.extend(
-            pairs
-                .into_iter()
-                .map(|(name, value)| PostItem { name, value, file }),
-        );
-    }
-    // Run scripts
-    obj.load.run_script.extend(cli.run_script.iter().cloned());
-    // Bypass proxy hosts
-    obj.load
-        .bypass_proxy_for_hosts
-        .extend(cli.bypass_proxy_for.iter().cloned());
 
     // Links
     if cli.disable_external_links {
@@ -940,9 +634,7 @@ fn build_options(cli: &Cli) -> wkhtmltopdf_settings::PdfObject {
         obj.include_in_outline = false;
     }
 
-    // Text replacements (pairs)
-    obj.replacements
-        .extend(collect_pairs(&cli.replace, "--replace"));
+    obj.replacements = pairs(&cli.replace);
 
     // TOC settings
     if cli.disable_dotted_lines {
@@ -1012,35 +704,11 @@ fn build_header_footer(
     hf
 }
 
-// ---------------------------------------------------------------------------
-// Parsing helpers
-// ---------------------------------------------------------------------------
-
-/// Collect `(name, value)` string pairs from a flat list.
-///
-/// Clap guarantees that multi-value args with `num_args = 2` always produce
-/// an even-length list; this helper handles the general case and emits a
-/// warning to stderr for any trailing unpaired element.
-fn collect_pairs(items: &[String], flag: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::with_capacity(items.len() / 2);
-    let mut iter = items.iter();
-    loop {
-        match (iter.next(), iter.next()) {
-            (Some(k), Some(v)) => pairs.push((k.clone(), v.clone())),
-            (Some(k), None) => {
-                eprintln!("warning: {flag} '{k}' has no matching value and will be ignored");
-                break;
-            }
-            _ => break,
-        }
-    }
-    pairs
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+    use wkhtmltopdf_settings::LogLevel;
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("argument parsing failed")
@@ -1068,7 +736,7 @@ mod tests {
     #[test]
     fn quiet_flag() {
         let cli = parse(&["wkhtmltopdf", "-q", "in.html", "out.pdf"]);
-        assert!(cli.quiet);
+        assert!(cli.common.quiet);
     }
 
     #[test]
@@ -1092,7 +760,7 @@ mod tests {
     #[test]
     fn log_level_none() {
         let cli = parse(&["wkhtmltopdf", "--log-level", "none", "in.html", "out.pdf"]);
-        assert_eq!(cli.log_level, Some(LogLevel::None));
+        assert_eq!(cli.common.log_level, Some(LogLevel::None));
     }
 
     #[test]
@@ -1177,7 +845,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(cli.cookie, vec!["name", "val"]);
+        assert_eq!(cli.common.cookie, vec!["name", "val"]);
     }
 
     #[test]
@@ -1190,7 +858,7 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(cli.custom_header, vec!["X-Auth", "token123"]);
+        assert_eq!(cli.common.custom_header, vec!["X-Auth", "token123"]);
     }
 
     #[test]
@@ -1202,13 +870,13 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert_eq!(cli.load_error_handling.as_deref(), Some("ignore"));
+        assert_eq!(cli.common.load_error_handling.as_deref(), Some("ignore"));
     }
 
     #[test]
     fn zoom_option() {
         let cli = parse(&["wkhtmltopdf", "--zoom", "1.5", "in.html", "out.pdf"]);
-        assert!((cli.zoom.unwrap() - 1.5).abs() < f64::EPSILON);
+        assert!((cli.common.zoom.unwrap() - 1.5).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1257,8 +925,8 @@ mod tests {
             "in.html",
             "out.pdf",
         ]);
-        assert!(cli.disable_javascript);
-        assert_eq!(cli.javascript_delay, Some(500));
+        assert!(cli.common.disable_javascript);
+        assert_eq!(cli.common.javascript_delay, Some(500));
     }
 
     #[test]
@@ -1402,7 +1070,7 @@ mod tests {
     #[test]
     fn no_ssl_verify_peer_flag() {
         let cli = parse(&["wkhtmltopdf", "--no-ssl-verify-peer", "in.html", "out.pdf"]);
-        assert!(cli.no_ssl_verify_peer);
+        assert!(cli.common.no_ssl_verify_peer);
         let obj = build_options(&cli);
         assert!(!obj.load.ssl_verify_peer);
     }
@@ -1410,7 +1078,7 @@ mod tests {
     #[test]
     fn no_ssl_verify_host_flag() {
         let cli = parse(&["wkhtmltopdf", "--no-ssl-verify-host", "in.html", "out.pdf"]);
-        assert!(cli.no_ssl_verify_host);
+        assert!(cli.common.no_ssl_verify_host);
         let obj = build_options(&cli);
         assert!(!obj.load.ssl_verify_host);
     }
@@ -1431,35 +1099,6 @@ mod tests {
         assert_eq!(obj.load.proxy.port, Some(8080));
         assert_eq!(obj.load.proxy.username.as_deref(), Some("user"));
         assert_eq!(obj.load.proxy.password.as_deref(), Some("pass"));
-    }
-
-    // -----------------------------------------------------------------------
-    // collect_pairs helper
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn collect_pairs_even_list() {
-        let items: Vec<String> = vec!["k1".into(), "v1".into(), "k2".into(), "v2".into()];
-        let pairs = collect_pairs(&items, "--flag");
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0], ("k1".into(), "v1".into()));
-        assert_eq!(pairs[1], ("k2".into(), "v2".into()));
-    }
-
-    #[test]
-    fn collect_pairs_empty_list() {
-        let items: Vec<String> = vec![];
-        let pairs = collect_pairs(&items, "--flag");
-        assert!(pairs.is_empty());
-    }
-
-    #[test]
-    fn collect_pairs_single_pair() {
-        let items: Vec<String> = vec!["name".into(), "value".into()];
-        let pairs = collect_pairs(&items, "--flag");
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].0, "name");
-        assert_eq!(pairs[0].1, "value");
     }
 
     // -----------------------------------------------------------------------
