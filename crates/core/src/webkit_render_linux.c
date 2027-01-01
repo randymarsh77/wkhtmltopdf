@@ -37,17 +37,7 @@ static gboolean gtk_inited = FALSE;
 
 static int ensure_gtk(void) {
     if (gtk_inited) return 0;
-    /* Xvfb starts anew when its last client has left, and refuses whoever
-     * comes at that moment: another conversion, where many share a display.
-     * Without a display at all there is nothing to wait for. */
-    gboolean has_display = g_getenv("DISPLAY") || g_getenv("WAYLAND_DISPLAY");
-    for (int attempt = 0; attempt < 10 && !gtk_inited; attempt++) {
-        if (attempt > 0) {
-            if (!has_display) break;
-            g_usleep(100 * 1000);
-        }
-        gtk_inited = gtk_init_check(NULL, NULL);
-    }
+    gtk_inited = gtk_init_check(NULL, NULL);
     if (!gtk_inited) {
         snprintf(wk_err_buf, sizeof(wk_err_buf),
                  "GTK init failed – no display available? "

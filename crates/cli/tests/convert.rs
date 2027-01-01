@@ -858,15 +858,20 @@ fn a_local_page_cannot_read_what_a_server_does_not_share() {
     let body = format!(
         "<iframe id=frame style='display:none' src='{server}/frame.html'></iframe>\
          <p id=p></p><p id=q></p><script>\
-         onload = async () => {{\
+         onload = () => {{\
            try {{ p.textContent = frame.contentDocument.title }}\
            catch {{ p.textContent = 'Denied' }}\
-           try {{ q.textContent = await (await fetch('{server}/data.txt')).text() }}\
-           catch {{ q.textContent = 'Denied' }}\
+           try {{\
+             const request = new XMLHttpRequest();\
+             request.open('GET', '{server}/data.txt', false);\
+             request.send();\
+             q.textContent = request.responseText;\
+           }} catch {{ q.textContent = 'Denied' }}\
          }}</script>"
     );
+    // The page waits for the request, so no delay is needed, which could be too short.
     for backend in backends() {
-        let doc = page_pdf(&backend, &["--javascript-delay", "1000"], &body);
+        let doc = page_pdf(&backend, &[], &body);
         assert_eq!(text(&doc, 1), "DeniedDenied", "{backend}");
     }
 }
@@ -2292,6 +2297,53 @@ fn a_page_is_printed_when_all_of_its_frames_have_loaded() {
             assert!(words.contains(part), "{backend}: no {part} in {words}");
         }
     }
+}
+
+/// Xvfb refuses clients while it starts anew, after its last one has left.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_display_that_refuses_is_asked_again() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    if !backends().iter().any(|backend| backend == "webkit") {
+        return;
+    }
+    // A display that refuses everyone.
+    let sockets = Path::new("/tmp/.X11-unix");
+    std::fs::create_dir_all(sockets).expect("the folder of displays");
+    let display = 4000 + std::process::id() % 1000;
+    let socket = sockets.join(format!("X{display}"));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("a display");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            drop(client);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Hello");
+    let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+        .args(["--backend", "webkit"])
+        .args([&page, &pages.output("out.pdf")])
+        .env("DISPLAY", format!(":{display}"))
+        .env("GDK_BACKEND", "x11")
+        .output()
+        .expect("run wkhtmltopdf");
+    std::fs::remove_file(&socket).expect("remove the display");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("no display"),
+        "{error}"
+    );
+    // Once or twice for each try.
+    let asked = asked.load(Ordering::Relaxed);
+    assert!(asked > 4, "asked {asked} times");
 }
 
 /// A page that uses files in two folders, `assets` and `secret`, in all the ways
