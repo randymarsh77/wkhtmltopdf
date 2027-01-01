@@ -5,6 +5,7 @@
 //!
 //! It also provides [`chrome_print_to_pdf`], which prints a page to PDF.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -189,6 +190,8 @@ pub struct ChromePdfOptions {
     pub print_media_type: bool,
     /// Find the headings: see [`PageFacts::headings`].
     pub find_headings: bool,
+    /// Find what has these names: see [`PageFacts::names`].
+    pub find_names: BTreeSet<String>,
 }
 
 impl Default for ChromePdfOptions {
@@ -203,6 +206,7 @@ impl Default for ChromePdfOptions {
             generate_tagged_pdf: false,
             print_media_type: false,
             find_headings: false,
+            find_names: BTreeSet::new(),
         }
     }
 }
@@ -229,7 +233,11 @@ pub fn chrome_print_to_pdf(
         Duration::from_millis(opts.js_delay.into()),
     )?;
 
-    let facts = page.evaluate(&page_facts_script(Marks::Links, opts.find_headings))?;
+    let facts = page.evaluate(&page_facts_script(
+        Marks::Links,
+        opts.find_headings,
+        &opts.find_names,
+    ))?;
     let facts = PageFacts::read(
         facts.as_str().unwrap_or_default(),
         &opts.scale,

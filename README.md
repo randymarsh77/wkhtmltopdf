@@ -125,8 +125,15 @@ documents and within the page.  With `webkit`, some are missing:
 * those that have both a background and an `outline`, in the same cases as the
   first.
 
-A link from one input to another one leads to its URL, and not, as in the
-original, to its page in the PDF.
+A link from one input to another one leads to its page in the PDF, as in the
+original, and to the right place on it if the link has a name after a `#`.  A name
+that is not there has no link.  An input is loaded and printed a second time when
+another one links to a name in it that its HTML does not show: when a script makes
+the link, or when a page from the network links back to an earlier input.
+
+`--disable-internal-links` leaves out the links within the PDF, and
+`--disable-external-links` the others.  Both are for the links of the pages and not
+for those in headers, footers and the table of contents.
 
 ### Local files
 

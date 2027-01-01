@@ -3,19 +3,29 @@
 use lopdf::{dictionary, Document, Error, Object, ObjectId, StringFormat};
 use wkhtmltopdf_core::renderer::{LinkTarget, PageFacts};
 
-use crate::marks::{self, place, Area};
+use crate::marks::{self, place, Area, Place};
 use crate::scale::inherited;
 
-/// Write the links of a page into the PDF that was printed of it, and give the
-/// areas of its headings, and then of its anchors.
-pub(crate) fn add_links(doc: &mut Document, facts: &PageFacts) -> Result<Vec<Vec<Area>>, Error> {
+/// Where things of a page are in the PDF that was printed of it.
+pub(crate) struct Areas {
+    /// Those of its headings, and then of its anchors.
+    pub(crate) headings: Vec<Vec<Area>>,
+    /// Those of the elements that [`LinkTarget::Element`] counts.
+    pub(crate) elements: Vec<Vec<Area>>,
+}
+
+/// Write the links of a page into the PDF that was printed of it.
+pub(crate) fn add_links(doc: &mut Document, facts: &PageFacts) -> Result<Areas, Error> {
     let headings = facts.headings.len() + facts.anchors.len();
     let count = headings + facts.links.len() + facts.element_count;
     let mut areas = marks::take(doc, count)?;
     let mut links = areas.split_off(headings);
     let elements = links.split_off(facts.links.len());
     write(doc, &facts.links, &links, &elements)?;
-    Ok(areas)
+    Ok(Areas {
+        headings: areas,
+        elements,
+    })
 }
 
 /// `areas` are those of the links, and `elements` those of the elements that
@@ -82,26 +92,94 @@ fn target(
     link: &LinkTarget,
     elements: &[Vec<Area>],
 ) -> Option<(&'static str, Object)> {
-    let (page, left, top) = match link {
+    let place = match link {
         LinkTarget::Url(url) => {
             let url = Object::String(url.clone().into_bytes(), StringFormat::Literal);
             let action = dictionary! { "S" => "URI", "URI" => url };
             return Some(("A", action.into()));
         }
-        LinkTarget::Top => {
-            let page = *pages.first()?;
-            let paper = inherited(doc, page, b"MediaBox")?;
-            let mut sides = paper.as_array().ok()?.iter().flat_map(Object::as_float);
-            (page, sides.next()?, sides.nth(2)?)
-        }
-        LinkTarget::Element(index) => {
-            let place = place(elements.get(*index)?)?;
-            let page = *pages.get(place.page)?;
-            (page, place.left as f32, place.top as f32)
-        }
+        LinkTarget::Top => page_start(doc, *pages.first()?),
+        LinkTarget::Element(index) => destination(pages, place(elements.get(*index)?)?),
     };
-    let place = vec![page.into(), "XYZ".into(), left.into(), top.into()];
-    Some(("Dest", [place, vec![Object::Null]].concat().into()))
+    Some(("Dest", place?))
+}
+
+/// What a link has to say to lead to a place.
+pub(crate) fn destination(pages: &[ObjectId], place: Place) -> Option<Object> {
+    let page = *pages.get(place.page)?;
+    let [left, top] = [place.left, place.top].map(|side| Object::Real(side as f32));
+    Some(vec![page.into(), "XYZ".into(), left, top, Object::Null].into())
+}
+
+/// The same for the start of a page.
+pub(crate) fn page_start(doc: &Document, page: ObjectId) -> Option<Object> {
+    let paper = inherited(doc, page, b"MediaBox")?;
+    let sides = paper.as_array().ok()?.iter().flat_map(Object::as_float);
+    let [left, _, _, top] = sides.map(f64::from).collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    destination(&[page], Place { page: 0, left, top })
+}
+
+/// Where a link in a document leads.
+pub(crate) enum Target<'a> {
+    Url(&'a str),
+    /// A place in the document.
+    Place,
+}
+
+/// What to do with a link.
+pub(crate) enum Change {
+    Keep,
+    Remove,
+    /// To what [`destination`] gives.
+    LeadTo(Object),
+}
+
+/// Change the links on a page.
+pub(crate) fn change_links(
+    doc: &mut Document,
+    page: ObjectId,
+    change: impl Fn(Target) -> Change,
+) -> Result<(), Error> {
+    let Some(links) = annotations(doc, page) else {
+        return Ok(());
+    };
+    let mut changed = Vec::new();
+    for link in links {
+        let what = match link_url(doc, &link) {
+            Some(url) => change(Target::Url(&url)),
+            None if link_area(doc, &link).is_some() => change(Target::Place),
+            // Such as a field of a form.
+            None => Change::Keep,
+        };
+        match what {
+            Change::Keep => changed.push(link),
+            Change::Remove => {}
+            Change::LeadTo(place) => {
+                let mut dict = doc.dereference(&link)?.1.as_dict()?.clone();
+                dict.remove(b"A");
+                dict.set("Dest", place);
+                changed.push(doc.add_object(dict).into());
+            }
+        }
+    }
+    doc.get_dictionary_mut(page)?.set("Annots", changed);
+    Ok(())
+}
+
+/// The URLs that the links of a document have.
+pub(crate) fn urls(doc: &Document) -> Vec<String> {
+    let links = doc.page_iter().filter_map(|page| annotations(doc, page));
+    let links = links.flatten();
+    links.filter_map(|link| link_url(doc, &link)).collect()
+}
+
+fn link_url(doc: &Document, link: &Object) -> Option<String> {
+    let link = doc.dereference(link).ok()?.1.as_dict().ok()?;
+    let action = doc.dereference(link.get(b"A").ok()?).ok()?.1;
+    let url = doc.dereference(action.as_dict().ok()?.get(b"URI").ok()?);
+    Some(String::from_utf8_lossy(url.ok()?.1.as_str().ok()?).into_owned())
 }
 
 pub(crate) fn annotations(doc: &Document, page: ObjectId) -> Option<Vec<Object>> {

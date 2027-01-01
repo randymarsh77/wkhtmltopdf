@@ -12,6 +12,8 @@
 //! [`RenderError::BackendUnavailable`] error so that downstream crates
 //! can compile unconditionally.
 
+use std::collections::BTreeSet;
+
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
 use crate::renderer::{page_facts_script, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
@@ -152,6 +154,8 @@ pub struct WebkitPdfOptions {
     pub print_media_type: bool,
     /// Find the headings: see [`crate::renderer::PageFacts::headings`].
     pub find_headings: bool,
+    /// Find what has these names: see [`crate::renderer::PageFacts::names`].
+    pub find_names: BTreeSet<String>,
     /// The local files that the page may use.
     pub files: FileAccess,
 }
@@ -166,6 +170,7 @@ impl Default for WebkitPdfOptions {
             enable_javascript: true,
             print_media_type: false,
             find_headings: false,
+            find_names: BTreeSet::new(),
             files: FileAccess::default(),
         }
     }
@@ -211,8 +216,12 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
-    let page_facts = CString::new(page_facts_script(Marks::Areas, opts.find_headings))
-        .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+    let page_facts = CString::new(page_facts_script(
+        Marks::Areas,
+        opts.find_headings,
+        &opts.find_names,
+    ))
+    .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let content_rules = content_rules(&opts.files, input)?;
 

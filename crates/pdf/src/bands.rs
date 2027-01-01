@@ -17,7 +17,7 @@ use wkhtmltopdf_settings::{HeaderFooter, LoadPage, PdfObject, Web};
 use crate::dates::Now;
 use crate::outline::SECTION_LEVELS;
 use crate::stamp::{put_on_page, Sheet, Stamp};
-use crate::PdfConverter;
+use crate::{Find, PdfConverter};
 
 /// How much higher the margin is than the HTML in it, when the original chooses
 /// the margin.  What is left stays free at the edge of the paper.
@@ -163,7 +163,7 @@ impl HtmlBand {
             margin_bottom_mm: 0.0,
             ..*geometry
         };
-        let printed = converter.print(input, object, geometry, false)?;
+        let printed = converter.print(input, object, geometry, Find::default())?;
         if self.is_constant {
             self.printed = Some(printed.clone());
         }
@@ -442,7 +442,12 @@ impl PdfConverter {
             margin_left_mm: 0.0,
         };
         let file = temporary_page(&mut html.as_bytes())?;
-        let printed = self.print(&HtmlInput::File(file.to_path_buf()), &object, paper, false)?;
+        let printed = self.print(
+            &HtmlInput::File(file.to_path_buf()),
+            &object,
+            paper,
+            Find::default(),
+        )?;
         let failed = |e: String| ConvertError::Render(format!("could not print headers: {e}"));
         let sheet = Sheet::load(&printed).map_err(|e| failed(e.to_string()))?;
         if sheet.page_count() != on_pages.len() {

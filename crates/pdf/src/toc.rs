@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use lopdf::{dictionary, Dictionary, Document, Error, Object, ObjectId};
+use lopdf::{dictionary, Document, Error, Object, ObjectId};
 use wkhtmltopdf_core::renderer::ANCHOR_PREFIX;
 use wkhtmltopdf_core::ConvertError;
 use wkhtmltopdf_settings::{PdfObject, TableOfContent};
 
-use crate::links::annotations;
+use crate::links::{annotations, change_links, destination, Change, Target};
 use crate::marks::Place;
 use crate::outline::Outline;
 use crate::xslt::transform;
@@ -131,13 +131,6 @@ pub(crate) fn html(
     transform(&style, &outline).map_err(failed)
 }
 
-/// Where a link leads.
-fn destination(pages: &[ObjectId], place: Place) -> Option<Object> {
-    let page = *pages.get(place.page)?;
-    let [left, top] = [place.left, place.top].map(|side| Object::Real(side as f32));
-    Some(vec![page.into(), "XYZ".into(), left, top, Object::Null].into())
-}
-
 /// Lead the links in tables of contents to the headings, and link these back to
 /// their entries where `links_back` says so for an object.
 ///
@@ -161,21 +154,20 @@ pub(crate) fn link(
     }
 
     for page in tocs.iter().filter_map(|page| pages.get(*page)) {
-        let mut links = Vec::new();
-        for link in annotations(doc, *page).unwrap_or_default() {
-            let Some((mut dict, name)) = read_link(doc, &link) else {
-                links.push(link);
-                continue;
+        change_links(doc, *page, |target| {
+            let Target::Url(url) = target else {
+                return Change::Keep;
             };
-            // One that leads nowhere would name a file that is gone.
-            let place = places.get(name.as_str());
-            if let Some(place) = place.and_then(|place| destination(&pages, *place)) {
-                dict.remove(b"A");
-                dict.set("Dest", place);
-                links.push(doc.add_object(dict).into());
+            // Engines make a whole URL of a name.
+            let name = url.rsplit('/').next().unwrap_or_default();
+            if !name.starts_with(ANCHOR_PREFIX) {
+                return Change::Keep;
             }
-        }
-        doc.get_dictionary_mut(*page)?.set("Annots", links);
+            // One that leads nowhere would name a file that is gone.
+            let place = places.get(name);
+            let place = place.and_then(|place| destination(&pages, *place));
+            place.map_or(Change::Remove, Change::LeadTo)
+        })?;
     }
 
     let mut links_of: Vec<Vec<Object>> = vec![Vec::new(); pages.len()];
@@ -206,16 +198,4 @@ pub(crate) fn link(
         }
     }
     Ok(())
-}
-
-/// A link to a heading or an entry, and the name of that.  `None` for others.
-fn read_link(doc: &Document, link: &Object) -> Option<(Dictionary, String)> {
-    let dict = doc.dereference(link).ok()?.1.as_dict().ok()?;
-    let action = doc.dereference(dict.get(b"A").ok()?).ok()?.1;
-    let url = action.as_dict().ok()?.get(b"URI").ok()?;
-    let url = std::str::from_utf8(doc.dereference(url).ok()?.1.as_str().ok()?).ok()?;
-    // Engines make a whole URL of it.
-    let name = url.rsplit('/').next()?;
-    let name = name.starts_with(ANCHOR_PREFIX).then(|| name.to_owned())?;
-    Some((dict.clone(), name))
 }

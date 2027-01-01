@@ -9,6 +9,8 @@
 //! [`RenderError::BackendUnavailable`].
 
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use wkhtmltopdf_settings::{LoadPage, RenderBackend, Web};
@@ -158,6 +160,11 @@ pub struct PageFacts {
     pub links: Vec<LinkTarget>,
     /// How many elements [`LinkTarget::Element`] counts.
     pub element_count: usize,
+    /// Its URL without what comes after a `#`, as the engine writes it.
+    pub url: String,
+    /// The names that were asked for and are on the page, and the index of the
+    /// element that has each.
+    pub names: Vec<(String, usize)>,
 }
 
 /// A heading of a page.
@@ -187,21 +194,23 @@ pub enum LinkTarget {
 /// heading is on, so there is a mark at the top left of each one.  Whoever asks
 /// for them has to look for both kinds, and to remove the links.
 ///
+/// First come the headings and then [`PageFacts::anchors`], a square each, then all
+/// boxes of each of [`PageFacts::links`], and then the elements that
+/// [`LinkTarget::Element`] counts.
+///
 /// Neither is in the PDF for what is clipped away, or has a CSS filter, which
 /// engines print as a picture.
 #[derive(Clone, Copy)]
 pub(crate) enum Marks {
-    /// Links to [`MARK_SCHEME`] and the index of the heading, or of the anchor
-    /// after all of these.  For Chromium.
+    /// Links to [`MARK_SCHEME`] and the number of the mark.  For Chromium, which
+    /// also writes the places of names itself, but without the margins and the
+    /// scale.
     Links,
     /// Areas, or lines around them, of the colour that is one more than the
     /// number of the mark, and of the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
     /// writes no links, and on macOS they are lost where a page has layers.
     ///
-    /// So the links are marked too.  First come the headings and then
-    /// [`PageFacts::anchors`], a square each, then all boxes of each of
-    /// [`PageFacts::links`], and then the elements that [`LinkTarget::Element`]
-    /// counts.
+    /// So the links are marked too.
     #[cfg_attr(not(has_webkit), allow(dead_code))]
     Areas,
 }
@@ -217,7 +226,11 @@ pub const MARK_SCHEME: &str = "wkhtmltopdf-heading";
 pub const MARK_OPACITY: f64 = 1.0 / 255.0;
 
 /// Gives what [`PageFacts::read`] takes.
-pub(crate) fn page_facts_script(marks: Marks, find_headings: bool) -> String {
+pub(crate) fn page_facts_script(
+    marks: Marks,
+    find_headings: bool,
+    find_names: &BTreeSet<String>,
+) -> String {
     let mark_colour = match marks {
         Marks::Links => "null".into(),
         Marks::Areas => format!(
@@ -231,6 +244,8 @@ pub(crate) fn page_facts_script(marks: Marks, find_headings: bool) -> String {
         .replace("ANCHOR_PREFIX", ANCHOR_PREFIX)
         .replace("MARK_SCHEME", MARK_SCHEME)
         .replace("PAGE_SIZE", PAGE_SIZE_SCRIPT)
+        // The last one, because a name can be like one of the others.
+        .replace("FIND_NAMES;", &format!("{};", json!(find_names)))
 }
 
 impl PageFacts {
@@ -246,6 +261,8 @@ impl PageFacts {
             anchors: Vec<String>,
             links: Vec<LinkTarget>,
             element_count: usize,
+            url: String,
+            names: Vec<(String, usize)>,
         }
         let answer: Answer = serde_json::from_str(answer).ok()?;
         let pixel = scale.points_per_pixel(geometry, answer.width);
@@ -262,6 +279,8 @@ impl PageFacts {
             anchors: answer.anchors,
             links: answer.links,
             element_count: answer.element_count,
+            url: answer.url,
+            names: answer.names,
         })
     }
 }
@@ -473,6 +492,8 @@ pub struct HeadlessRenderer {
     pub print_media_type: bool,
     /// Find the headings of a page that is printed: see [`PageFacts::headings`].
     pub find_headings: bool,
+    /// Find what has these names on it: see [`PageFacts::names`].
+    pub find_names: BTreeSet<String>,
     /// How large a printed page is.
     pub scale: PrintScale,
     /// The local files that the page may use.
@@ -511,6 +532,7 @@ impl HeadlessRenderer {
             print_backgrounds: true,
             print_media_type: false,
             find_headings: false,
+            find_names: BTreeSet::new(),
             scale: PrintScale::default(),
             files: FileAccess::default(),
             enable_plugins: false,
@@ -603,7 +625,7 @@ impl HeadlessRenderer {
                 &self.request(input),
                 &options,
                 screen_styles,
-                &page_facts_script(Marks::Links, self.find_headings),
+                &page_facts_script(Marks::Links, self.find_headings, &self.find_names),
                 &guard,
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
@@ -733,7 +755,7 @@ mod tests {
         let answer = r#"{"width": 1000, "bodyEnd": 100.5, "title": "A \"title\"",
                          "headings": [[2, "One", [-10, 0, 100, 50]]], "anchors": ["a"],
                          "links": [{"url": "http://a/"}, "top", {"element": 0}],
-                         "elementCount": 1}"#;
+                         "elementCount": 1, "url": "http://b/", "names": [["n", 0]]}"#;
         let facts = read(answer).expect("facts");
         assert_eq!(facts.title, "A \"title\"");
         let [heading] = &facts.headings[..] else {
@@ -747,6 +769,8 @@ mod tests {
         let url = LinkTarget::Url("http://a/".into());
         assert_eq!(facts.links, [url, LinkTarget::Top, LinkTarget::Element(0)]);
         assert_eq!(facts.element_count, 1);
+        assert_eq!(facts.url, "http://b/");
+        assert_eq!(facts.names, [("n".into(), 0)]);
         // The page is wider than the paper: see the tests of `scale`.
         let height = 100.5 * 0.53775 * 25.4 / 72.0;
         assert!((facts.body_end_mm - height).abs() < 0.05, "{facts:?}");
