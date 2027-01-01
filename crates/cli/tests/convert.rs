@@ -2440,6 +2440,9 @@ fn assert_reported(
     assert!(reported(&output).is_empty(), "{backend} without options");
 }
 
+/// A file that is there.
+const A_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
 #[test]
 fn pdf_options_without_effect_are_reported() {
     const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
@@ -2447,6 +2450,10 @@ fn pdf_options_without_effect_are_reported() {
         (&["--cookie", "a", "b"], "--cookie"),
         (&["--copies", "2"], "--copies"),
         (&["--custom-header", "a", "b"], "--custom-header"),
+        (
+            &["--custom-header-propagation"],
+            "--custom-header-propagation",
+        ),
         (&["--disable-smart-shrinking"], "--disable-smart-shrinking"),
         (&["--footer-right", "[page]"], "--footer-*"),
         (&["--grayscale"], "--grayscale"),
@@ -2467,7 +2474,7 @@ fn pdf_options_without_effect_are_reported() {
         (&["--page-offset", "1"], "--page-offset"),
         (&["--page-size", "A5"], PAPER_SIZE),
         (&["--post", "a", "b"], "--post"),
-        (&["--post-file", "a", "b"], "--post-file"),
+        (&["--post-file", "a", A_FILE], "--post-file"),
         (&["--print-media-type"], "--print-media-type"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--replace", "a", "b"], "--replace"),
@@ -2480,7 +2487,10 @@ fn pdf_options_without_effect_are_reported() {
     backends.push("printpdf".into());
     for backend in backends {
         let followed: &[&str] = match backend.as_str() {
-            "chrome" | "webkit" => &[
+            "chrome" => &[
+                "--cookie",
+                "--custom-header",
+                "--custom-header-propagation",
                 "--disable-smart-shrinking",
                 "--footer-*",
                 "--header-*",
@@ -2490,12 +2500,36 @@ fn pdf_options_without_effect_are_reported() {
                 "--outline-depth",
                 "--page-offset",
                 PAPER_SIZE,
+                "--post",
+                "--post-file",
+                "--print-media-type",
+                "--replace",
+                "--run-script",
+                "--zoom",
+            ],
+            "webkit" => &[
+                "--cookie",
+                "--custom-header",
+                "--disable-smart-shrinking",
+                "--footer-*",
+                "--header-*",
+                "--javascript-delay",
+                "--margin-*",
+                "--orientation",
+                "--outline-depth",
+                "--page-offset",
+                PAPER_SIZE,
+                "--post",
+                "--post-file",
                 "--print-media-type",
                 "--replace",
                 "--run-script",
                 "--zoom",
             ],
             "qt" => &[
+                "--cookie",
+                "--custom-header",
+                "--custom-header-propagation",
                 "--disable-smart-shrinking",
                 "--footer-*",
                 "--header-*",
@@ -2507,6 +2541,8 @@ fn pdf_options_without_effect_are_reported() {
                 "--outline-depth",
                 "--page-offset",
                 PAPER_SIZE,
+                "--post",
+                "--post-file",
                 "--print-media-type",
                 "--replace",
                 "--run-script",
@@ -2544,10 +2580,16 @@ fn image_options_without_effect_are_reported() {
     let options: &[(&[&str], &str)] = &[
         (&["--cookie", "a", "b"], "--cookie"),
         (&["--custom-header", "a", "b"], "--custom-header"),
+        (
+            &["--custom-header-propagation"],
+            "--custom-header-propagation",
+        ),
         (&["--disable-smart-width"], "--disable-smart-width"),
         (&["--dpi", "200"], "--dpi"),
         (&["--height", "300"], "--height"),
         (&["--javascript-delay", "300"], "--javascript-delay"),
+        (&["--post", "a", "b"], "--post"),
+        (&["--post-file", "a", A_FILE], "--post-file"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--quality", "50"], "--quality"),
         (&["--run-script", "1"], "--run-script"),
@@ -2555,14 +2597,21 @@ fn image_options_without_effect_are_reported() {
         (&["--width", "400"], "--width"),
     ];
     for backend in backends() {
-        let followed = [
+        let mut followed = vec![
+            "--cookie",
+            "--custom-header",
             "--disable-smart-width",
             "--height",
             "--javascript-delay",
+            "--post",
+            "--post-file",
             "--quality",
             "--run-script",
             "--width",
         ];
+        if backend != "webkit" {
+            followed.push("--custom-header-propagation");
+        }
         let pages = Pages::new();
         let page = pages.add("page.html", "<p>Hello</p>");
         assert_reported(
@@ -2572,6 +2621,410 @@ fn image_options_without_effect_are_reported() {
             options,
             &followed,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// What a server was asked.
+#[derive(Clone, Debug)]
+struct Request {
+    method: String,
+    path: String,
+    /// Names in lower case, and values.
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn read(stream: &std::net::TcpStream) -> Option<Self> {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = || {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).ok()?;
+            Some(line.trim_end().to_owned())
+        };
+        let start = line()?;
+        let mut words = start.split(' ');
+        let (method, path) = (words.next()?.to_owned(), words.next()?.to_owned());
+        let mut headers = Vec::new();
+        while let Some((name, value)) = line()?.split_once(": ") {
+            headers.push((name.to_ascii_lowercase(), value.to_owned()));
+        }
+        let mut request = Self {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+        };
+        let length = request.header("content-length").parse().unwrap_or(0);
+        request.body = vec![0; length];
+        reader.read_exact(&mut request.body).ok()?;
+        Some(request)
+    }
+
+    /// Its value, or nothing.
+    fn header(&self, name: &str) -> &str {
+        let mut headers = self.headers.iter();
+        let found = headers.find(|(other, _)| other == name);
+        found.map_or("", |(_, value)| value)
+    }
+}
+
+/// A server with a page that has a picture of its own, `/own.svg`, and one from another
+/// host, `/other.svg`.  The page shows its cookies.
+///
+/// `/to/a` leads to `/a`, and what starts with `/login` needs the password.
+struct Asked {
+    address: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+}
+
+/// The header for the password `secret` of `me`.
+const LOGIN: &str = "Basic bWU6c2VjcmV0";
+
+impl Asked {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("its address").port();
+        let asked = Self {
+            address: format!("http://127.0.0.1:{port}"),
+            requests: std::sync::Arc::default(),
+        };
+        let requests = asked.requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let requests = requests.clone();
+                // Browsers open connections that they do not use.
+                std::thread::spawn(move || {
+                    let Some(request) = Request::read(&stream) else {
+                        return;
+                    };
+                    let answer = Self::answer(&request, port);
+                    requests.lock().expect("the requests").push(request);
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        asked
+    }
+
+    fn answer(request: &Request, port: u16) -> String {
+        let needs_login = request.path.starts_with("/login");
+        let (start, kind, body) = if let Some(to) = request.path.strip_prefix("/to/") {
+            (
+                format!("302 Found\r\nLocation: /{to}"),
+                "text/plain",
+                String::new(),
+            )
+        } else if needs_login && request.header("authorization") != LOGIN {
+            let start = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"";
+            (start.to_owned(), "text/plain", "Denied".to_owned())
+        } else if request.path.ends_with(".svg") {
+            let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'></svg>";
+            ("200 OK".to_owned(), "image/svg+xml", svg.to_owned())
+        } else {
+            let html = format!(
+                "<!DOCTYPE html><title>Page</title><p>{}<p id=p><img src=/own.svg>\
+                 <img src='http://localhost:{port}/other.svg'>\
+                 <script>p.textContent = document.cookie</script>\
+                 <a href='/back#there'>Back</a>",
+                request.method
+            );
+            ("200 OK".to_owned(), "text/html", html)
+        };
+        format!(
+            "HTTP/1.1 {start}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.address)
+    }
+
+    /// The requests since the last call, without those for the icon of the page.
+    fn take(&self) -> Vec<Request> {
+        let mut requests = std::mem::take(&mut *self.requests.lock().expect("the requests"));
+        requests.retain(|request| request.path != "/favicon.ico");
+        requests
+    }
+
+    /// The value that each path was asked for with, for a header, in the order of the
+    /// paths.
+    fn values(&self, header: &str) -> Vec<(String, String)> {
+        let value = |request: &Request| (request.path.clone(), request.header(header).to_owned());
+        let mut values: Vec<_> = self.take().iter().map(value).collect();
+        values.sort();
+        values
+    }
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    let pairs = pairs.iter();
+    pairs.map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+#[test]
+fn cookies_are_sent_to_the_host_of_the_page() {
+    // They may come in any order.
+    let sorted = |cookies: &str| {
+        let mut cookies: Vec<String> = cookies.split(';').map(|c| c.trim().into()).collect();
+        cookies.sort();
+        cookies.join("; ")
+    };
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let args = ["--cookie", "a", "1", "--cookie", "b", "2%20x"];
+        let url = asked.url("/");
+        let args = [&["--backend", &backend][..], &args, &[&url]].concat();
+        let assert_sent = || {
+            let sent = asked.values("cookie").into_iter();
+            let sent: Vec<_> = sent.map(|(path, value)| (path, sorted(&value))).collect();
+            let cookies = "a=1; b=2%20x";
+            let expected = [("/", cookies), ("/other.svg", ""), ("/own.svg", cookies)];
+            assert_eq!(sent, pairs(&expected), "{backend}");
+        };
+        let doc = pdf(&args, &[&pages.output("out.pdf")]);
+        assert_sent();
+        // Its scripts see them too.
+        let shown = text(&doc, 1);
+        let shown = shown.trim_start_matches("GET").trim_end_matches("Back");
+        assert_eq!(sorted(shown), "a=1; b=2%20x", "{backend}");
+
+        png(&args, &[&pages.output("out.png")]);
+        assert_sent();
+    }
+}
+
+#[test]
+fn cookies_and_passwords_are_for_one_page_only() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let (first, second) = (asked.url("/login/1"), asked.url("/2"));
+        let args = ["--backend", &backend, "page", &first, "--cookie", "a", "1"];
+        let login = ["--username", "me", "--password", "secret", "page", &second];
+        pdf(&[&args[..], &login].concat(), &[&pages.output("out.pdf")]);
+        let requests = asked.take();
+        let second = requests.iter().find(|request| request.path == "/2");
+        let second = second.expect("the second page");
+        for header in ["cookie", "authorization"] {
+            assert_eq!(second.header(header), "", "{backend}: {second:?}");
+        }
+    }
+}
+
+#[test]
+fn cookies_are_sent_for_a_local_page_or_reported() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", &format!("<img src='{}'>", asked.url("/a.svg")));
+        let args = ["--backend", &backend, "--cookie", "a", "1"];
+        let files = [page.as_path(), &pages.output("out.pdf")];
+        let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
+        let is_reported = String::from_utf8_lossy(&output.stderr).contains("--cookie");
+        let is_webkit = backend == "webkit";
+        assert_eq!(is_reported, is_webkit, "{backend}");
+        let cookies = if is_webkit { "" } else { "a=1" };
+        let expected = pairs(&[("/a.svg", cookies)]);
+        assert_eq!(asked.values("cookie"), expected, "{backend}");
+    }
+}
+
+#[test]
+fn headers_are_sent_with_the_page() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let url = asked.url("/to/login");
+        let args = ["--custom-header", "X-Name", "a b", "--custom-header"];
+        let args = [
+            &["--backend", &backend][..],
+            &args,
+            &["Authorization", LOGIN, &url],
+        ];
+        let out = pages.output("out.pdf");
+        assert_eq!(text(&pdf(&args.concat(), &[&out]), 1), "GETBack");
+        let expected = [
+            ("/login", "a b"),
+            ("/other.svg", ""),
+            ("/own.svg", ""),
+            ("/to/login", "a b"),
+        ];
+        assert_eq!(asked.values("x-name"), pairs(&expected), "{backend}");
+
+        // WebKit cannot, and says so: see pdf_options_without_effect_are_reported.
+        if backend != "webkit" {
+            let all = [&args.concat()[..], &["--custom-header-propagation"]].concat();
+            pdf(&all, &[&out]);
+            let expected = expected.map(|(path, _)| (path, "a b"));
+            assert_eq!(asked.values("x-name"), pairs(&expected), "{backend}");
+        }
+    }
+}
+
+#[test]
+fn headers_that_cannot_be_sent_are_errors() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello");
+        let args = ["--backend", &backend, "--custom-header", "X-A", "1\nX-B: 2"];
+        let files = [page.as_path(), &pages.output("out.pdf")];
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{backend}: {error}");
+        assert!(error.contains("--custom-header \"X-A\""), "{error}");
+    }
+}
+
+#[test]
+fn a_password_is_for_the_host_of_the_page() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let url = asked.url("/login");
+        let args = ["--backend", &backend, "--username", "me", &url];
+        let out = pages.output("out.pdf");
+        let right = [&args[..], &["--password", "secret"]].concat();
+        assert_eq!(text(&pdf(&right, &[&out]), 1), "GETBack", "{backend}");
+        let requests = asked.take();
+        let logins = requests
+            .iter()
+            .filter(|r| r.header("authorization") == LOGIN);
+        let paths: Vec<&str> = logins.map(|request| request.path.as_str()).collect();
+        assert!(paths.contains(&"/login"), "{backend}: {requests:?}");
+        assert!(!paths.contains(&"/other.svg"), "{backend}: {requests:?}");
+
+        let wrong = [&args[..], &["--password", "wrong"]].concat();
+        for (args, message) in [
+            (&wrong[..], "refused the username or the password"),
+            (
+                &["--backend", &backend, &asked.url("/to/login")],
+                "wants a username and a password",
+            ),
+        ] {
+            for (binary, name) in [
+                (env!("CARGO_BIN_EXE_wkhtmltopdf"), "wrong.pdf"),
+                (env!("CARGO_BIN_EXE_wkhtmltoimage"), "wrong.png"),
+            ] {
+                let out = pages.output(name);
+                let output = run(binary, args, &[&out]);
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(1), "{backend}: {error}");
+                assert!(error.contains(message), "{backend}: {error}");
+                assert!(!out.exists(), "{backend}");
+            }
+        }
+        asked.take();
+    }
+}
+
+#[test]
+fn fields_are_posted_to_the_page() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let url = asked.url("/form");
+        let fields = ["--post", "a", "1+1=\u{fc}", "--post", "submit", "x"];
+        // A page without scripts can be posted to as well.
+        for scripts in ["--enable-javascript", "--disable-javascript"] {
+            let args = ["--backend", &backend, scripts, "--cookie", "c", "2"];
+            let args = [&args[..], &fields, &[&url]].concat();
+            let doc = pdf(&args, &[&pages.output("out.pdf")]);
+            let shown = text(&doc, 1);
+            assert!(shown.starts_with("POST"), "{backend}: {shown}");
+            let has_cookies = shown.contains("c=2");
+            let runs_scripts = scripts == "--enable-javascript";
+            assert_eq!(has_cookies, runs_scripts, "{backend}: {shown}");
+
+            let requests = asked.take();
+            let posts = requests.iter().filter(|request| request.method == "POST");
+            let [post] = &posts.collect::<Vec<_>>()[..] else {
+                panic!("{backend}: {requests:?}");
+            };
+            assert_eq!(post.path, "/form", "{backend}");
+            assert_eq!(post.body, b"a=1%2B1%3D%C3%BC&submit=x", "{backend}");
+            let kind = "application/x-www-form-urlencoded";
+            assert_eq!(post.header("content-type"), kind, "{backend}");
+            assert_eq!(post.header("origin"), asked.address, "{backend}");
+            assert_eq!(post.header("cookie"), "c=2", "{backend}");
+        }
+    }
+}
+
+#[test]
+fn files_are_posted_to_the_page() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let file = pages.output("data.bin");
+        let content = b"\0\xff\r\n--x";
+        std::fs::write(&file, content).expect("write it");
+        let file = file.to_str().expect("a name");
+        let url = asked.url("/to/form");
+        let args = ["--backend", &backend, "--post", "a", "1", "--post-file"];
+        let args = [&args[..], &["f", file, &url]].concat();
+        png(&args, &[&pages.output("out.png")]);
+        let requests = asked.take();
+        let post = &requests[0];
+        assert_eq!(post.method, "POST", "{backend}");
+        let kind = post.header("content-type");
+        let boundary = kind.strip_prefix("multipart/form-data; boundary=");
+        let boundary = boundary.unwrap_or_else(|| panic!("{backend}: {kind}"));
+        let expected = [
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n")
+                .as_bytes(),
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"f\"; \
+                 filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+            content,
+            format!("\r\n--{boundary}--\r\n").as_bytes(),
+        ]
+        .concat();
+        let body = String::from_utf8_lossy(&post.body);
+        assert_eq!(post.body, expected, "{backend}: {body}");
+        // Where it was sent to next is only looked at.
+        let next = requests.iter().find(|request| request.path == "/form");
+        assert_eq!(next.expect("a request").method, "GET", "{backend}");
+
+        let args = ["--backend", &backend, "--post-file", "f", "no-file", &url];
+        let output = run(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &args,
+            &[&pages.output("out.pdf")],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{backend}: {error}");
+        assert!(error.contains("no-file"), "{backend}: {error}");
+        assert!(asked.take().is_empty(), "{backend}");
+    }
+}
+
+/// An input that a later one links to by name can have to be printed again.
+#[test]
+fn a_page_is_posted_to_once() {
+    let asked = Asked::new();
+    for backend in backends() {
+        let pages = Pages::new();
+        let (first, second) = (asked.url("/back"), asked.url("/next"));
+        let args = ["--backend", &backend, "page", &first, "--post", "a", "1"];
+        let args = [&args[..], &["page", &second]].concat();
+        let out = pages.output("out.pdf");
+        let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&out]);
+        let requests = asked.take();
+        let posts = requests.iter().filter(|request| request.path == "/back");
+        assert_eq!(posts.count(), 1, "{backend}: {requests:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("there"), "{backend}: {error}");
     }
 }
 

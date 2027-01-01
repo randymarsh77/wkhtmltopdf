@@ -5,10 +5,11 @@
 // either print it to PDF or take a picture of it.
 
 #include "wkhtmltopdf/webkit_renderer.h"
-#include "webkit_render.h" // WK_PAGE_SIZE_SCRIPT
+#include "webkit_render.h" // WK_PAGE_SIZE_SCRIPT and messages
 #include "wkhtmltopdf-core/src/qt_webkit.rs.h"
 
 #include <QApplication>
+#include <QAuthenticator>
 #include <QBuffer>
 #include <QByteArray>
 #include <QColor>
@@ -17,6 +18,7 @@
 #include <QImage>
 #include <QMarginsF>
 #include <QNetworkAccessManager>
+#include <QNetworkCookie>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPageLayout>
@@ -30,6 +32,8 @@
 #include <QUrl>
 #include <QVariant>
 #include <QVariantList>
+#include <QWebEngineCookieStore>
+#include <QWebEngineHttpRequest>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
@@ -262,10 +266,25 @@ bool allows(const FileGuard &files, const QUrl &url) {
         rust::Str(text.constData(), static_cast<std::size_t>(text.size())));
 }
 
-/// Keeps the page from local files that it may not use.
+QByteArray to_bytes(const rust::String &s) {
+    return QByteArray(s.data(), static_cast<int>(s.size()));
+}
+
+/// Whether the host of this URL may get the cookies, the password and the
+/// headers.
+bool trusts(const Requests &requests, const QUrl &url) {
+    const QByteArray text = url.toEncoded();
+    return requests.trusts(
+        rust::Str(text.constData(), static_cast<std::size_t>(text.size())));
+}
+
+/// Keeps the page from local files that it may not use, and adds to its
+/// requests what the user wants.
 class Interceptor : public QWebEngineUrlRequestInterceptor {
   public:
-    explicit Interceptor(const FileGuard &files) : files_(files) {}
+    Interceptor(const FileGuard &files, const Requests &trusted,
+                const QtRequests &requests)
+        : files_(files), trusted_(trusted), requests_(requests) {}
 
     void interceptRequest(QWebEngineUrlRequestInfo &info) override {
         if (!allows(files_, info.requestUrl())) {
@@ -274,25 +293,105 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
                 QWebEngineUrlRequestInfo::ResourceTypeMainFrame) {
                 stopped_page_ = true;
             }
+            return;
+        }
+        const bool is_trusted = trusts(trusted_, info.requestUrl());
+        const bool is_page =
+            !has_loaded_ && info.resourceType() ==
+                                QWebEngineUrlRequestInfo::ResourceTypeMainFrame;
+        if (is_page) {
+            page_url_ = info.requestUrl();
+        }
+        if (requests_.repeat_headers || (is_page && is_trusted)) {
+            for (const QtPair &header : requests_.headers) {
+                info.setHttpHeader(to_bytes(header.name),
+                                   to_bytes(header.value));
+            }
+        }
+        // Chromium has one of its own for it, which says that nobody posted.
+        if (is_page && info.requestMethod() == "POST") {
+            for (const QtPair &header : requests_.post_headers) {
+                if (to_bytes(header.name).toLower() == "origin") {
+                    info.setHttpHeader("Origin", to_bytes(header.value));
+                }
+            }
+        }
+        if (requests_.sends_cookie_header && is_trusted) {
+            info.setHttpHeader("Cookie", to_bytes(requests_.cookie_header));
         }
     }
+
+    const QtRequests &requests() const { return requests_; }
+
+    /// Where the page goes later is not what the user asked for.
+    void page_has_loaded() { has_loaded_ = true; }
+
+    /// Where the page is, or was last when it was redirected.
+    const QUrl &page_url() const { return page_url_; }
 
     /// Whether the page wanted to go to such a file itself.
     bool stopped_page() const { return stopped_page_; }
 
   private:
     const FileGuard &files_;
+    const Requests &trusted_;
+    const QtRequests &requests_;
+    QUrl page_url_;
+    bool has_loaded_ = false;
     bool stopped_page_ = false;
+};
+
+/// Gives the password to servers that ask for it.
+class Login {
+  public:
+    Login(const Requests &trusted, const QtRequests &requests)
+        : trusted_(trusted), requests_(requests) {}
+
+    /// `is_page` is whether that is for the page itself.
+    void answer(const QUrl &url, bool is_page, QAuthenticator *authenticator) {
+        const bool is_ours = requests_.has_login && trusts(trusted_, url);
+        if (is_ours && !asked_.contains(url)) {
+            asked_.append(url);
+            authenticator->setUser(to_qstring(requests_.username));
+            authenticator->setPassword(to_qstring(requests_.password));
+            return;
+        }
+        if (is_ours || is_page) {
+            error_ = (url.toString(QUrl::RemoveUserInfo) + QLatin1Char(' '))
+                         .toStdString() +
+                     (is_ours ? WK_REFUSED_PASSWORD : WK_WANTS_PASSWORD);
+        }
+        // Go on without one.
+        *authenticator = QAuthenticator();
+    }
+
+    /// Throws when a server wants another one.
+    void check() const {
+        if (!error_.empty()) {
+            throw std::runtime_error(error_);
+        }
+    }
+
+  private:
+    const Requests &trusted_;
+    const QtRequests &requests_;
+    QList<QUrl> asked_;
+    std::string error_;
 };
 
 /// A page that answers dialogs itself, as the original does: there is nobody
 /// to click them away.
 class Page : public QWebEnginePage {
   public:
-    Page(QWebEngineProfile *profile, const Interceptor &interceptor,
+    Page(QWebEngineProfile *profile, Interceptor &interceptor, Login &login,
          bool debug_javascript)
-        : QWebEnginePage(profile), interceptor_(interceptor),
+        : QWebEnginePage(profile), interceptor_(interceptor), login_(login),
           debug_javascript_(debug_javascript) {
+        connect(this, &QWebEnginePage::authenticationRequired, this,
+                [this](const QUrl &url, QAuthenticator *authenticator) {
+                    login_.answer(url, url == interceptor_.page_url(),
+                                  authenticator);
+                });
         connect(this, &QWebEnginePage::renderProcessTerminated, this,
                 [this] { crashed_ = true; });
     }
@@ -305,12 +404,15 @@ class Page : public QWebEnginePage {
                 loaded = true;
                 ok = result;
             });
-        load(QUrl(to_qstring(request.url)));
+        add_cookies(request);
+        load(http_request(request));
         // Nobody sees it, but Chromium slows down the timers of hidden pages.
         // It has to be told after there is something to show.
         setVisible(true);
         wait_until([&] { return loaded; });
         disconnect(connection);
+        interceptor_.page_has_loaded();
+        login_.check();
         // A page that is not let go to a file is shown as far as it got.
         if (!ok && !interceptor_.stopped_page()) {
             throw std::runtime_error("page load failed: " +
@@ -331,7 +433,10 @@ class Page : public QWebEnginePage {
             }
         }
         pause(static_cast<int>(request.js_delay_ms));
+        login_.check();
     }
+
+    const QtRequests &requests() const { return interceptor_.requests(); }
 
     /// Evaluate a script and wait for its value.
     QVariant evaluate(const QString &script, quint32 world) {
@@ -394,7 +499,59 @@ class Page : public QWebEnginePage {
     }
 
   private:
-    const Interceptor &interceptor_;
+    /// Give the page the cookies of the user, which its scripts see too.
+    void add_cookies(const QtPageRequest &request) {
+        const QtRequests &requests = request.requests;
+        if (requests.sends_cookie_header) {
+            return;
+        }
+        const QUrl url(to_qstring(request.url));
+        QWebEngineCookieStore *store = profile()->cookieStore();
+        std::size_t added = 0;
+        const auto connection =
+            connect(store, &QWebEngineCookieStore::cookieAdded, this,
+                    [&](const QNetworkCookie &) { ++added; });
+        std::size_t wanted = 0;
+        for (const rust::String &domain : requests.cookie_domains) {
+            for (const QtPair &pair : requests.cookies) {
+                QNetworkCookie cookie(to_bytes(pair.name),
+                                      to_bytes(pair.value));
+                cookie.setPath(QStringLiteral("/"));
+                // Without a domain it is for this host only.
+                if (domain.size() > 0 && domain.data()[0] == '.') {
+                    cookie.setDomain(to_qstring(domain));
+                }
+                store->setCookie(cookie, url);
+                ++wanted;
+            }
+        }
+        QElapsedTimer timer;
+        timer.start();
+        wait_until([&] { return added >= wanted || timer.elapsed() > 10000; });
+        disconnect(connection);
+        if (added < wanted) {
+            throw std::runtime_error(
+                "Qt WebEngine did not take the cookies of --cookie");
+        }
+    }
+
+    static QWebEngineHttpRequest http_request(const QtPageRequest &request) {
+        QWebEngineHttpRequest http(QUrl(to_qstring(request.url)));
+        const QtRequests &requests = request.requests;
+        if (requests.is_post) {
+            http.setMethod(QWebEngineHttpRequest::Post);
+            for (const QtPair &header : requests.post_headers) {
+                http.setHeader(to_bytes(header.name), to_bytes(header.value));
+            }
+            http.setPostData(
+                QByteArray(reinterpret_cast<const char *>(requests.body.data()),
+                           static_cast<int>(requests.body.size())));
+        }
+        return http;
+    }
+
+    Interceptor &interceptor_;
+    Login &login_;
     bool debug_javascript_;
     bool crashed_ = false;
 };
@@ -497,7 +654,8 @@ QImage take_picture(QWebEngineView &view, Page &page) {
 
 /// The answer to a page that asks for a style sheet: see screen_styles.js.
 QString load_style_sheet(Page &page, QNetworkAccessManager &network,
-                         const QUrl &url, const FileGuard &files) {
+                         const QUrl &url, const FileGuard &files,
+                         const Requests &trusted) {
     if (!allows(files, url)) {
         return QStringLiteral("screenStyles(null)");
     }
@@ -506,6 +664,16 @@ QString load_style_sheet(Page &page, QNetworkAccessManager &network,
     request.setHeader(QNetworkRequest::UserAgentHeader,
                       page.profile()->httpUserAgent());
     request.setTransferTimeout(30000);
+    // What the page sent for it.
+    const QtRequests &own = page.requests();
+    if (own.repeat_headers) {
+        for (const QtPair &header : own.headers) {
+            request.setRawHeader(to_bytes(header.name), to_bytes(header.value));
+        }
+    }
+    if (!own.cookie_header.empty() && trusts(trusted, url)) {
+        request.setRawHeader("Cookie", to_bytes(own.cookie_header));
+    }
     const std::unique_ptr<QNetworkReply> reply(network.get(request));
     page.wait_until([&] { return reply->isFinished(); });
     // As strict as browsers are with what comes from elsewhere.
@@ -526,9 +694,15 @@ QString load_style_sheet(Page &page, QNetworkAccessManager &network,
 /// Make the page print with its screen styles, which Qt has no setting for.
 /// Returns the URLs of what may still apply its print styles.
 QStringList use_screen_styles(Page &page, const QString &script,
-                              const FileGuard &files) {
+                              const FileGuard &files,
+                              const Requests &trusted) {
     page.evaluate(script, QWebEngineScript::ApplicationWorld);
     QNetworkAccessManager network;
+    Login login(trusted, page.requests());
+    QObject::connect(&network, &QNetworkAccessManager::authenticationRequired,
+                     [&](QNetworkReply *reply, QAuthenticator *authenticator) {
+                         login.answer(reply->url(), false, authenticator);
+                     });
     QString call = QStringLiteral("screenStyles()");
     for (;;) {
         const QString answer =
@@ -537,7 +711,8 @@ QStringList use_screen_styles(Page &page, const QString &script,
         if (answer == QLatin1String("wait")) {
             page.pause(20);
         } else if (answer.startsWith(QLatin1String("load "))) {
-            call = load_style_sheet(page, network, QUrl(answer.mid(5)), files);
+            call = load_style_sheet(page, network, QUrl(answer.mid(5)), files,
+                                    trusted);
         } else if (answer.startsWith(QLatin1String("done"))) {
             return answer.split(QLatin1Char('\n')).mid(1);
         } else {
@@ -550,12 +725,15 @@ QStringList use_screen_styles(Page &page, const QString &script,
 
 rust::Vec<uint8_t> render_png(const QtPageRequest &request,
                               const QtImageGeometry &geometry,
-                              const FileGuard &files) {
+                              const FileGuard &files,
+                              const Requests &requests) {
     return render_on_qt_thread(request.sandbox, [&] {
-        Interceptor interceptor(files); // outlives what uses it
+        // These outlive what uses them.
+        Interceptor interceptor(files, requests, request.requests);
+        Login login(requests, request.requests);
         QWebEngineProfile profile;      // off the record
         profile.setUrlRequestInterceptor(&interceptor);
-        Page page(&profile, interceptor, request.debug_javascript);
+        Page page(&profile, interceptor, login, request.debug_javascript);
         apply_settings(*page.settings(), request);
 
         QWebEngineView view;
@@ -591,14 +769,16 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 QtPrintedPage render_pdf(const QtPageRequest &request,
                          const QtPrintOptions &options,
                          rust::Str screen_styles, rust::Str page_facts,
-                         const FileGuard &files) {
+                         const FileGuard &files, const Requests &requests) {
     QtPrintedPage printed;
     printed.is_wide = false;
     printed.pdf = render_on_qt_thread(request.sandbox, [&] {
-        Interceptor interceptor(files); // outlives what uses it
+        // These outlive what uses them.
+        Interceptor interceptor(files, requests, request.requests);
+        Login login(requests, request.requests);
         QWebEngineProfile profile;      // off the record
         profile.setUrlRequestInterceptor(&interceptor);
-        Page page(&profile, interceptor, request.debug_javascript);
+        Page page(&profile, interceptor, login, request.debug_javascript);
         apply_settings(*page.settings(), request);
         // The paper is white already.  Headers and footers are printed on
         // their own, and would cover the page.
@@ -616,7 +796,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         if (!screen_styles.empty()) {
             const QString script = QString::fromUtf8(
                 screen_styles.data(), static_cast<int>(screen_styles.size()));
-            for (const QString &url : use_screen_styles(page, script, files)) {
+            for (const QString &url : use_screen_styles(page, script, files, requests)) {
                 printed.unread.push_back(url.toStdString());
             }
         }

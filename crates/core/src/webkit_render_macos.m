@@ -45,7 +45,31 @@ static BOOL on_main_thread(void) {
 /* The process that runs the page has ended.  Nothing will happen any more. */
 @property (atomic) BOOL crashed;
 @property (atomic, strong) NSError *loadError;
+/* There is something of the page. */
+@property (atomic) BOOL committed;
+/* What a server did that wants another password. */
+@property (atomic, strong) NSString *loginError;
+/* Valid for as long as the page is open. */
+@property (atomic) const WkRequests *requests;
 @end
+
+/* Whether a host may get the cookies and the password. */
+static BOOL is_trusted(const WkRequests *requests, NSString *host) {
+    host = host.lowercaseString;
+    /* Here the address has no brackets, which it has in a URL. */
+    if ([host containsString:@":"]) {
+        host = [NSString stringWithFormat:@"[%@]", host];
+    }
+    for (const char *const *own = requests->hosts; *own; own++) {
+        NSString *name = @(*own);
+        if ([host isEqualToString:name]) return YES;
+        if ([name hasPrefix:@"."] &&
+            [[@"." stringByAppendingString:host] hasSuffix:name]) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 @implementation WKRenderDelegate
 {
@@ -53,6 +77,11 @@ static BOOL on_main_thread(void) {
      * take a pointer to them from the same translation unit. */
     @public BOOL _loadDone;
     @public BOOL _loadFailed;
+}
+
+- (void)webView:(WKWebView *)webView
+    didCommitNavigation:(WKNavigation *)navigation {
+    self.committed = YES;
 }
 
 - (void)webView:(WKWebView *)webView
@@ -74,6 +103,42 @@ static BOOL on_main_thread(void) {
     self.loadError = error;
     self.loadFailed = YES;
     self.loadDone = YES;
+}
+
+- (void)webView:(WKWebView *)webView
+    didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge
+                    completionHandler:
+        (void (^)(NSURLSessionAuthChallengeDisposition disposition,
+                  NSURLCredential *credential))answer {
+    NSURLProtectionSpace *space = challenge.protectionSpace;
+    NSString *method = space.authenticationMethod;
+    BOOL wantsPassword =
+        [method isEqualToString:NSURLAuthenticationMethodHTTPBasic] ||
+        [method isEqualToString:NSURLAuthenticationMethodHTTPDigest] ||
+        [method isEqualToString:NSURLAuthenticationMethodNTLM];
+    if (!wantsPassword || space.isProxy) {
+        answer(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+        return;
+    }
+    BOOL isOurs =
+        self.requests->username && is_trusted(self.requests, space.host);
+    if (!isOurs && self.committed) {
+        /* Go on without one. */
+        answer(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    } else if (!isOurs || challenge.previousFailureCount > 0) {
+        self.loginError = [NSString
+            stringWithFormat:@"%@ %s", space.host,
+                             isOurs ? WK_REFUSED_PASSWORD : WK_WANTS_PASSWORD];
+        self.loadFailed = YES;
+        self.loadDone = YES;
+        answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    } else {
+        answer(NSURLSessionAuthChallengeUseCredential,
+               [NSURLCredential
+                   credentialWithUser:@(self.requests->username)
+                             password:@(self.requests->password)
+                          persistence:NSURLCredentialPersistenceForSession]);
+    }
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
@@ -147,6 +212,8 @@ static int add_content_rules(WKWebViewConfiguration *config,
 
 static WKWebViewConfiguration *new_configuration(int enable_javascript) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    /* Otherwise cookies and passwords would still be there for the next page. */
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     if (@available(macOS 11.0, *)) {
         config.defaultWebpagePreferences.allowsContentJavaScript =
             enable_javascript != 0;
@@ -272,16 +339,60 @@ static int after_load(WKWebView *webView, WKRenderDelegate *delegate,
 
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
 
+static int add_cookies(WKWebView *webView, const WkRequests *requests) {
+    WKHTTPCookieStore *store =
+        webView.configuration.websiteDataStore.httpCookieStore;
+    for (const char *const *cookie = requests->cookies; *cookie; cookie += 2) {
+        for (const char *const *host = requests->hosts; *host; host++) {
+            NSHTTPCookie *new = [NSHTTPCookie cookieWithProperties:@{
+                NSHTTPCookieName : @(cookie[0]),
+                NSHTTPCookieValue : @(cookie[1]),
+                NSHTTPCookieDomain : @(*host),
+                NSHTTPCookiePath : @"/",
+            }];
+            __block BOOL done = NO;
+            if (new) {
+                [store setCookie:new completionHandler:^{ done = YES; }];
+                spin_runloop_until(&done, 60.0);
+            }
+            if (!done) {
+                snprintf(wk_err_buf, sizeof(wk_err_buf),
+                         "WebKit did not take the cookie %s", cookie[0]);
+                return WK_ERR_RENDER;
+            }
+        }
+    }
+    return WK_OK;
+}
+
+static int login_failed(WKRenderDelegate *delegate) {
+    snprintf(wk_err_buf, sizeof(wk_err_buf), "%s",
+             delegate.loginError.UTF8String);
+    return WK_ERR_LOAD;
+}
+
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
                     const char *url, const WkScripts *scripts,
-                    char **out_script_errors) {
+                    const WkRequests *requests, char **out_script_errors) {
     NSURL *nsUrl = url_from_c_string(url);
     if (!nsUrl) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "invalid URL: %s", url);
         return WK_ERR_LOAD;
     }
 
-    [webView loadRequest:[NSURLRequest requestWithURL:nsUrl]];
+    delegate.requests = requests;
+    int rc = add_cookies(webView, requests);
+    if (rc != WK_OK) return rc;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:nsUrl];
+    for (const char *const *header = requests->headers; *header; header += 2) {
+        [request setValue:@(header[1]) forHTTPHeaderField:@(header[0])];
+    }
+    if (requests->body) {
+        request.HTTPMethod = @"POST";
+        request.HTTPBody = [NSData dataWithBytes:requests->body
+                                          length:requests->body_len];
+    }
+    [webView loadRequest:request];
 
     /* Wait up to 60 s for load to complete. */
     spin_runloop_until(&delegate->_loadDone, 60.0);
@@ -292,6 +403,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
         return WK_ERR_LOAD;
     }
     if (delegate.crashed) return page_crashed();
+    if (delegate.loginError) return login_failed(delegate);
     if (delegate.loadFailed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "page load failed: %s",
                  delegate.loadError.localizedDescription.UTF8String
@@ -300,7 +412,8 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     }
 
     NSMutableString *errors = [NSMutableString string];
-    int rc = after_load(webView, delegate, scripts, errors);
+    rc = after_load(webView, delegate, scripts, errors);
+    if (rc == WK_OK && delegate.loginError) rc = login_failed(delegate);
     if (rc == WK_OK && errors.length > 0) {
         *out_script_errors = strdup(errors.UTF8String);
     }
@@ -419,7 +532,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         webView.navigationDelegate = delegate;
 
         int rc = load_url(webView, delegate, url, &opts->scripts,
-                          out_script_errors);
+                          &opts->requests, out_script_errors);
         if (rc != WK_OK) return rc;
 
         NSString *facts = evaluate(webView, @(opts->page_facts));
@@ -615,6 +728,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   const WkScripts *scripts,
                   const char *content_rules,
+                  const WkRequests *requests,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors) {
     @autoreleasepool {
@@ -652,7 +766,8 @@ int wk_render_png(const char *url,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        int rc = load_url(webView, delegate, url, scripts, out_script_errors);
+        int rc = load_url(webView, delegate, url, scripts, requests,
+                          out_script_errors);
         if (rc != WK_OK) return rc;
 
         /* They would take room from the page. */

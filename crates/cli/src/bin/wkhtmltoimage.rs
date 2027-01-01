@@ -1,5 +1,5 @@
 use clap::Parser;
-use wkhtmltopdf_settings::{LogLevel, Proxy};
+use wkhtmltopdf_settings::{LogLevel, PostItem, Proxy};
 
 /// Builds with Qt WebEngine use it unless told otherwise.
 const DEFAULT_BACKEND: &str = if cfg!(feature = "qt-webkit") {
@@ -115,6 +115,25 @@ pub struct Cli {
     /// Set an additional HTTP header (repeatable).
     #[arg(long, value_names = ["name", "value"], num_args = 2)]
     pub custom_header: Vec<String>,
+
+    /// Add HTTP headers specified by --custom-header for each resource request.
+    #[arg(long, overrides_with = "no_custom_header_propagation")]
+    pub custom_header_propagation: bool,
+
+    /// Do not add HTTP headers specified by --custom-header for each resource request.
+    #[arg(
+        long = "no-custom-header-propagation",
+        overrides_with = "custom_header_propagation"
+    )]
+    pub no_custom_header_propagation: bool,
+
+    /// Add an additional post field (repeatable).
+    #[arg(long, value_names = ["name", "value"], num_args = 2)]
+    pub post: Vec<String>,
+
+    /// Post a file (repeatable).
+    #[arg(long, value_names = ["name", "path"], num_args = 2)]
+    pub post_file: Vec<String>,
 
     /// Use a proxy.
     #[arg(long, value_name = "proxy")]
@@ -281,6 +300,16 @@ fn main() {
                 .load_page
                 .custom_headers
                 .push((pair[0].clone(), pair[1].clone()));
+        }
+    }
+    settings.load_page.repeat_custom_headers = cli.custom_header_propagation;
+    for (items, file) in [(&cli.post, false), (&cli.post_file, true)] {
+        for pair in items.chunks_exact(2) {
+            settings.load_page.post.push(PostItem {
+                name: pair[0].clone(),
+                value: pair[1].clone(),
+                file,
+            });
         }
     }
     if let Some(proxy) = &cli.proxy {

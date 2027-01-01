@@ -18,6 +18,9 @@ use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
 use crate::renderer::{page_facts_script, AfterLoad, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
+use crate::requests::PageRequests;
+#[cfg(has_webkit)]
+use crate::requests::{Host, Requests};
 #[cfg(has_webkit)]
 use crate::scale::EngineScale;
 use crate::scale::PrintScale;
@@ -62,6 +65,19 @@ mod ffi {
         pub screen_styles: *const c_char,
         pub content_rules: *const c_char,
         pub page_facts: *const c_char,
+        pub requests: WkRequests,
+    }
+
+    #[repr(C)]
+    pub(super) struct WkRequests {
+        pub hosts: *const *const c_char,
+        pub cookies: *const *const c_char,
+        pub headers: *const *const c_char,
+        pub username: *const c_char,
+        pub password: *const c_char,
+        pub body: *const c_uchar,
+        pub body_len: usize,
+        pub form_script: *const c_char,
     }
 
     extern "C" {
@@ -83,6 +99,7 @@ mod ffi {
             smart_width: c_int,
             scripts: *const WkScripts,
             content_rules: *const c_char,
+            requests: *const WkRequests,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
             out_script_errors: *mut *mut c_char,
@@ -144,9 +161,7 @@ fn content_rules(
 #[cfg(has_webkit)]
 struct CScripts {
     enable_javascript: bool,
-    _run_scripts: Vec<std::ffi::CString>,
-    /// Ends with null.
-    pointers: Vec<*const std::os::raw::c_char>,
+    run_scripts: CStrings,
     window_status: Option<std::ffi::CString>,
     js_delay_ms: std::os::raw::c_int,
 }
@@ -154,21 +169,10 @@ struct CScripts {
 #[cfg(has_webkit)]
 impl CScripts {
     fn new(enable_javascript: bool, then: &AfterLoad) -> Result<Self, RenderError> {
-        use std::ffi::CString;
-
-        let string = |text: &str| {
-            CString::new(text).map_err(|_| {
-                RenderError::RenderFailed("a NUL byte in --run-script or --window-status".into())
-            })
-        };
-        let run_scripts = then.run_scripts.iter().map(|script| string(script));
-        let run_scripts = run_scripts.collect::<Result<Vec<_>, _>>()?;
-        let pointers = run_scripts.iter().map(|script| script.as_ptr());
         Ok(Self {
             enable_javascript,
-            pointers: pointers.chain([std::ptr::null()]).collect(),
-            _run_scripts: run_scripts,
-            window_status: then.window_status.map(string).transpose()?,
+            run_scripts: CStrings::new(then.run_scripts.iter().map(String::as_str))?,
+            window_status: then.window_status.map(c_string).transpose()?,
             js_delay_ms: then.js_delay.as_millis().try_into().unwrap_or(i32::MAX),
         })
     }
@@ -177,9 +181,103 @@ impl CScripts {
     fn to_ffi(&self) -> ffi::WkScripts {
         ffi::WkScripts {
             enable_javascript: self.enable_javascript.into(),
-            run_scripts: self.pointers.as_ptr(),
+            run_scripts: self.run_scripts.pointers.as_ptr(),
             window_status: pointer_or_null(&self.window_status),
             js_delay_ms: self.js_delay_ms,
+        }
+    }
+}
+
+/// Strings as the C side takes them, in a list that ends with null.
+#[cfg(has_webkit)]
+struct CStrings {
+    _strings: Vec<std::ffi::CString>,
+    pointers: Vec<*const std::os::raw::c_char>,
+}
+
+#[cfg(has_webkit)]
+impl CStrings {
+    fn new<'a>(strings: impl IntoIterator<Item = &'a str>) -> Result<Self, RenderError> {
+        let strings = strings.into_iter().map(c_string);
+        let strings = strings.collect::<Result<Vec<_>, _>>()?;
+        let pointers = strings.iter().map(|string| string.as_ptr());
+        Ok(Self {
+            pointers: pointers.chain([std::ptr::null()]).collect(),
+            _strings: strings,
+        })
+    }
+
+    /// Names and values, one after the other.
+    fn of_pairs(pairs: &[(String, String)]) -> Result<Self, RenderError> {
+        let pairs = pairs.iter();
+        Self::new(pairs.flat_map(|(name, value)| [name.as_str(), value.as_str()]))
+    }
+}
+
+#[cfg(has_webkit)]
+fn c_string(text: &str) -> Result<std::ffi::CString, RenderError> {
+    std::ffi::CString::new(text)
+        .map_err(|_| RenderError::RenderFailed("a NUL byte in an option".into()))
+}
+
+/// [`Requests`] as the C side takes them, and what they point to.
+#[cfg(has_webkit)]
+struct CRequests {
+    hosts: CStrings,
+    cookies: CStrings,
+    headers: CStrings,
+    username: Option<std::ffi::CString>,
+    password: Option<std::ffi::CString>,
+    body: Option<Vec<u8>>,
+    form_script: Option<std::ffi::CString>,
+}
+
+#[cfg(has_webkit)]
+impl CRequests {
+    fn new(requests: &Requests, url: &str) -> Result<Self, RenderError> {
+        let hosts: Vec<String> = requests.hosts.iter().map(Host::domain).collect();
+        let (username, password) = requests.login.clone().unzip();
+        #[cfg(target_os = "linux")]
+        if requests.posts() && !requests.headers.is_empty() {
+            return Err(RenderError::RenderFailed(
+                "on Linux, webkit cannot do both --custom-header and --post; chrome can".into(),
+            ));
+        }
+        // WebKitGTK cannot be given a body.
+        #[cfg(target_os = "linux")]
+        let (headers, body, form_script) =
+            (requests.headers.clone(), None, requests.form_script(url));
+        #[cfg(not(target_os = "linux"))]
+        let (headers, body, form_script) = match requests.post(url) {
+            Some((headers, body)) => (headers, Some(body), None::<String>),
+            None => (requests.headers.clone(), None, None),
+        };
+        let optional = |text: Option<String>| text.as_deref().map(c_string).transpose();
+        Ok(Self {
+            hosts: CStrings::new(hosts.iter().map(String::as_str))?,
+            cookies: CStrings::of_pairs(&requests.cookies)?,
+            headers: CStrings::of_pairs(&headers)?,
+            username: optional(username)?,
+            password: optional(password)?,
+            body,
+            form_script: optional(form_script)?,
+        })
+    }
+
+    /// Valid for as long as `self`.
+    fn to_ffi(&self) -> ffi::WkRequests {
+        ffi::WkRequests {
+            hosts: self.hosts.pointers.as_ptr(),
+            cookies: self.cookies.pointers.as_ptr(),
+            headers: self.headers.pointers.as_ptr(),
+            username: pointer_or_null(&self.username),
+            password: pointer_or_null(&self.password),
+            body: self
+                .body
+                .as_ref()
+                .map_or(std::ptr::null(), |body| body.as_ptr()),
+            body_len: self.body.as_ref().map_or(0, Vec::len),
+            form_script: pointer_or_null(&self.form_script),
         }
     }
 }
@@ -223,6 +321,8 @@ pub struct WebkitPdfOptions {
     pub find_names: BTreeSet<String>,
     /// The local files that the page may use.
     pub files: FileAccess,
+    /// What goes along with its requests.
+    pub requests: PageRequests,
 }
 
 impl Default for WebkitPdfOptions {
@@ -239,6 +339,7 @@ impl Default for WebkitPdfOptions {
             find_headings: false,
             find_names: BTreeSet::new(),
             files: FileAccess::default(),
+            requests: PageRequests::default(),
         }
     }
 }
@@ -299,6 +400,12 @@ pub fn webkit_print_to_pdf(
     );
     let scripts = CScripts::new(opts.enable_javascript, &then)?;
 
+    let requests = opts.requests.for_page(input)?;
+    // It takes what a local page loads for that of others.  There is no setting for
+    // that which macOS has for anybody but Safari, or that WebKitGTK has at all.
+    let request_warnings = requests.warnings(false);
+    let requests = CRequests::new(&requests, &url_str)?;
+
     let c_opts = ffi::WkPdfOptions {
         paper: ffi_paper(&papers[0], css),
         wide_paper: ffi_paper(&papers[1], wide_css),
@@ -311,6 +418,7 @@ pub fn webkit_print_to_pdf(
         screen_styles: screen_styles.as_ptr(),
         content_rules: pointer_or_null(&content_rules),
         page_facts: page_facts.as_ptr(),
+        requests: requests.to_ffi(),
     };
 
     let mut data: *mut u8 = ptr::null_mut();
@@ -332,7 +440,8 @@ pub fn webkit_print_to_pdf(
             &mut script_errors,
         )
     };
-    let warnings = script_warnings(script_errors);
+    let mut warnings = script_warnings(script_errors);
+    warnings.extend(request_warnings);
 
     if rc != 0 {
         return Err(match rc {
@@ -394,6 +503,8 @@ pub struct WebkitRenderer {
     pub js_delay: u32,
     /// The local files that the page may use.
     pub files: FileAccess,
+    /// What goes along with its requests.
+    pub requests: PageRequests,
 }
 
 impl WebkitRenderer {
@@ -407,6 +518,7 @@ impl WebkitRenderer {
             window_status: None,
             js_delay: 200,
             files: FileAccess::default(),
+            requests: PageRequests::default(),
         }
     }
 }
@@ -437,6 +549,11 @@ impl Renderer for WebkitRenderer {
             self.js_delay,
         );
         let scripts = CScripts::new(self.enable_javascript, &then)?;
+        let requests = self.requests.for_page(input)?;
+        // It takes what a local page loads for that of others.  There is no setting for
+        // that which macOS has for anybody but Safari, or that WebKitGTK has at all.
+        let request_warnings = requests.warnings(false);
+        let requests = CRequests::new(&requests, &url_str)?;
         let mut script_errors = ptr::null_mut();
 
         let mut data: *mut u8 = ptr::null_mut();
@@ -450,12 +567,14 @@ impl Renderer for WebkitRenderer {
                 self.smart_width as c_int,
                 &scripts.to_ffi(),
                 pointer_or_null(&content_rules),
+                &requests.to_ffi(),
                 &mut data,
                 &mut len,
                 &mut script_errors,
             )
         };
-        let warnings = script_warnings(script_errors);
+        let mut warnings = script_warnings(script_errors);
+        warnings.extend(request_warnings);
 
         if rc != 0 {
             return Err(match rc {

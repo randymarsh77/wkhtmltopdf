@@ -20,7 +20,7 @@ use wkhtmltopdf_core::options::{
 };
 use wkhtmltopdf_core::ChromeRenderer;
 use wkhtmltopdf_core::{
-    ConvertError, Converter, FileAccess, HeadlessRenderer, PageWarnings, Renderer,
+    ConvertError, Converter, FileAccess, HeadlessRenderer, PageRequests, PageWarnings, Renderer,
 };
 use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
 
@@ -111,10 +111,12 @@ impl Converter for ImageConverter {
         let height = given(self.settings.screen_height).unwrap_or(0);
         let (web, load) = (&self.settings.web, &self.settings.load_page);
         let files = FileAccess::from_settings(load);
+        let requests = PageRequests::from_settings(load);
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.files = files;
+                renderer.requests = requests;
                 renderer.enable_javascript = web.enable_javascript;
                 renderer.run_scripts = load.run_script.clone();
                 renderer.window_status = load.window_status.clone();
@@ -129,6 +131,7 @@ impl Converter for ImageConverter {
             RenderBackend::Webkit => {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.files = files;
+                renderer.requests = requests;
                 renderer.enable_javascript = web.enable_javascript;
                 renderer.run_scripts = load.run_script.clone();
                 renderer.window_status = load.window_status.clone();

@@ -38,7 +38,8 @@ use wkhtmltopdf_core::options::{
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
     chrome_print_to_pdf, webkit_print_to_pdf, ChromePdfOptions, ConvertError, Converter,
-    FileAccess, HeadlessRenderer, PageGeometry, PageWarnings, PrintScale, WebkitPdfOptions,
+    FileAccess, HeadlessRenderer, PageGeometry, PageRequests, PageWarnings, PrintScale,
+    WebkitPdfOptions,
 };
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
@@ -180,6 +181,14 @@ impl PdfConverter {
             if missing.is_empty() {
                 continue;
             }
+            if !object.load.post.is_empty() {
+                // Posting again could do something again.
+                self.page_warnings.add_new(&[format!(
+                    "links to these names in a page that was posted to are missing: {}",
+                    missing.into_iter().collect::<Vec<_>>().join(", ")
+                )]);
+                continue;
+            }
             asked.extend(missing);
             let printed = self.print(source.input(), object, geometry, find(object, asked))?;
             self.page_warnings.add_new(&printed.warnings);
@@ -232,6 +241,7 @@ impl PdfConverter {
         let (web, load) = (&object.web, &object.load);
         let scale = PrintScale::from_settings(web, load)?;
         let files = FileAccess::from_settings(load);
+        let requests = PageRequests::from_settings(load);
         match self.backend {
             RenderBackend::Chrome => chrome_print_to_pdf(
                 input,
@@ -239,6 +249,7 @@ impl PdfConverter {
                     geometry,
                     scale,
                     files,
+                    requests,
                     enable_javascript: web.enable_javascript,
                     run_scripts: load.run_script.clone(),
                     window_status: load.window_status.clone(),
@@ -255,6 +266,7 @@ impl PdfConverter {
                     geometry,
                     scale,
                     files,
+                    requests,
                     enable_javascript: web.enable_javascript,
                     run_scripts: load.run_script.clone(),
                     window_status: load.window_status.clone(),
@@ -387,7 +399,11 @@ impl PdfConverter {
                     headings: true,
                     ..Find::default()
                 };
-                let printed = self.print(&input, &beside_page(object), *geometry, find)?;
+                let mut beside = beside_page(object);
+                // No server has anything to do with it.
+                beside.load.cookies.clear();
+                beside.load.username = None;
+                let printed = self.print(&input, &beside, *geometry, find)?;
                 self.page_warnings.add_new(&printed.warnings);
                 *part = Some(Part::read(printed, geometry).map_err(failed)?);
             }

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::file_access::FileGuard;
 use crate::renderer::{AfterLoad, RenderError, PAGE_SIZE_SCRIPT};
+use crate::requests::Requests;
 
 /// How long Chrome may take for a step that does not load, print or
 /// take a picture.
@@ -38,10 +39,10 @@ fn failed(message: impl Into<String>) -> RenderError {
 }
 
 /// A running Chrome with one page.  It ends when this is dropped.
-pub(crate) struct ChromePage {
+pub(crate) struct ChromePage<'a> {
     chrome: Child,
     /// To Chrome.  `None` once the pipe is closed.
-    requests: Option<Box<dyn Write>>,
+    commands: Option<Box<dyn Write>>,
     /// From Chrome, read by a thread because a pipe has no timeouts.
     messages: Receiver<Value>,
     last_id: u64,
@@ -55,13 +56,20 @@ pub(crate) struct ChromePage {
     has_crashed: bool,
     enable_javascript: bool,
     files: FileGuard,
+    requests: &'a Requests,
+    /// The request for the page itself, the last one if it is redirected, and the
+    /// answers to Chrome about it.
+    page_request: Value,
+    page_answers: Vec<u64>,
+    /// The requests that the password was sent with, each with its session.
+    logins: Vec<(Value, Value)>,
     /// The scripts that failed, for the user.
     script_errors: Vec<String>,
     /// Chrome's profile and its messages.  Removed after Chrome has ended.
     directory: tempfile::TempDir,
 }
 
-impl ChromePage {
+impl<'a> ChromePage<'a> {
     /// Start Chrome and open an empty page.
     ///
     /// Now and then, on a busy machine, a Chrome ends while it starts or never
@@ -70,9 +78,13 @@ impl ChromePage {
         chrome: &Path,
         no_sandbox: bool,
         enable_javascript: bool,
+        requests: &'a Requests,
         files: impl Fn() -> FileGuard,
     ) -> Result<Self, RenderError> {
-        let start = |timeout| Self::start(chrome, no_sandbox, enable_javascript, files(), timeout);
+        let start = |timeout| {
+            let (files, script) = (files(), enable_javascript);
+            Self::start(chrome, no_sandbox, script, requests, files, timeout)
+        };
         let mut page = match start(START_TIMEOUT) {
             Err(RenderError::RenderFailed(_)) => start(STEP_TIMEOUT)?,
             started => started?,
@@ -85,6 +97,7 @@ impl ChromePage {
         chrome: &Path,
         no_sandbox: bool,
         enable_javascript: bool,
+        requests: &'a Requests,
         files: FileGuard,
         step_timeout: Duration,
     ) -> Result<Self, RenderError> {
@@ -105,7 +118,7 @@ impl ChromePage {
             args.push("--no-sandbox".into());
         }
         let stderr = File::create(directory.path().join("stderr"))?;
-        let (child, requests, responses) = spawn(chrome, &args, stderr).map_err(|e| {
+        let (child, commands, responses) = spawn(chrome, &args, stderr).map_err(|e| {
             RenderError::BackendUnavailable(format!(
                 "failed to run Chrome at '{}': {e}",
                 chrome.display()
@@ -127,7 +140,7 @@ impl ChromePage {
 
         let mut page = Self {
             chrome: child,
-            requests: Some(requests),
+            commands: Some(commands),
             messages,
             last_id: 0,
             step_timeout,
@@ -138,6 +151,10 @@ impl ChromePage {
             has_crashed: false,
             enable_javascript,
             files,
+            requests,
+            page_request: Value::Null,
+            page_answers: Vec::new(),
+            logins: Vec::new(),
             script_errors: Vec::new(),
             directory,
         };
@@ -154,7 +171,7 @@ impl ChromePage {
         page.main_frame = frame["id"].clone();
         page.blank_document = frame["loaderId"].clone();
         page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
-        for (method, parameters) in page.protection() {
+        for (method, parameters) in page.preparation() {
             page.call(method, parameters)?;
         }
         Ok(page)
@@ -162,7 +179,8 @@ impl ChromePage {
 
     /// What it was not allowed to do, for the user.
     pub(crate) fn warnings(&self) -> Vec<String> {
-        [self.files.warnings(), self.script_errors.clone()].concat()
+        let requests = self.requests.warnings(true);
+        [requests, self.files.warnings(), self.script_errors.clone()].concat()
     }
 
     /// Choose whose styles apply, `screen` or `print`, also when it prints.
@@ -173,9 +191,15 @@ impl ChromePage {
 
     /// Load a page, and do `then` in it.
     pub(crate) fn load(&mut self, url: &str, then: &AfterLoad) -> Result<(), RenderError> {
+        if !self.sends_cookies_itself() {
+            self.add_cookies(url)?;
+        }
         let result =
             self.call_with_timeout("Page.navigate", json!({ "url": url }), LOAD_TIMEOUT)?;
         if let Some(error) = result["errorText"].as_str() {
+            if error == "net::ERR_INVALID_AUTH_CREDENTIALS" {
+                return Err(failed(Requests::login_failed(url, false)));
+            }
             return Err(failed(format!("could not load {url}: {error}")));
         }
         let deadline = Instant::now() + LOAD_TIMEOUT;
@@ -200,6 +224,31 @@ impl ChromePage {
             }
         }
         self.pause(then.js_delay)
+    }
+
+    /// Chrome does not send cookies of a server to it when a local page asks.
+    fn sends_cookies_itself(&self) -> bool {
+        self.requests.is_local && !self.requests.cookies.is_empty()
+    }
+
+    /// Give the page the cookies of the user, which its scripts see too.
+    fn add_cookies(&mut self, url: &str) -> Result<(), RenderError> {
+        let mut cookies = Vec::new();
+        for (name, value) in &self.requests.cookies {
+            for host in &self.requests.hosts {
+                let mut cookie = json!({ "name": name, "value": value, "path": "/" });
+                if host.has_others {
+                    cookie["domain"] = format!(".{}", host.name).into();
+                } else {
+                    cookie["url"] = url.into();
+                }
+                cookies.push(cookie);
+            }
+        }
+        if !cookies.is_empty() {
+            self.call("Network.setCookies", json!({ "cookies": cookies }))?;
+        }
+        Ok(())
     }
 
     /// Not a sleep: a page may open a dialog, which stops it until answered.
@@ -362,8 +411,8 @@ impl ChromePage {
         }
         let mut message = message.to_string().into_bytes();
         message.push(0);
-        let sent = match &mut self.requests {
-            Some(requests) => requests.write_all(&message).and_then(|()| requests.flush()),
+        let sent = match &mut self.commands {
+            Some(commands) => commands.write_all(&message).and_then(|()| commands.flush()),
             None => Err(std::io::ErrorKind::BrokenPipe.into()),
         };
         match sent {
@@ -398,25 +447,28 @@ impl ChromePage {
             Some("Inspector.targetCrashed") => self.has_crashed = true,
             // It waits for an answer.
             Some("Fetch.requestPaused") => {
-                let id = &parameters["requestId"];
-                let url = parameters["request"]["url"].as_str().unwrap_or_default();
-                let (method, answer) = if self.files.allows(url) {
-                    ("Fetch.continueRequest", json!({ "requestId": id }))
-                } else if parameters["resourceType"] == "Document" {
-                    // An empty page, as in the original.  An error would show a
-                    // page of Chrome's or, if aborted, never finish loading.
-                    let answer = json!({ "requestId": id, "responseCode": 200 });
-                    ("Fetch.fulfillRequest", answer)
-                } else {
-                    let answer = json!({ "requestId": id, "errorReason": "AccessDenied" });
-                    ("Fetch.failRequest", answer)
-                };
-                self.send_to(message["sessionId"].clone(), method, answer)?;
+                let session = &message["sessionId"];
+                // A frame with a process of its own counts its requests anew.
+                let is_main = session.as_str() == self.session.as_deref();
+                let (method, answer) = self.answer_to(parameters, is_main);
+                let id = self.send_to(session.clone(), method, answer)?;
+                if is_main && parameters["requestId"] == self.page_request {
+                    self.page_answers.push(id);
+                }
+            }
+            Some("Fetch.authRequired") => {
+                let session = &message["sessionId"];
+                let answer = self.login_to(parameters, session)?;
+                let answer = json!({
+                    "requestId": parameters["requestId"],
+                    "authChallengeResponse": answer,
+                });
+                self.send_to(session.clone(), "Fetch.continueWithAuth", answer)?;
             }
             // A frame with a process of its own, which waits too.
             Some("Target.attachedToTarget") if self.session.is_some() => {
                 let session = &parameters["sessionId"];
-                for (method, parameters) in self.protection() {
+                for (method, parameters) in self.preparation() {
                     self.send_to(session.clone(), method, parameters)?;
                 }
                 self.send_to(
@@ -424,6 +476,12 @@ impl ChromePage {
                     "Runtime.runIfWaitingForDebugger",
                     json!({}),
                 )?;
+            }
+            // The page would wait forever.
+            None if self.page_answers.iter().any(|id| message["id"] == *id) => {
+                if let Some(error) = message["error"]["message"].as_str() {
+                    return Err(failed(format!("Chrome refused to ask for the page: {error}")));
+                }
             }
             _ => {}
         }
@@ -433,14 +491,110 @@ impl ChromePage {
         Ok(Some(message))
     }
 
+    /// The answer to Chrome when it wants to ask for something.  `is_main` is whether
+    /// that is for the process of the page itself.
+    fn answer_to(&mut self, paused: &Value, is_main: bool) -> (&'static str, Value) {
+        let (id, request) = (&paused["requestId"], &paused["request"]);
+        let url = request["url"].as_str().unwrap_or_default();
+        let is_document = paused["resourceType"] == "Document";
+        if !self.files.allows(url) {
+            if is_document {
+                // An empty page, as in the original.  An error would show a
+                // page of Chrome's or, if aborted, never finish loading.
+                let answer = json!({ "requestId": id, "responseCode": 200 });
+                return ("Fetch.fulfillRequest", answer);
+            }
+            let answer = json!({ "requestId": id, "errorReason": "AccessDenied" });
+            return ("Fetch.failRequest", answer);
+        }
+
+        let requests = self.requests;
+        let mut answer = json!({ "requestId": id });
+        let mut headers = Vec::new();
+        let is_first =
+            self.page_request.is_null() && is_document && paused["frameId"] == self.main_frame;
+        let is_redirected =
+            is_main && paused.get("redirectedRequestId") == Some(&self.page_request);
+        let is_page = is_first || is_redirected;
+        if is_page {
+            self.page_request = id.clone();
+        }
+        let is_trusted = requests.trusts(url);
+        if requests.repeat_headers || (is_page && is_trusted) {
+            headers.clone_from(&requests.headers);
+        }
+        let post = is_first.then(|| requests.post(url)).flatten();
+        if let Some((all, body)) = post {
+            let body = base64::engine::general_purpose::STANDARD.encode(body);
+            answer["method"] = "POST".into();
+            answer["postData"] = body.into();
+            headers = all;
+        }
+        if self.sends_cookies_itself() && is_trusted {
+            let cookies = requests.cookie_header();
+            headers.extend(cookies.map(|cookies| ("Cookie".to_owned(), cookies)));
+        }
+        if !headers.is_empty() {
+            // These take the place of all that Chrome has.
+            let chromes = request["headers"].as_object().into_iter().flatten();
+            let is_ours = |name: &str| {
+                headers
+                    .iter()
+                    .any(|(own, _)| own.eq_ignore_ascii_case(name))
+            };
+            let mut all: Vec<Value> = chromes
+                .filter(|(name, _)| !is_ours(name))
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let ours = headers.iter();
+            all.extend(ours.map(|(name, value)| json!({ "name": name, "value": value })));
+            answer["headers"] = all.into();
+        }
+        ("Fetch.continueRequest", answer)
+    }
+
+    /// The answer to a server that wants a password.
+    fn login_to(&mut self, parameters: &Value, session: &Value) -> Result<Value, RenderError> {
+        let challenge = &parameters["authChallenge"];
+        let url = parameters["request"]["url"].as_str().unwrap_or_default();
+        let login = self.requests.login.as_ref();
+        let login = login.filter(|_| challenge["source"] != "Proxy" && self.requests.trusts(url));
+        let Some((username, password)) = login else {
+            return Ok(json!({ "response": "Default" }));
+        };
+        let id = (session.clone(), parameters["requestId"].clone());
+        if self.logins.contains(&id) {
+            return Err(failed(Requests::login_failed(url, true)));
+        }
+        self.logins.push(id);
+        Ok(json!({
+            "response": "ProvideCredentials",
+            "username": username,
+            "password": password,
+        }))
+    }
+
     /// The commands that a page needs before it loads, and each frame of it with a
-    /// process of its own: to ask before it loads a local file, and not to run
-    /// scripts.  There are none if it may do all that.
-    fn protection(&self) -> Vec<(&'static str, Value)> {
+    /// process of its own: to ask before it loads something that [`Self::answer_to`]
+    /// and [`Self::login_to`] have to do with, and not to run scripts.  There are
+    /// none if nobody wants any of that.
+    fn preparation(&self) -> Vec<(&'static str, Value)> {
+        let requests = self.requests;
         let mut commands = Vec::new();
+        let mut patterns = Vec::new();
         if self.files.is_needed() {
-            let files = json!({ "patterns": [{ "urlPattern": "file:*" }] });
-            commands.push(("Fetch.enable", files));
+            patterns.push(json!({ "urlPattern": "file:*" }));
+        }
+        let has_login = requests.login.is_some();
+        let has_headers = !requests.headers.is_empty();
+        if has_login || (has_headers && requests.repeat_headers) || self.sends_cookies_itself() {
+            patterns.push(json!({ "urlPattern": "http*" }));
+        } else if has_headers || requests.posts() {
+            patterns.push(json!({ "urlPattern": "http*", "resourceType": "Document" }));
+        }
+        if !patterns.is_empty() {
+            let wanted = json!({ "patterns": patterns, "handleAuthRequests": has_login });
+            commands.push(("Fetch.enable", wanted));
         }
         if !self.enable_javascript {
             // Those that DevTools evaluates run nevertheless.
@@ -484,12 +638,12 @@ fn thrown(result: &Value) -> Option<String> {
     Some(text)
 }
 
-impl Drop for ChromePage {
+impl Drop for ChromePage<'_> {
     fn drop(&mut self) {
         self.session = None;
         // Errors mean that Chrome is ending already.
         let _ = self.send("Browser.close", json!({}));
-        self.requests = None;
+        self.commands = None;
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         while matches!(self.chrome.try_wait(), Ok(None)) {
             if Instant::now() > deadline {

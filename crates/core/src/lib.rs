@@ -11,6 +11,7 @@ pub mod file_access;
 pub mod io;
 pub mod options;
 pub mod renderer;
+pub mod requests;
 pub mod scale;
 pub mod webkit;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
@@ -19,6 +20,7 @@ pub use renderer::{
     HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
     Renderer,
 };
+pub use requests::PageRequests;
 pub use scale::PrintScale;
 pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 

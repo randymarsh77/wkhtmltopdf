@@ -64,6 +64,33 @@ typedef struct {
     int    js_delay_ms;
 } WkScripts;
 
+/* ── Requests ────────────────────────────────────────────────────────────── */
+
+/* What goes along with the requests of a page: see requests.rs.  All lists end
+ * with NULL. */
+typedef struct {
+    /* Who may get the cookies and the password.  One that starts with a dot
+     * stands for the host after it and for all below that. */
+    const char *const *hosts;
+    /* A name, its value, the next name, and so on. */
+    const char *const *cookies;
+    /* The same, for the request for the page itself. */
+    const char *const *headers;
+    /* NULL if there is no password. */
+    const char *username;
+    const char *password;
+    /* What to post to the page, or NULL to get it.  Where the engine cannot be
+     * given that, it is NULL and there is a script that posts the same when it
+     * runs in a page. */
+    const unsigned char *body;
+    size_t body_len;
+    const char *form_script;
+} WkRequests;
+
+/* What a server did, after its name.  The same as in requests.rs. */
+#define WK_REFUSED_PASSWORD "refused the username or the password"
+#define WK_WANTS_PASSWORD   "wants a username and a password"
+
 /* ── PDF rendering options ───────────────────────────────────────────────── */
 
 /* The margins are inside the paper. */
@@ -99,6 +126,7 @@ typedef struct {
     const char *content_rules;
     /* A script that returns a string, to evaluate before the page prints. */
     const char *page_facts;
+    WkRequests requests;
 } WkPdfOptions;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
@@ -144,6 +172,7 @@ int wk_render_pdf(const char *url,
  * @param smart_width      Widen the picture when the page does not fit.
  * @param scripts          The scripts that run in the page.
  * @param content_rules    The same as in WkPdfOptions.
+ * @param requests         What goes along with the requests of the page.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
  * @param out_script_errors  The same as for wk_render_pdf.
@@ -155,6 +184,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   const WkScripts *scripts,
                   const char *content_rules,
+                  const WkRequests *requests,
                   unsigned char **out_data,
                   size_t *out_len,
                   char **out_script_errors);

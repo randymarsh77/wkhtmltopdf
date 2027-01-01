@@ -7,6 +7,7 @@
 //! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
 use crate::file_access::FileGuard;
+use crate::requests::{Host, Requests};
 
 #[cxx::bridge(namespace = "wkhtmltopdf")]
 mod ffi {
@@ -15,6 +16,40 @@ mod ffi {
 
         /// Whether the page may load this URL.
         fn allows(self: &FileGuard, url: &str) -> bool;
+
+        type Requests;
+
+        /// Whether the host of this URL may get the cookies, the password and the
+        /// headers.
+        fn trusts(self: &Requests, url: &str) -> bool;
+    }
+
+    /// A cookie or a header.
+    struct QtPair {
+        name: String,
+        value: String,
+    }
+
+    /// What goes along with the requests of the page: see `requests.rs`.
+    struct QtRequests {
+        /// The domains that get the cookies.
+        cookie_domains: Vec<String>,
+        cookies: Vec<QtPair>,
+        /// All of them as a header, to send without the store for cookies, or empty.
+        cookie_header: String,
+        /// Whether to do that for everything.  Chromium does not send the cookies of
+        /// a server to it when a local page asks.
+        sends_cookie_header: bool,
+        headers: Vec<QtPair>,
+        /// Send `headers` with everything, and not only with the page itself.
+        repeat_headers: bool,
+        has_login: bool,
+        username: String,
+        password: String,
+        /// Whether to post to the page, and what.
+        is_post: bool,
+        post_headers: Vec<QtPair>,
+        body: Vec<u8>,
     }
 
     /// What to load, and how.
@@ -39,6 +74,7 @@ mod ffi {
         /// Keep Chromium's process sandbox.  Only the first request of a
         /// process can turn it off, because the engine starts once.
         sandbox: bool,
+        requests: QtRequests,
     }
 
     /// The picture to take, in CSS pixels.
@@ -89,6 +125,7 @@ mod ffi {
             request: &QtPageRequest,
             geometry: &QtImageGeometry,
             files: &FileGuard,
+            requests: &Requests,
         ) -> Result<Vec<u8>>;
 
         /// `screen_styles` is the script that makes the page print with its
@@ -100,10 +137,41 @@ mod ffi {
             screen_styles: &str,
             page_facts: &str,
             files: &FileGuard,
+            requests: &Requests,
         ) -> Result<QtPrintedPage>;
     }
 }
 
 pub use ffi::{
     render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions,
+    QtRequests,
 };
+
+impl QtRequests {
+    pub(crate) fn new(requests: &Requests, url: &str) -> Self {
+        let pairs = |pairs: &[(String, String)]| {
+            let pairs = pairs.iter().cloned();
+            pairs
+                .map(|(name, value)| ffi::QtPair { name, value })
+                .collect()
+        };
+        let post = requests.post(url);
+        let (username, password) = requests.login.clone().unwrap_or_default();
+        Self {
+            cookie_domains: requests.hosts.iter().map(Host::domain).collect(),
+            cookies: pairs(&requests.cookies),
+            cookie_header: requests.cookie_header().unwrap_or_default(),
+            sends_cookie_header: requests.is_local && !requests.cookies.is_empty(),
+            headers: pairs(&requests.headers),
+            repeat_headers: requests.repeat_headers,
+            has_login: requests.login.is_some(),
+            username,
+            password,
+            is_post: post.is_some(),
+            post_headers: post
+                .as_ref()
+                .map_or(Vec::new(), |(headers, _)| pairs(headers)),
+            body: post.map_or(Vec::new(), |(_, body)| body),
+        }
+    }
+}
