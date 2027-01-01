@@ -48,7 +48,8 @@ The workspace is organised into focused crates under the `crates/` directory:
 | `printpdf` | None, pure Rust | Everywhere, PDF only. |
 
 No backend follows every option yet.  Each reports the ones it was given and
-does not follow, on stderr (`--quiet` turns that off).
+does not follow, on stderr (`--quiet` turns that off).  Both binaries know every
+option of the original: `--help` lists the common ones, and `--extended-help` all.
 
 The browser engines print a page as large as the original does.  A CSS pixel is
 0.6 points on paper, and a page that is too wide then is shrunk to fit, down to
@@ -338,6 +339,15 @@ wkhtmltopdf --header-left "[page]" \
 
 # A table of contents after the cover
 wkhtmltopdf cover cover.html toc page.html output.pdf
+
+# The name of the page and its number at the top
+wkhtmltopdf --default-header page.html output.pdf
+
+# Several documents, each on a line of stdin, and all of them in landscape format
+wkhtmltopdf --orientation Landscape --read-args-from-stdin <<'LINES'
+--title 'The first' a.html a.pdf
+--title 'The second' b.html b.pdf
+LINES
 ```
 
 A document consists of one or more objects: `page <input file>`, where `page` can
@@ -346,6 +356,13 @@ the first object are for all of them, and those after an object for that object
 only.  Options for the whole document, such as `--margin-top`, can also be after
 an object, which the original refuses.  The output file is always the last
 argument.  `--toc` is short for `toc` before all other objects.
+
+With `--read-args-from-stdin`, each line of stdin is added to the arguments that
+are given, and makes a document.  Quotes and backslashes work in them as in a
+shell, so a path of Windows needs two backslashes for one.  The first document
+that fails ends the program.
+
+The exit code is 0 when all documents are written, and 1 otherwise.
 
 ### wkhtmltoimage
 

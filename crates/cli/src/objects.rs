@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 
 use clap::error::{Error, ErrorKind};
-use clap::{Command, CommandFactory, FromArgMatches};
+use clap::Command;
 
 use crate::Cli;
 
@@ -46,23 +46,46 @@ enum Part {
     Name(String),
 }
 
+/// What `--default-header` is short for.
+const DEFAULT_HEADER: [&str; 7] = [
+    "--header-left",
+    "[webpage]",
+    "--header-right",
+    "[page]/[toPage]",
+    "--margin-top",
+    "2cm",
+    "--header-line",
+];
+
 fn command() -> Command {
-    // As in the original, whatever follows an option is its value:
-    // `--header-left "- [page] -"`.
-    let mut command = Cli::command().mut_args(|arg| {
-        let has_values = !arg.is_positional() && arg.get_action().takes_values();
-        arg.allow_hyphen_values(has_values)
-    });
-    command.build();
-    command
+    wkhtmltopdf_cli::command::<Cli>()
 }
 
 /// Read all options, wherever they are.  `args` starts with the name of the
 /// program.
 pub fn parse_all(args: &[OsString]) -> Result<Cli, Error> {
-    let mut command = command();
-    let matches = command.try_get_matches_from_mut(args)?;
-    Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut command))
+    wkhtmltopdf_cli::parse(&with_default_header(&command(), args))
+}
+
+/// Put what `--default-header` is short for in its place, so that options after
+/// it win, and those before it do not.
+fn with_default_header(command: &Command, args: &[OsString]) -> Vec<OsString> {
+    let mut expanded = Vec::new();
+    let mut rest = args;
+    while let Some(first) = rest.first() {
+        if first == "--" {
+            break;
+        }
+        let (given, others) = rest.split_at(length(command, rest));
+        if first == "--default-header" {
+            expanded.extend(DEFAULT_HEADER.map(OsString::from));
+        } else {
+            expanded.extend_from_slice(given);
+        }
+        rest = others;
+    }
+    expanded.extend_from_slice(rest);
+    expanded
 }
 
 /// Find the objects in arguments that [`parse_all`] can read.
@@ -170,16 +193,31 @@ fn split(command: &Command, args: &[OsString]) -> Vec<Part> {
         if !only_names && text == "--" {
             only_names = true;
             rest = &rest[1..];
-        } else if !only_names && text.starts_with('-') && text != "-" {
-            let end = (1 + values_after(command, &text)).min(rest.len());
-            parts.push(Part::Option(rest[..end].to_vec()));
-            rest = &rest[end..];
+        } else if !only_names && is_option(&text) {
+            let (option, others) = rest.split_at(length(command, rest));
+            parts.push(Part::Option(option.to_vec()));
+            rest = others;
         } else {
             parts.push(Part::Name(text.into_owned()));
             rest = &rest[1..];
         }
     }
     parts
+}
+
+fn is_option(text: &str) -> bool {
+    text.starts_with('-') && text != "-"
+}
+
+/// How many arguments belong together at the start of `args`: a name, or an
+/// option and its values.
+fn length(command: &Command, args: &[OsString]) -> usize {
+    let first = args[0].to_string_lossy();
+    if is_option(&first) {
+        (1 + values_after(command, &first)).min(args.len())
+    } else {
+        1
+    }
 }
 
 /// How many of the arguments that follow this option are its values.
@@ -269,10 +307,16 @@ mod tests {
             "out.pdf",
         ]);
         let options: Vec<_> = found.objects.iter().map(|object| &object.options).collect();
-        assert_eq!([options[0].zoom, options[1].zoom], [Some(3.0), Some(2.0)]);
-        assert_eq!([options[0].no_images, options[1].no_images], [false, true]);
-        assert_eq!(options[0].cookie, ["a", "1"]);
-        assert_eq!(options[1].cookie, ["a", "1", "b", "2"]);
+        assert_eq!(
+            [options[0].common.zoom, options[1].common.zoom],
+            [Some(3.0), Some(2.0)]
+        );
+        assert_eq!(
+            [options[0].common.no_images, options[1].common.no_images],
+            [false, true]
+        );
+        assert_eq!(options[0].common.cookie, ["a", "1"]);
+        assert_eq!(options[1].common.cookie, ["a", "1", "b", "2"]);
     }
 
     #[test]
@@ -309,6 +353,53 @@ mod tests {
     fn an_option_given_again_wins() {
         let found = parse(&["--title", "a", "--title", "b", "in.html", "out.pdf"]);
         assert_eq!(found.objects[0].options.title.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_default_header_is_short_for_options() {
+        let header = |line: &[&str], object: usize| {
+            let options = &parse(line).objects[object].options;
+            let left = options.header_left.clone().unwrap_or_default();
+            (left, options.header_right.clone(), options.header_line)
+        };
+        let right = Some("[page]/[toPage]".to_string());
+
+        let line = ["--default-header", "in.html", "out.pdf"];
+        assert_eq!(header(&line, 0), ("[webpage]".into(), right.clone(), true));
+        let margin = parse_all(&args(&line)).expect("options").margin_top;
+        assert_eq!(margin.map(|m| m.to_string()).as_deref(), Some("2cm"));
+
+        // The last one wins.
+        let line = [
+            "--header-left",
+            "a",
+            "1.html",
+            "--default-header",
+            "--header-left",
+            "b",
+        ];
+        let line = [
+            &line[..],
+            &["2.html", "--default-header", "3.html", "out.pdf"],
+        ]
+        .concat();
+        assert_eq!(header(&line, 0), ("b".into(), right.clone(), true));
+        assert_eq!(header(&line, 1), ("[webpage]".into(), right, true));
+        assert_eq!(header(&line, 2), ("a".into(), None, false));
+
+        // Not where it is a value or a name.
+        let line = [
+            "--title",
+            "--default-header",
+            "in.html",
+            "--",
+            "--default-header",
+        ];
+        let found = parse(&line);
+        assert_eq!(found.output, "--default-header");
+        let options = &found.objects[0].options;
+        assert_eq!(options.title.as_deref(), Some("--default-header"));
+        assert_eq!(options.header_left, None);
     }
 
     #[test]

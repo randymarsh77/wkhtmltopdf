@@ -1423,6 +1423,77 @@ fn a_toc_is_where_it_is_asked_for() {
 }
 
 #[test]
+fn the_default_header_is_that_of_the_original() {
+    for backend in backends() {
+        let print = |args: &[&str]| {
+            let doc = page_pdf(&backend, args, "<div style='height:50px;background:#0a0'>");
+            let [header] = &bands(&doc, 1)[..] else {
+                panic!("{backend} {args:?}: no header");
+            };
+            (header.clone(), green_box(&doc, 1)[1])
+        };
+        let (header, top) = print(&["--default-header"]);
+        assert!(header.ends_with("page.html1/1"), "{backend}: {header}");
+        // 2 cm
+        assert!((top - 56.7).abs() < 1.5, "{backend}: {top}");
+
+        let (header, top) = print(&["--default-header", "--header-left", "A", "-T", "3cm"]);
+        assert_eq!(header, "A1/1", "{backend}");
+        assert!((top - 85.0).abs() < 1.5, "{backend}: {top}");
+    }
+}
+
+/// A word for the command lines on stdin.
+fn quoted(path: &Path) -> String {
+    let path = path.to_str().expect("UTF-8");
+    format!("'{}'", path.replace('\\', "\\\\"))
+}
+
+#[test]
+fn command_lines_are_read_from_stdin() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let first = pages.add("first.html", "First");
+        let second = pages.add("second.html", "Second");
+        let missing = pages.output("missing.html");
+        let outputs = ["1.pdf", "two words.pdf", "3.pdf", "4.pdf"].map(|name| pages.output(name));
+        let lines = [
+            format!("{} {}\n", quoted(&first), quoted(&outputs[0])),
+            format!(
+                "-O Landscape --header-left \"a 'b'\" {} {} {}\r\n",
+                quoted(&first),
+                quoted(&second),
+                quoted(&outputs[1])
+            ),
+            format!("{} {}\n", quoted(&missing), quoted(&outputs[2])),
+            format!("{} {}\n", quoted(&first), quoted(&outputs[3])),
+        ];
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let args = ["--backend", &backend, "-s", "A5", "--read-args-from-stdin"];
+
+        let (output, _) = pipe(binary, &args, &lines.concat());
+        // The third page is not there, and as in the original that is the end.
+        assert_eq!(output.status.code(), Some(1), "{backend}: {output:?}");
+        assert!(!outputs[2].exists() && !outputs[3].exists(), "{backend}");
+
+        // The arguments of the program count for each, and those of a line for
+        // that one only.
+        assert!(outputs[0].exists(), "{backend}: {output:?}");
+        let doc = Document::load(&outputs[0]).expect("a PDF");
+        assert_page_size(&doc, (419.5, 595.3));
+        assert_eq!(text(&doc, 1), "First", "{backend}");
+        assert!(bands(&doc, 1).is_empty(), "{backend}");
+        let doc = Document::load(&outputs[1]).expect("a PDF");
+        assert_page_size(&doc, (595.3, 419.5));
+        assert!(text(&doc, 2).contains("Second"), "{backend}");
+        assert_eq!(bands(&doc, 2), ["a'b'"], "{backend}");
+
+        let (output, _) = pipe(binary, &args, "");
+        assert!(output.status.success(), "{backend}: {output:?}");
+    }
+}
+
+#[test]
 fn html_headers_and_footers_get_the_names_in_their_url() {
     const SCRIPT: &str = "<p id=p></p><script>\
                           const [, page] = /[?&]page=([^&]*)/.exec(location.search);\
@@ -2447,6 +2518,11 @@ const A_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 fn pdf_options_without_effect_are_reported() {
     const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
     let options: &[(&[&str], &str)] = &[
+        (
+            &["--checkbox-checked-svg", A_FILE],
+            "--checkbox-checked-svg",
+        ),
+        (&["--checkbox-svg", A_FILE], "--checkbox-svg"),
         (&["--cookie", "a", "b"], "--cookie"),
         (&["--copies", "2"], "--copies"),
         (&["--custom-header", "a", "b"], "--custom-header"),
@@ -2460,16 +2536,13 @@ fn pdf_options_without_effect_are_reported() {
         (&["--grayscale"], "--grayscale"),
         (&["--header-left", "[title]"], "--header-*"),
         (&["--javascript-delay", "300"], "--javascript-delay"),
+        (&["--keep-relative-links"], "--keep-relative-links"),
         (&["--lowquality"], "--lowquality"),
         (&["--margin-top", "20mm"], "--margin-*"),
         (&["--minimum-font-size", "9"], "--minimum-font-size"),
         (&["--no-background"], "--no-background"),
         (&["--no-collate"], "--no-collate"),
         (&["--no-images"], "--no-images"),
-        (
-            &["--no-resolve-relative-links"],
-            "--no-resolve-relative-links",
-        ),
         (&["--no-stop-slow-scripts"], "--no-stop-slow-scripts"),
         (&["--orientation", "Landscape"], "--orientation"),
         (&["--outline-depth", "2"], "--outline-depth"),
@@ -2479,6 +2552,11 @@ fn pdf_options_without_effect_are_reported() {
         (&["--post-file", "a", A_FILE], "--post-file"),
         (&["--print-media-type"], "--print-media-type"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
+        (
+            &["--radiobutton-checked-svg", A_FILE],
+            "--radiobutton-checked-svg",
+        ),
+        (&["--radiobutton-svg", A_FILE], "--radiobutton-svg"),
         (&["--replace", "a", "b"], "--replace"),
         (&["--run-script", "1"], "--run-script"),
         (&["--use-xserver"], "--use-xserver"),
@@ -2594,27 +2672,58 @@ fn pdf_options_without_effect_are_reported() {
 #[test]
 fn image_options_without_effect_are_reported() {
     let options: &[(&[&str], &str)] = &[
+        (&["--bypass-proxy-for", "a"], "--bypass-proxy-for"),
+        (&["--cache-dir", "a"], "--cache-dir"),
+        (
+            &["--checkbox-checked-svg", A_FILE],
+            "--checkbox-checked-svg",
+        ),
+        (&["--checkbox-svg", A_FILE], "--checkbox-svg"),
         (&["--cookie", "a", "b"], "--cookie"),
+        (&["--cookie-jar", "a"], "--cookie-jar"),
         (&["--custom-header", "a", "b"], "--custom-header"),
         (
             &["--custom-header-propagation"],
             "--custom-header-propagation",
         ),
+        (&["--debug-javascript"], "--debug-javascript"),
         (&["--disable-smart-width"], "--disable-smart-width"),
         (&["--dpi", "200"], "--dpi"),
+        (&["--enable-plugins"], "--enable-plugins"),
         (&["--encoding", "utf-8"], "--encoding"),
         (&["--height", "300"], "--height"),
         (&["--javascript-delay", "300"], "--javascript-delay"),
+        (
+            &["--load-error-handling", "ignore"],
+            "--load-error-handling",
+        ),
+        (
+            &["--load-media-error-handling", "skip"],
+            "--load-media-error-handling",
+        ),
         (&["--minimum-font-size", "9"], "--minimum-font-size"),
         (&["--no-images"], "--no-images"),
+        (&["--no-stop-slow-scripts"], "--no-stop-slow-scripts"),
         (&["--post", "a", "b"], "--post"),
         (&["--post-file", "a", A_FILE], "--post-file"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
+        (&["--proxy-hostname-lookup"], "--proxy-hostname-lookup"),
         (&["--quality", "50"], "--quality"),
+        (
+            &["--radiobutton-checked-svg", A_FILE],
+            "--radiobutton-checked-svg",
+        ),
+        (&["--radiobutton-svg", A_FILE], "--radiobutton-svg"),
         (&["--run-script", "1"], "--run-script"),
+        (
+            &["--ssl-crt-path", A_FILE, "--ssl-key-path", A_FILE],
+            "--ssl-crt-path, --ssl-key-path",
+        ),
         (&["--transparent"], "--transparent"),
+        (&["--use-xserver"], "--use-xserver"),
         (&["--user-style-sheet", A_FILE], "--user-style-sheet"),
         (&["--width", "400"], "--width"),
+        (&["--zoom", "2"], "--zoom"),
     ];
     for backend in backends() {
         let mut followed = vec![
@@ -2635,6 +2744,9 @@ fn image_options_without_effect_are_reported() {
         ];
         if backend != "webkit" {
             followed.push("--custom-header-propagation");
+        }
+        if backend == "qt" {
+            followed.extend(["--debug-javascript", "--enable-plugins"]);
         }
         let pages = Pages::new();
         let page = pages.add("page.html", "<p>Hello</p>");

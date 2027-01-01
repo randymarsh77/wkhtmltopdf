@@ -648,7 +648,7 @@ impl PdfConverter {
             ("--margin-*", !margins.into_iter().flatten().all(is_default)),
             ("--no-collate", !g.collate && g.copies > 1),
             ("--no-pdf-compression", !g.use_compression),
-            ("--no-resolve-relative-links", !g.resolve_relative_links),
+            ("--keep-relative-links", !g.resolve_relative_links),
             ("--orientation", g.orientation != defaults.orientation),
             ("--outline-depth", g.outline_depth != defaults.outline_depth),
             ("--page-offset", g.page_offset != 0),
