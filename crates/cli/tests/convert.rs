@@ -763,6 +763,9 @@ fn serve(files: Vec<(&'static str, &'static str, String)>) -> String {
                 while std::io::BufRead::read_line(&mut reader, &mut line).is_ok_and(|n| n > 2) {
                     line.clear();
                 }
+                if path.starts_with("/slow") {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
                 let file = files.iter().find(|(name, ..)| *name == path);
                 let (status, kind, body) = match file {
                     Some((_, kind, body)) => ("200 OK", *kind, body.as_str()),
@@ -2267,6 +2270,29 @@ fn image_options_without_effect_are_reported() {
 // ---------------------------------------------------------------------------
 // Local files
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_page_is_printed_when_all_of_its_frames_have_loaded() {
+    let html = |body: &str| format!("<!DOCTYPE html>{body}");
+    let body = "Page<iframe src=quick.html></iframe><iframe src=slow.html></iframe>\
+                <iframe sandbox src=slow-box.html></iframe><object data=slow-object.html></object>";
+    let address = serve(vec![
+        ("/", "text/html", html(body)),
+        ("/quick.html", "text/html", html("quick")),
+        ("/slow.html", "text/html", html("slow-frame")),
+        ("/slow-box.html", "text/html", html("slow-box")),
+        ("/slow-object.html", "text/html", html("slow-object")),
+    ]);
+    for backend in backends() {
+        let pages = Pages::new();
+        let args = ["--backend", &backend, &address];
+        let doc = pdf(&args, &[&pages.output("out.pdf")]);
+        let words = text(&doc, 1);
+        for part in ["Page", "quick", "slow-frame", "slow-box", "slow-object"] {
+            assert!(words.contains(part), "{backend}: no {part} in {words}");
+        }
+    }
+}
 
 /// A page that uses files in two folders, `assets` and `secret`, in all the ways
 /// that show on paper.  What comes from a folder has its name in it.

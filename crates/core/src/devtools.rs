@@ -42,6 +42,7 @@ pub(crate) struct ChromePage {
     messages: Receiver<Value>,
     last_id: u64,
     session: Option<String>,
+    main_frame: Value,
     /// The main frame's document that is not there any more, or not yet.
     blank_document: Value,
     /// The page has fired its load event.
@@ -102,6 +103,7 @@ impl ChromePage {
             messages,
             last_id: 0,
             session: None,
+            main_frame: Value::Null,
             blank_document: Value::Null,
             is_loaded: false,
             has_crashed: false,
@@ -117,7 +119,9 @@ impl ChromePage {
         page.call("Page.enable", json!({}))?;
         page.call("Inspector.enable", json!({}))?;
         let frames = page.call("Page.getFrameTree", json!({}))?;
-        page.blank_document = frames["frameTree"]["frame"]["loaderId"].clone();
+        let frame = &frames["frameTree"]["frame"];
+        page.main_frame = frame["id"].clone();
+        page.blank_document = frame["loaderId"].clone();
         page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
         if page.files.is_needed() {
             for (method, parameters) in guard_files() {
@@ -317,7 +321,9 @@ impl ChromePage {
         let parameters = &message["params"];
         match message["method"].as_str() {
             Some("Page.lifecycleEvent")
+                // Those of other frames come earlier: the page waits for them.
                 if parameters["name"] == "load"
+                    && parameters["frameId"] == self.main_frame
                     && parameters["loaderId"] != self.blank_document =>
             {
                 self.is_loaded = true;
