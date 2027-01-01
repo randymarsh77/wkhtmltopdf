@@ -1,10 +1,10 @@
 //! Writes the links that an engine does not write itself, or not well.
 
 use lopdf::{dictionary, Document, Error, Object, ObjectId, StringFormat};
-use wkhtmltopdf_core::renderer::{LinkTarget, PageFacts};
+use wkhtmltopdf_core::renderer::{LinkTarget, PageFacts, RULERS};
 
 use crate::marks::{self, place, Area, Place};
-use crate::scale::inherited;
+use crate::scale::{inherited, Transform};
 
 /// Where things of a page are in the PDF that was printed of it.
 pub(crate) struct Areas {
@@ -22,6 +22,7 @@ pub(crate) fn add_links(doc: &mut Document, facts: &PageFacts) -> Result<Areas, 
     let mut links = areas.split_off(headings);
     let elements = links.split_off(facts.links.len());
     write(doc, &facts.links, &links, &elements)?;
+    correct_places(doc)?;
     Ok(Areas {
         headings: areas,
         elements,
@@ -85,6 +86,106 @@ fn write(
     Ok(())
 }
 
+/// Put the places that names have in a document where they belong, and remove the
+/// [`RULERS`] that tell how.  Without them nothing is changed.
+fn correct_places(doc: &mut Document) -> Result<(), Error> {
+    let Ok(places) = doc.catalog()?.get(b"Dests") else {
+        return Ok(());
+    };
+    let (id, places) = doc.dereference(places)?;
+    let mut places = places.as_dict()?.clone();
+    let [Some(first), Some(second)] = RULERS.map(|name| places.remove(name.as_bytes())) else {
+        return Ok(());
+    };
+    if let Some(correction) = take_correction(doc, &first, &second)? {
+        let mut start = first;
+        correction.object(&mut start);
+        let page_start = named_place(&start).and_then(|(page, _)| page_start(doc, page));
+        for (name, place) in places.iter_mut() {
+            correction.object(place);
+            // Without an element of that name these are the start of the document.
+            // Versions of Chromium differ in whether that is below the margin.
+            let is_top = name.is_empty() || name.eq_ignore_ascii_case(b"top");
+            if let (true, Some(page_start)) = (is_top && is_same(place, &start), &page_start) {
+                *place = page_start.clone();
+            }
+        }
+    }
+    match id {
+        Some(id) => doc.set_object(id, places),
+        None => doc.catalog_mut()?.set("Dests", places),
+    }
+    Ok(())
+}
+
+/// Remove the [`RULERS`], and tell from where they are and from the places that
+/// their names have how to correct such places.
+fn take_correction(
+    doc: &mut Document,
+    first: &Object,
+    second: &Object,
+) -> Result<Option<Transform>, Error> {
+    let (Some((page, upper)), Some((other, lower))) = (named_place(first), named_place(second))
+    else {
+        return Ok(None);
+    };
+    let areas = take_rulers(doc, page)?;
+    let [Some(upper_area), Some(lower_area)] = areas else {
+        // The paper has hardly room for a line.
+        take_rulers(doc, other)?;
+        return Ok(None);
+    };
+    let scale = (upper_area[3] - lower_area[3]) / (upper - lower);
+    let correction = Transform {
+        scale,
+        dx: 0.0,
+        dy: upper_area[3] - upper * scale,
+    };
+    Ok((scale.is_finite() && scale > 0.0).then_some(correction))
+}
+
+/// The areas of the [`RULERS`] on a page, which are removed from it.
+fn take_rulers(doc: &mut Document, page: ObjectId) -> Result<[Option<[f64; 4]>; 2], Error> {
+    let mut areas = [None; 2];
+    let mut links = annotations(doc, page).unwrap_or_default();
+    links.retain(|link| {
+        let name = doc.dereference(link).ok();
+        let name = name.and_then(|(_, link)| link.as_dict().ok()?.get(b"Dest").ok());
+        let (Some(Object::Name(name)) | Some(Object::String(name, _))) = name else {
+            return true;
+        };
+        let ruler = RULERS.iter().position(|ruler| ruler.as_bytes() == name);
+        if let Some(ruler) = ruler {
+            areas[ruler] = link_area(doc, link);
+        }
+        ruler.is_none()
+    });
+    let page = doc.get_dictionary_mut(page)?;
+    if links.is_empty() {
+        page.remove(b"Annots");
+    } else {
+        page.set("Annots", links);
+    }
+    Ok(areas)
+}
+
+/// Whether two names stand for the same height.
+fn is_same(a: &Object, b: &Object) -> bool {
+    let both = named_place(a).zip(named_place(b));
+    both.is_some_and(|((page, top), (other, start))| page == other && (top - start).abs() < REST)
+}
+
+/// The page and the height that a name stands for.
+fn named_place(place: &Object) -> Option<(ObjectId, f64)> {
+    let [page, kind, _, top, ..] = &place.as_array().ok()?[..] else {
+        return None;
+    };
+    if kind.as_name().ok()? != b"XYZ" {
+        return None;
+    }
+    Some((page.as_reference().ok()?, top.as_float().ok()?.into()))
+}
+
 /// What a link has to say where it leads.  `None` if that is nowhere.
 fn target(
     doc: &Document,
@@ -113,12 +214,15 @@ pub(crate) fn destination(pages: &[ObjectId], place: Place) -> Option<Object> {
 
 /// The same for the start of a page.
 pub(crate) fn page_start(doc: &Document, page: ObjectId) -> Option<Object> {
+    let [left, _, _, top] = page_sides(doc, page)?;
+    destination(&[page], Place { page: 0, left, top })
+}
+
+/// Left, bottom, right and top of a page.
+fn page_sides(doc: &Document, page: ObjectId) -> Option<[f64; 4]> {
     let paper = inherited(doc, page, b"MediaBox")?;
     let sides = paper.as_array().ok()?.iter().flat_map(Object::as_float);
-    let [left, _, _, top] = sides.map(f64::from).collect::<Vec<_>>()[..] else {
-        return None;
-    };
-    destination(&[page], Place { page: 0, left, top })
+    sides.map(f64::from).collect::<Vec<_>>().try_into().ok()
 }
 
 /// Where a link in a document leads.
@@ -303,5 +407,71 @@ mod tests {
         let action = link.get(b"A").and_then(Object::as_dict).expect("an action");
         let url = action.get(b"URI").and_then(Object::as_str);
         assert_eq!(url.expect("a URL"), b"http://a/(b)");
+    }
+
+    #[test]
+    fn places_are_corrected() {
+        let link = |name: &str, top: i32| {
+            let sides = [30, top - 1, 31, top].map(Object::from).to_vec();
+            dictionary! { "Subtype" => "Link", "Rect" => sides, "Dest" => name }
+        };
+        // At half of the size and 30 points below.  If the second ruler is on the
+        // next page, nobody knows.  The last one is a version that has it right.
+        let cases = [
+            (true, [400, 396], [350.0, 400.0, 170.0]),
+            (false, [400, 396], [360.0, 400.0, 0.0]),
+            (true, [370, 368], [360.0, 400.0, 0.0]),
+        ];
+        for (is_known, [start, next], expected) in cases {
+            let mut doc = Document::new();
+            let pages = [doc.new_object_id(), doc.new_object_id()];
+            let [first, second] = pages;
+            let root = doc.new_object_id();
+            let rulers = [link(RULERS[0], 370), link(RULERS[1], 368)];
+            let others = [link("a", 300), link("top", 300)];
+            let [upper, lower, a, top] = [&rulers[..], &others].concat().try_into().expect("four");
+            let links = if is_known {
+                [vec![upper, a, lower, top], vec![]]
+            } else {
+                [vec![upper, a, top], vec![lower]]
+            };
+            for (page, links) in pages.into_iter().zip(links) {
+                let links: Vec<Object> = links.into_iter().map(Object::from).collect();
+                let sides = [0, 0, 200, 400].map(Object::from).to_vec();
+                let page_dict = dictionary! {
+                    "Type" => "Page", "Parent" => root, "MediaBox" => sides, "Annots" => links,
+                };
+                doc.set_object(page, page_dict);
+            }
+            let kids = pages.map(Object::from).to_vec();
+            let tree = dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 };
+            doc.set_object(root, tree);
+            let place = |page: ObjectId, top: i32| -> Object {
+                vec![page.into(), "XYZ".into(), 0.into(), top.into(), 0.into()].into()
+            };
+            let ruler_page = if is_known { first } else { second };
+            let places = doc.add_object(dictionary! {
+                "a" => place(second, 360),
+                "top" => place(first, start),
+                "" => place(second, 0),
+                RULERS[0] => place(first, start),
+                RULERS[1] => place(ruler_page, next),
+            });
+            let catalog = dictionary! { "Type" => "Catalog", "Pages" => root, "Dests" => places };
+            let catalog = doc.add_object(catalog);
+            doc.trailer.set("Root", catalog);
+
+            correct_places(&mut doc).expect("corrected");
+
+            let links = pages.map(|page| annotations(&doc, page).unwrap_or_default().len());
+            assert_eq!(links, [2, 0]);
+            let places = doc.get_dictionary(places).expect("places");
+            assert_eq!(places.len(), 3);
+            let tops = [&b"a"[..], b"top", b""].map(|name| {
+                let place = places.get(name).expect("a place");
+                named_place(place).expect("a height").1
+            });
+            assert_eq!(tops, expected);
+        }
     }
 }

@@ -160,6 +160,9 @@ pub struct PageFacts {
     pub links: Vec<LinkTarget>,
     /// How many elements [`LinkTarget::Element`] counts.
     pub element_count: usize,
+    /// Whether there is anything in the PDF that says where things are, and that
+    /// has to be removed: [`Marks`] or [`RULERS`].
+    pub has_marks: bool,
     /// Its URL without what comes after a `#`, as the engine writes it.
     pub url: String,
     /// The names that were asked for and are on the page, and the index of the
@@ -203,8 +206,8 @@ pub enum LinkTarget {
 #[derive(Clone, Copy)]
 pub(crate) enum Marks {
     /// Links to [`MARK_SCHEME`] and the number of the mark.  For Chromium, which
-    /// also writes the places of names itself, but without the margins and the
-    /// scale.
+    /// also writes the links and the places of names itself.  The places are
+    /// wrong, so [`RULERS`] are on the page as well.
     Links,
     /// Areas, or lines around them, of the colour that is one more than the
     /// number of the mark, and of the opacity [`MARK_OPACITY`], which nobody sees.  For WebKit: WebKitGTK
@@ -221,6 +224,13 @@ pub const ANCHOR_PREFIX: &str = "__WKANCHOR_";
 
 /// The scheme of the links that mark headings.
 pub const MARK_SCHEME: &str = "wkhtmltopdf-heading";
+
+/// The names of two links to themselves, one below the other on the first page.
+///
+/// Chromium writes the places of names without the margins and without the scale of
+/// the print, but the areas of links as they are.  These have both, so they tell
+/// where the other places are.
+pub const RULERS: [&str; 2] = ["wkhtmltopdf-ruler-0", "wkhtmltopdf-ruler-1"];
 
 /// The opacity of the areas that are marks.  It is the lowest that there is.
 pub const MARK_OPACITY: f64 = 1.0 / 255.0;
@@ -243,6 +253,7 @@ pub(crate) fn page_facts_script(
         .replace("FIND_HEADINGS;", &format!("{find_headings};"))
         .replace("ANCHOR_PREFIX", ANCHOR_PREFIX)
         .replace("MARK_SCHEME", MARK_SCHEME)
+        .replace("RULERS", &json!(RULERS).to_string())
         .replace("PAGE_SIZE", PAGE_SIZE_SCRIPT)
         // The last one, because a name can be like one of the others.
         .replace("FIND_NAMES;", &format!("{};", json!(find_names)))
@@ -261,6 +272,7 @@ impl PageFacts {
             anchors: Vec<String>,
             links: Vec<LinkTarget>,
             element_count: usize,
+            has_marks: bool,
             url: String,
             names: Vec<(String, usize)>,
         }
@@ -279,6 +291,7 @@ impl PageFacts {
             anchors: answer.anchors,
             links: answer.links,
             element_count: answer.element_count,
+            has_marks: answer.has_marks,
             url: answer.url,
             names: answer.names,
         })
@@ -755,7 +768,8 @@ mod tests {
         let answer = r#"{"width": 1000, "bodyEnd": 100.5, "title": "A \"title\"",
                          "headings": [[2, "One", [-10, 0, 100, 50]]], "anchors": ["a"],
                          "links": [{"url": "http://a/"}, "top", {"element": 0}],
-                         "elementCount": 1, "url": "http://b/", "names": [["n", 0]]}"#;
+                         "elementCount": 1, "hasMarks": true, "url": "http://b/",
+                         "names": [["n", 0]]}"#;
         let facts = read(answer).expect("facts");
         assert_eq!(facts.title, "A \"title\"");
         let [heading] = &facts.headings[..] else {
@@ -769,6 +783,7 @@ mod tests {
         let url = LinkTarget::Url("http://a/".into());
         assert_eq!(facts.links, [url, LinkTarget::Top, LinkTarget::Element(0)]);
         assert_eq!(facts.element_count, 1);
+        assert!(facts.has_marks);
         assert_eq!(facts.url, "http://b/");
         assert_eq!(facts.names, [("n".into(), 0)]);
         // The page is wider than the paper: see the tests of `scale`.

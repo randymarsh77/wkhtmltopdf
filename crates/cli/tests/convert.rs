@@ -763,6 +763,9 @@ fn serve(files: Vec<(&'static str, &'static str, String)>) -> String {
                 while std::io::BufRead::read_line(&mut reader, &mut line).is_ok_and(|n| n > 2) {
                     line.clear();
                 }
+                if path.starts_with("/slow") {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
                 let file = files.iter().find(|(name, ..)| *name == path);
                 let (status, kind, body) = match file {
                     Some((_, kind, body)) => ("200 OK", *kind, body.as_str()),
@@ -855,15 +858,20 @@ fn a_local_page_cannot_read_what_a_server_does_not_share() {
     let body = format!(
         "<iframe id=frame style='display:none' src='{server}/frame.html'></iframe>\
          <p id=p></p><p id=q></p><script>\
-         onload = async () => {{\
+         onload = () => {{\
            try {{ p.textContent = frame.contentDocument.title }}\
            catch {{ p.textContent = 'Denied' }}\
-           try {{ q.textContent = await (await fetch('{server}/data.txt')).text() }}\
-           catch {{ q.textContent = 'Denied' }}\
+           try {{\
+             const request = new XMLHttpRequest();\
+             request.open('GET', '{server}/data.txt', false);\
+             request.send();\
+             q.textContent = request.responseText;\
+           }} catch {{ q.textContent = 'Denied' }}\
          }}</script>"
     );
+    // The page waits for the request, so no delay is needed, which could be too short.
     for backend in backends() {
-        let doc = page_pdf(&backend, &["--javascript-delay", "1000"], &body);
+        let doc = page_pdf(&backend, &[], &body);
         assert_eq!(text(&doc, 1), "DeniedDenied", "{backend}");
     }
 }
@@ -1536,6 +1544,53 @@ fn links_are_in_the_pdf() {
             let (page, top) = inner.clone().expect_err("a place in the document");
             assert_eq!(page, 4, "{backend} {style}");
             assert!((90.0..140.0).contains(&top), "{backend} {style}: {top}");
+        }
+    }
+}
+
+#[test]
+fn links_within_a_page_lead_to_the_height_of_their_target() {
+    let space = |height: u32| format!("<div style='height: {height}px'></div>");
+    let green = |id: &str| format!("<div id='{id}' style='background: #0a0'>Target</div>");
+    // The second link says the name of the file, as links to other inputs do.
+    let body = |wide: &str| {
+        format!(
+            "<p><a href='#far'>far</a><p><a href='page.html#é'>next</a><p><a href='#'>start</a>{}{}\
+             {wide}<div style='break-before: page'></div>{}{}",
+            space(700),
+            green("far"),
+            space(400),
+            green("é"),
+        )
+    };
+    let wide = "<div style='width: 1500px'>Wide</div>";
+    let cases: [(&[&str], &str); 5] = [
+        (&[], ""),
+        (&[], wide),
+        (&["--no-outline", "--zoom", "0.8"], ""),
+        (&["--disable-smart-shrinking"], ""),
+        (&["--margin-top", "40mm", "--page-size", "A3"], ""),
+    ];
+    for backend in backends() {
+        for (args, wide) in cases {
+            let doc = page_pdf(&backend, args, &body(wide));
+            assert_eq!(doc.get_pages().len(), 2, "{backend} {args:?}");
+            let [(_, far), (_, next), (_, start)] = &links(&doc, 1)[..] else {
+                panic!("{backend} {args:?}: {:?}", links(&doc, 1));
+            };
+            for (target, expected) in [(far, 1), (next, 2)] {
+                let (page, top) = target.clone().expect_err("a place in the document");
+                let [_, green, ..] = green_box(&doc, expected);
+                assert_eq!(page, expected, "{backend} {args:?}");
+                assert!(
+                    (top - green).abs() < 3.0,
+                    "{backend} {args:?}: {top} is not {green}"
+                );
+            }
+            let (page, top) = start.clone().expect_err("a place in the document");
+            assert!(page == 1 && top.abs() < 1.0, "{backend} {args:?}: {top}");
+            // Nothing is left of how they were found.
+            assert!(!format!("{:?}", doc.objects).contains("wkhtmltopdf-"));
         }
     }
 }
@@ -2220,6 +2275,118 @@ fn image_options_without_effect_are_reported() {
 // ---------------------------------------------------------------------------
 // Local files
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_page_is_printed_when_all_of_its_frames_have_loaded() {
+    let html = |body: &str| format!("<!DOCTYPE html>{body}");
+    let body = "Page<iframe src=quick.html></iframe><iframe src=slow.html></iframe>\
+                <iframe sandbox src=slow-box.html></iframe><object data=slow-object.html></object>";
+    let address = serve(vec![
+        ("/", "text/html", html(body)),
+        ("/quick.html", "text/html", html("quick")),
+        ("/slow.html", "text/html", html("slow-frame")),
+        ("/slow-box.html", "text/html", html("slow-box")),
+        ("/slow-object.html", "text/html", html("slow-object")),
+    ]);
+    for backend in backends() {
+        let pages = Pages::new();
+        let args = ["--backend", &backend, &address];
+        let doc = pdf(&args, &[&pages.output("out.pdf")]);
+        let words = text(&doc, 1);
+        for part in ["Page", "quick", "slow-frame", "slow-box", "slow-object"] {
+            assert!(words.contains(part), "{backend}: no {part} in {words}");
+        }
+    }
+}
+
+/// Chrome now and then does not answer when it starts, or ends.
+#[test]
+#[cfg(unix)]
+fn another_chrome_is_started_if_the_first_one_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !backends().iter().any(|backend| backend == "chrome") {
+        return;
+    }
+    let chrome = std::env::var("CHROME_PATH").unwrap_or_else(|_| {
+        let installed = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let is_there = Path::new(installed).exists();
+        if is_there { installed } else { "google-chrome" }.into()
+    });
+    for failure in ["exit 1", "exec sleep 600"] {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Hello");
+        let script = pages.output("chrome");
+        let lines = format!(
+            "#!/bin/sh\necho >> \"$0.starts\"\n\
+             if [ $(wc -l < \"$0.starts\") = 1 ]; then {failure}; fi\n\
+             exec '{chrome}' \"$@\"\n"
+        );
+        std::fs::write(&script, lines).expect("write a script");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&script, executable).expect("make it executable");
+        let out = pages.output("out.pdf");
+        let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+            .args(["--backend", "chrome"])
+            .args([&page, &out])
+            .env("CHROME_PATH", &script)
+            .output()
+            .expect("run wkhtmltopdf");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{failure}: {error}");
+        let doc = Document::load(&out).expect("a PDF");
+        assert_eq!(text(&doc, 1), "Hello", "{failure}");
+        let starts = std::fs::read(pages.output("chrome.starts")).expect("the starts");
+        assert_eq!(starts.len(), 2, "{failure}");
+    }
+}
+
+/// Xvfb refuses clients while it starts anew, after its last one has left.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_display_that_refuses_is_asked_again() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    if !backends().iter().any(|backend| backend == "webkit") {
+        return;
+    }
+    // A display that refuses everyone.
+    let sockets = Path::new("/tmp/.X11-unix");
+    std::fs::create_dir_all(sockets).expect("the folder of displays");
+    let display = 4000 + std::process::id() % 1000;
+    let socket = sockets.join(format!("X{display}"));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("a display");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            drop(client);
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let pages = Pages::new();
+    let page = pages.add("page.html", "<p>Hello");
+    let output = Command::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))
+        .args(["--backend", "webkit"])
+        .args([&page, &pages.output("out.pdf")])
+        .env("DISPLAY", format!(":{display}"))
+        .env("GDK_BACKEND", "x11")
+        .output()
+        .expect("run wkhtmltopdf");
+    std::fs::remove_file(&socket).expect("remove the display");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("no display"),
+        "{error}"
+    );
+    // Once or twice for each try.
+    let asked = asked.load(Ordering::Relaxed);
+    assert!(asked > 4, "asked {asked} times");
+}
 
 /// A page that uses files in two folders, `assets` and `secret`, in all the ways
 /// that show on paper.  What comes from a folder has its name in it.

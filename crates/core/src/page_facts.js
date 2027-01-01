@@ -1,5 +1,5 @@
 // Tells what `PageFacts` says about a page, as JSON, and marks where things are
-// for the PDF: see `Marks` in renderer.rs.
+// for the PDF: see `Marks` and `RULERS` in renderer.rs.
 //
 // FIND_HEADINGS says whether to mark the headings, and the entries of a table of
 // contents.  FIND_NAMES has the names that other pages may link to.  MARK_COLOUR is
@@ -197,6 +197,22 @@
     for (const [boxes] of links) markBoxes(boxes, markColour(markCount++));
     for (const element of elements.keys()) markPlace(element);
 
+    if (!markColour) {
+        // Two links to themselves.  The PDF has the areas of both, which are right,
+        // and the places that they lead to, which may not be: see `correct_places`
+        // in links.rs.  They are next to the body, where no style of the page that
+        // counts elements is likely to notice them.
+        RULERS.forEach((name, index) => {
+            const ruler = document.createElement('a');
+            ruler.id = name;
+            ruler.href = '#' + name;
+            ruler.style.cssText = `all: initial !important; position: absolute !important;
+                left: 0 !important; top: ${index * 4}px !important;
+                width: 1px !important; height: 1px !important;`;
+            document.documentElement.append(ruler);
+        });
+    }
+
     // Where a heading is, from its mark on.
     const areaOf = (element, mark) => {
         const box = element.getBoundingClientRect();
@@ -213,6 +229,7 @@
         anchors: anchors.map(element => element.name),
         links: links.map(([, target]) => target),
         elementCount: elements.size,
+        hasMarks: markCount > 0 || !markColour,
         url: pageUrl,
         names: nameIndexes.map((element, index) => [names[index], element]),
     });
