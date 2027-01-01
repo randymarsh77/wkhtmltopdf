@@ -1584,6 +1584,158 @@ fn links_in_html_footers_are_in_the_pdf() {
     }
 }
 
+/// Two inputs of two pages each that link to each other: the second page of each
+/// has something with a name below a space of 100 pixels.
+fn add_pages_with_links(pages: &Pages) {
+    let second_page = "<div style='break-before: page'></div><div style='height: 100px'></div>";
+    let first = format!(
+        "<p><a href=b.html>all</a><p><a href='b.html#k'>k</a><p><a href='./b.html#caf%C3%A9'>é</a>\
+         <p><a href='b.html#none'>none</a><p><a href='http://example.com/'>out</a>\
+         <p><a href='#own'>own</a>{second_page}<p>Text<p id=own>Own"
+    );
+    pages.add("a.html", &first);
+    // Nobody knows where the second link leads before its script has run.
+    let second = format!(
+        "<p><a href='a.html#own'>back</a><p><a id=late>late</a>{second_page}\
+         <p id=k>k<div style='height: 100px'></div><p>Text <a name='café'></a>\
+         <script>late.href = ['a.html', 'late'].join('#')</script>"
+    );
+    pages.add("b.html", &second);
+    let path = pages.output("a.html");
+    let html = std::fs::read_to_string(&path).expect("the page");
+    std::fs::write(&path, html + "<p id=late>Late").expect("write it again");
+}
+
+/// Where the links on a page lead, each with the points from the top of a page in
+/// steps of 50.
+fn targets(doc: &Document, page: u32) -> Vec<Result<String, (u32, u32)>> {
+    let links = links(doc, page).into_iter();
+    links
+        .map(|(_, target)| target.map_err(|(page, top)| (page, (top / 50.0).round() as u32)))
+        .collect()
+}
+
+#[test]
+fn links_lead_to_the_other_inputs() {
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_links(&pages);
+        let doc = pdf_in(&pages, &backend, &["a.html", "b.html"]);
+        assert_eq!(doc.get_pages().len(), 4, "{backend}");
+        // The margin has 28 points, and each space 60.
+        let out = || Ok("http://example.com/".to_owned());
+        let expected = [Err((3, 0)), Err((4, 2)), Err((4, 4)), out(), Err((2, 2))];
+        assert_eq!(targets(&doc, 1), expected, "{backend}");
+        let [Err((2, own)), Err((2, late))] = links(&doc, 3)
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("{backend}: {:?}", links(&doc, 3));
+        };
+        assert!((105.0..135.0).contains(&own), "{backend}: {own}");
+        assert!((own + 10.0..own + 40.0).contains(&late), "{backend}");
+
+        // The pages are where the cover puts them, and a page that is not among the
+        // inputs has its URL.
+        let doc = pdf_in(&pages, &backend, &["cover", "b.html", "toc", "a.html"]);
+        let expected = [Err((1, 0)), Err((2, 2)), Err((2, 4)), out(), Err((5, 2))];
+        assert_eq!(targets(&doc, 4), expected, "{backend}");
+        let doc = pdf_in(&pages, &backend, &["b.html"]);
+        let [Ok(own), Ok(late)] = &targets(&doc, 1)[..] else {
+            panic!("{backend}: {:?}", targets(&doc, 1));
+        };
+        assert!(own.starts_with("file:///") && own.ends_with("/a.html#own"));
+        assert!(late.ends_with("/a.html#late"), "{backend}: {late}");
+    }
+}
+
+#[test]
+fn links_lead_to_any_kind_of_element() {
+    // Each one is at the top of a block of 100 pixels, or 60 points.
+    let names = ["picture", "row", "middle", "drawing", "field", "link"];
+    let links_to: String = names
+        .iter()
+        .map(|name| format!("<a href='b.html#{name}'>{name}</a> "))
+        .collect();
+    let blocks = "<style>body > :not(style) { display: block; height: 100px; margin: 0 }</style>\
+        <div><img id=picture width=50 height=50 alt='' src=\"data:image/svg+xml,\
+        <svg xmlns='http://www.w3.org/2000/svg'/>\"></div>\
+        <table cellspacing=0 cellpadding=0><tr id=row height=100><td>Row</table>\
+        <section id=middle style='display: flex; align-items: center'>Middle</section>\
+        <svg><rect id=drawing y=50 width=50 height=50 /></svg>\
+        <div><textarea name=field style='vertical-align: top'></textarea></div>\
+        <p>Text <a id=link href='http://example.com/'>link</a></p>";
+    for backend in backends() {
+        let pages = Pages::new();
+        pages.add("a.html", &links_to);
+        pages.add("b.html", blocks);
+        let doc = pdf_in(&pages, &backend, &["a.html", "b.html"]);
+        let found = links(&doc, 1);
+        assert_eq!(found.len(), names.len(), "{backend}: {found:?}");
+        for (index, ((_, target), name)) in found.iter().zip(names).enumerate() {
+            let (page, top) = target.clone().expect_err("a place in the document");
+            let expected = 28.3 + 60.0 * index as f32;
+            assert_eq!(page, 2, "{backend} {name}");
+            assert!((top - expected).abs() < 5.0, "{backend} {name}: {top}");
+        }
+        // The one that is a target as well.
+        let [(area, _)] = links(&doc, 2)[..] else {
+            panic!("{backend}: {:?}", links(&doc, 2));
+        };
+        assert!(area[2] < 30.0, "{backend}: {area:?}");
+    }
+}
+
+#[test]
+fn links_in_html_footers_lead_to_the_inputs() {
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_links(&pages);
+        let footer = "<a href=b.html>b</a> <a href='b.html#k'>k</a> <a href=c.html>c</a>";
+        pages.add("footer.html", footer);
+        // These options are not for headers and footers, as in the original.
+        let args = [
+            "--footer-html",
+            "footer.html",
+            "--disable-internal-links",
+            "--disable-external-links",
+            "a.html",
+            "b.html",
+        ];
+        let doc = pdf_in(&pages, &backend, &args);
+        for page in 1..=4 {
+            let [Err((3, 0)), Err((4, 2)), Ok(url)] = &targets(&doc, page)[..] else {
+                panic!("{backend}: {:?}", targets(&doc, page));
+            };
+            assert!(url.ends_with("/c.html"), "{backend}: {url}");
+        }
+    }
+}
+
+#[test]
+fn links_can_be_disabled() {
+    for backend in backends() {
+        let pages = Pages::new();
+        add_pages_with_links(&pages);
+        let out = || Ok("http://example.com/".to_owned());
+        let convert = |args: &[&str]| pdf_in(&pages, &backend, args);
+
+        // For the input before them only.
+        let doc = convert(&["a.html", "--disable-internal-links", "b.html"]);
+        assert_eq!(targets(&doc, 1), [out()], "{backend}");
+        assert_eq!(targets(&doc, 3).len(), 2, "{backend}");
+        let doc = convert(&["a.html", "--disable-external-links", "b.html"]);
+        let expected = [Err((3, 0)), Err((4, 2)), Err((4, 4)), Err((2, 2))];
+        assert_eq!(targets(&doc, 1), expected, "{backend}");
+        let doc = convert(&["--disable-internal-links", "a.html"]);
+        let found = targets(&doc, 1);
+        assert!(found.len() == 5 && found.iter().all(Result::is_ok));
+        let doc = convert(&["--disable-external-links", "b.html"]);
+        assert_eq!(targets(&doc, 1), [], "{backend}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Table of contents
 // ---------------------------------------------------------------------------

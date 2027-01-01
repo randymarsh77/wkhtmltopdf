@@ -2,13 +2,14 @@
 // for the PDF: see `Marks` in renderer.rs.
 //
 // FIND_HEADINGS says whether to mark the headings, and the entries of a table of
-// contents.  MARK_COLOUR is null where
-// links are the marks.  Otherwise it is a function that gives the colour of a
-// mark for its number, and the links of the page are marked as well.
+// contents.  FIND_NAMES has the names that other pages may link to.  MARK_COLOUR is
+// null where links are the marks.  Otherwise it is a function that gives the colour
+// of a mark for its number, and the links of the page are marked as well.
 
 (() => {
     const markColour = MARK_COLOUR;
     const findHeadings = FIND_HEADINGS;
+    const findNames = FIND_NAMES;
 
     const body = document.body || document.documentElement;
     const bodyEnd = scrollY + body.getBoundingClientRect().bottom;
@@ -33,13 +34,18 @@
         } catch {
             // It has a shadow tree already, or cannot have one.
             element.prepend(mark);
+            const isShown = other => other.getClientRects().length > 0;
+            // Such as a picture, which shows nothing that is in it.
+            if (isShown(element) && !isShown(mark)) element.before(mark);
         }
         return mark;
     };
 
     // Fill the boxes of elements.  An inline one has a box in each of its lines.
+    const marked = new Set();
     const markBoxes = (elements, colour) => {
         for (const element of elements) {
+            marked.add(element);
             if (isInSvg(element)) {
                 markSvg(element, colour);
                 continue;
@@ -105,6 +111,15 @@
 
     // What the links to places in this page lead to, and its index.
     const elements = new Map();
+    const indexOf = element => {
+        if (!elements.has(element)) elements.set(element, elements.size);
+        return elements.get(element);
+    };
+
+    const named = name =>
+        document.getElementById(name) || document.getElementsByName(name)[0];
+    const pageUrl = location.href.split('#')[0];
+
     const targetOf = link => {
         const href = link.getAttribute('href') ??
             link.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
@@ -117,18 +132,16 @@
         }
         if (url.protocol === 'javascript:') return null;
         const [page, name = ''] = url.href.split(/#(.*)/s);
-        if (page !== location.href.split('#')[0]) return { url: url.href };
+        if (page !== pageUrl) return { url: url.href };
         let id = name;
         try {
             id = decodeURIComponent(id);
         } catch {
             // It is no code but the name itself.
         }
-        const element = document.getElementById(name) || document.getElementById(id) ||
-            document.getElementsByName(id)[0];
+        const element = document.getElementById(name) || named(id);
         if (!element) return !id || id.toLowerCase() === 'top' ? 'top' : null;
-        if (!elements.has(element)) elements.set(element, elements.size);
-        return { element: elements.get(element) };
+        return { element: indexOf(element) };
     };
 
     // Mark where an element starts.
@@ -140,10 +153,18 @@
             element = element.querySelector('td, th') || element;
         }
         const box = element.getBoundingClientRect();
-        if (box.width > 0 && box.height > 0) {
+        // A link has a mark already, and one with an outline gets another area from
+        // WebKit on macOS, next to it.
+        if (markColour && !marked.has(element) && box.width > 0 && box.height > 0) {
             markBoxes([element], markColour(markCount++));
-        } else {
-            markStart(element);
+            return;
+        }
+        const mark = markStart(element);
+        // What is in the box may be in its middle.  Its border can be clipped away.
+        const start = mark.getBoundingClientRect();
+        const down = box.top + element.clientTop - start.top;
+        if (start.width > 0 && Math.abs(down) > 1) {
+            mark.style.setProperty('transform', `translateY(${down}px)`, 'important');
         }
     };
 
@@ -168,6 +189,8 @@
             if (boxes.length) links.push([boxes, target]);
         }
     }
+    const names = findNames.filter(named);
+    const nameIndexes = names.map(name => indexOf(named(name)));
 
     const headingMarks = headings.map(([element]) => markStart(element));
     for (const element of anchors) markStart(element);
@@ -190,5 +213,7 @@
         anchors: anchors.map(element => element.name),
         links: links.map(([, target]) => target),
         elementCount: elements.size,
+        url: pageUrl,
+        names: nameIndexes.map((element, index) => [names[index], element]),
     });
 })()

@@ -12,6 +12,7 @@
 
 mod bands;
 mod dates;
+mod inputs;
 mod links;
 mod marks;
 mod outline;
@@ -20,7 +21,7 @@ mod stamp;
 mod toc;
 mod xslt;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lopdf::{dictionary, Document, Object};
@@ -45,6 +46,7 @@ use wkhtmltopdf_settings::{
 };
 
 use bands::{has_band, wants_section, HtmlBands, Printed};
+use inputs::{linked_names, names_in_files, InputPlaces, Inputs};
 use links::add_links;
 use marks::{place, Place};
 use outline::{Heading, Outline};
@@ -126,27 +128,83 @@ impl PdfConverter {
                 .iter()
                 .any(|o| o.is_table_of_content || has_bands(o));
 
+        // All are open until the end, because one may have to be printed again.
+        let open = |object: &&PdfObject| {
+            let page = object.page.as_deref().unwrap_or_default();
+            let source = (!object.is_table_of_content).then(|| PageSource::open(page));
+            source.transpose()
+        };
+        let sources = objects.iter().map(open).collect::<Result<Vec<_>, _>>()?;
+
+        // What links name, as far as it is known before an input is printed.
+        let mut names = names_in_files(&sources);
         let mut parts = Vec::new();
-        for object in &objects {
-            if object.is_table_of_content {
-                // It needs all others.
+        let mut asked = Vec::new();
+        let find = |object: &PdfObject, names: &BTreeSet<String>| Find {
+            headings: needs_headings && object.include_in_outline,
+            names: names.clone(),
+        };
+        for (object, source) in objects.iter().zip(&sources) {
+            asked.push(names.clone());
+            let Some(source) = source else {
+                // A table of contents needs all others.
                 parts.push(None);
                 continue;
-            }
-            let page = PageSource::open(object.page.as_deref().unwrap_or_default())?;
-            let find_headings = needs_headings && object.include_in_outline;
-            let printed = self.print(page.input(), object, geometry, find_headings)?;
+            };
+            let find = find(object, &names);
+            let needs_headings = find.headings;
+            let printed = self.print(source.input(), object, geometry, find)?;
             self.page_warnings.add(&printed.warnings);
-            if find_headings && printed.facts.is_none() {
+            if needs_headings && printed.facts.is_none() {
                 self.page_warnings.add_new(&[
                     "the engine did not say where the headings are, so they are missing from the \
                      outline"
                         .into(),
                 ]);
             }
-            parts.push(Some(printed));
+            if objects.len() == 1 && self.is_finished(&printed, object) {
+                return Ok(printed.pdf);
+            }
+            let part = Part::read(printed, &geometry).map_err(failed)?;
+            names.extend(part.linked_names.iter().map(|(_, name)| name.clone()));
+            parts.push(Some(part));
         }
-        self.finish_document(parts, &geometry, &objects, &mut bands)
+
+        // An input that later ones link to, by names that are only known now, has to
+        // be printed again.
+        let inputs = Inputs::new(&sources, &parts);
+        for (index, (object, source)) in objects.iter().zip(&sources).enumerate() {
+            let Some(source) = source else { continue };
+            let asked = &mut asked[index];
+            let missing = inputs.missing_names(index, &parts, asked);
+            if missing.is_empty() {
+                continue;
+            }
+            asked.extend(missing);
+            let printed = self.print(source.input(), object, geometry, find(object, asked))?;
+            self.page_warnings.add_new(&printed.warnings);
+            parts[index] = Some(Part::read(printed, &geometry).map_err(failed)?);
+        }
+        self.finish_document(parts, inputs, &geometry, &objects, &mut bands)
+    }
+
+    /// Whether there is nothing to do for the only object once it is printed.
+    fn is_finished(&self, part: &PrintedPage, object: &PdfObject) -> bool {
+        let global = &self.global;
+        let has_metadata =
+            global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
+        let has_bands = has_band(&object.header) || has_band(&object.footer);
+        let has_all_links = object.use_local_links && object.use_external_links;
+        let has_marks = part
+            .facts
+            .as_ref()
+            .is_some_and(|facts| !facts.headings.is_empty() || !facts.links.is_empty());
+        fits(part)
+            && has_all_links
+            && !has_marks
+            && !has_metadata
+            && !has_bands
+            && global.dump_outline.is_none()
     }
 
     fn print(
@@ -154,9 +212,9 @@ impl PdfConverter {
         input: &HtmlInput,
         object: &PdfObject,
         geometry: PageGeometry,
-        find_headings: bool,
+        find: Find,
     ) -> Result<PrintedPage, ConvertError> {
-        self.print_with_engine(input, object, geometry, find_headings)
+        self.print_with_engine(input, object, geometry, find)
             .map_err(|e| ConvertError::Render(e.to_string()))
     }
 
@@ -165,7 +223,7 @@ impl PdfConverter {
         input: &HtmlInput,
         object: &PdfObject,
         geometry: PageGeometry,
-        find_headings: bool,
+        find: Find,
     ) -> Result<PrintedPage, RenderError> {
         let (web, load) = (&object.web, &object.load);
         let scale = PrintScale::from_settings(web, load)?;
@@ -179,7 +237,8 @@ impl PdfConverter {
                     files,
                     js_delay: load.js_delay,
                     print_media_type: load.print_media_type,
-                    find_headings,
+                    find_headings: find.headings,
+                    find_names: find.names,
                     ..Default::default()
                 },
             ),
@@ -192,13 +251,15 @@ impl PdfConverter {
                     js_delay_ms: load.js_delay,
                     enable_javascript: web.enable_javascript,
                     print_media_type: load.print_media_type,
-                    find_headings,
+                    find_headings: find.headings,
+                    find_names: find.names,
                     ..Default::default()
                 },
             ),
             RenderBackend::Qt => {
                 let renderer = HeadlessRenderer {
-                    find_headings,
+                    find_headings: find.headings,
+                    find_names: find.names,
                     ..HeadlessRenderer::from_settings(web, load)?
                 };
                 renderer.print_to_pdf(input, &geometry)
@@ -213,7 +274,8 @@ impl PdfConverter {
     /// asked for.  It printed nothing yet for a table of contents.
     fn finish_document(
         &self,
-        mut parts: Vec<Option<PrintedPage>>,
+        parts: Vec<Option<Part>>,
+        inputs: Inputs,
         geometry: &PageGeometry,
         objects: &[&PdfObject],
         bands: &mut [HtmlBands],
@@ -224,35 +286,22 @@ impl PdfConverter {
             ));
         }
         let global = &self.global;
-        let has_metadata =
-            global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
         let has_bands = |o: &&PdfObject| has_band(&o.header) || has_band(&o.footer);
         let has_bands = objects.iter().any(has_bands);
-        let has_marks = |part: &PrintedPage| {
-            let facts = part.facts.as_ref();
-            facts.is_some_and(|facts| !facts.headings.is_empty() || !facts.links.is_empty())
-        };
-        let is_ready = |part: &PrintedPage| fits(part) && !has_marks(part);
-        let has_extras = has_metadata || has_bands || global.dump_outline.is_some();
-        if let ([Some(part)], false) = (&mut parts[..], has_extras) {
-            if is_ready(part) {
-                return Ok(std::mem::take(&mut part.pdf));
-            }
-        }
 
-        let mut read = Vec::new();
-        for part in parts {
-            let part = part.map(|part| Part::read(part, geometry));
-            read.push(part.transpose().map_err(failed)?);
-        }
-        let (parts, outline) = self.print_tocs(read, geometry, objects)?;
+        let (parts, outline) = self.print_tocs(parts, geometry, objects)?;
 
         let mut documents = Vec::new();
         let mut printed = Vec::new();
         let mut entries = HashMap::new();
         let mut toc_pages = Vec::new();
         let mut first_page = 0;
-        for (part, object) in parts.into_iter().zip(objects) {
+        let mut places = Vec::new();
+        for (mut part, object) in parts.into_iter().zip(objects) {
+            inputs
+                .follow_options(&mut part.doc, object)
+                .map_err(failed)?;
+            places.push((first_page, part.names));
             if object.is_table_of_content {
                 toc_pages.extend(first_page..first_page + part.pages);
                 for (name, place) in part.anchors {
@@ -275,8 +324,12 @@ impl PdfConverter {
             let links_back = |object: usize| objects[object].toc.back_links;
             toc::link(&mut doc, &outline, &toc_pages, &entries, links_back).map_err(failed)?;
         }
+        let places = InputPlaces::new(inputs, places);
+        places.lead_links(&mut doc, false).map_err(failed)?;
         if has_bands {
             self.add_bands(&mut doc, geometry, &printed, &outline.sections(), bands)?;
+            // Nobody asked for the names that these link to.
+            places.lead_links(&mut doc, true).map_err(failed)?;
         }
         self.finish_outline(&mut doc, &outline)?;
         set_metadata(&mut doc, global);
@@ -314,7 +367,11 @@ impl PdfConverter {
                 let html = toc::html(object, &outline, self.global.page_offset)?;
                 let file = temporary_page(&mut html.as_bytes())?;
                 let input = HtmlInput::File(file.to_path_buf());
-                let printed = self.print(&input, object, *geometry, true)?;
+                let find = Find {
+                    headings: true,
+                    ..Find::default()
+                };
+                let printed = self.print(&input, object, *geometry, find)?;
                 self.page_warnings.add_new(&printed.warnings);
                 *part = Some(Part::read(printed, geometry).map_err(failed)?);
             }
@@ -361,6 +418,20 @@ struct Part {
     headings: Vec<Heading>,
     /// The entries of a table of contents.
     anchors: Vec<(String, Option<Place>)>,
+    /// As in [`PageFacts::url`](wkhtmltopdf_core::renderer::PageFacts::url), or empty.
+    url: String,
+    /// What others may link to, by its name.
+    names: HashMap<String, Place>,
+    /// The links to a name in another page: see [`inputs::linked_names`].
+    linked_names: Vec<(String, String)>,
+}
+
+/// What to find on a page that an engine prints.
+#[derive(Default)]
+pub(crate) struct Find {
+    pub(crate) headings: bool,
+    /// What others link to.
+    pub(crate) names: BTreeSet<String>,
 }
 
 /// Whether what was printed has the size asked for.
@@ -387,15 +458,23 @@ impl Part {
         let pages = doc.page_iter().count();
         let Some(facts) = part.facts else {
             return Ok(Self {
-                doc,
                 pages,
                 title: String::new(),
                 headings: Vec::new(),
                 anchors: Vec::new(),
+                url: String::new(),
+                names: HashMap::new(),
+                linked_names: linked_names(&doc),
+                doc,
             });
         };
         let areas = add_links(&mut doc, &facts)?;
-        let mut places = areas.iter().map(|areas| place(areas));
+        let mut names = HashMap::new();
+        for (name, element) in facts.names {
+            let place = areas.elements.get(element).and_then(|areas| place(areas));
+            names.extend(place.map(|place| (name, place)));
+        }
+        let mut places = areas.headings.iter().map(|areas| place(areas));
         let headings = facts.headings.into_iter().zip(&mut places);
         let headings = headings.map(|(heading, place)| Heading {
             level: heading.level,
@@ -404,11 +483,14 @@ impl Part {
             area: heading.area,
         });
         Ok(Self {
-            doc,
             pages,
             title: facts.title,
             headings: headings.collect(),
             anchors: facts.anchors.into_iter().zip(places).collect(),
+            url: facts.url,
+            names,
+            linked_names: linked_names(&doc),
+            doc,
         })
     }
 }
@@ -458,6 +540,8 @@ const PAPER_SIZE: &str = "--page-size, --page-height, --page-width";
 fn followed_pdf_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
         RenderBackend::Chrome | RenderBackend::Qt | RenderBackend::Webkit => &[
+            "--disable-external-links",
+            "--disable-internal-links",
             "--disable-smart-shrinking",
             "--dump-outline",
             "--footer-*",
