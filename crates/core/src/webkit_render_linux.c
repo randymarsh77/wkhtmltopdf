@@ -180,6 +180,111 @@ static void add_style(WebKitUserContentManager *content, const char *css) {
     webkit_user_style_sheet_unref(sheet);
 }
 
+/* ── Scripts ─────────────────────────────────────────────────────────────── */
+
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+typedef struct {
+    GMainLoop *loop;
+    char      *answer;
+    /* What the script threw. */
+    char      *error;
+} AnswerCtx;
+
+static void on_answer(GObject *src, GAsyncResult *res, gpointer data) {
+    AnswerCtx *ctx = data;
+    GError    *err = NULL;
+    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(src), res, &err);
+    if (value) {
+        if (jsc_value_is_string(value)) ctx->answer = jsc_value_to_string(value);
+        g_object_unref(value);
+    }
+    /* Other errors say that the value of the script cannot be handed over. */
+    if (g_error_matches(err, WEBKIT_JAVASCRIPT_ERROR,
+                        WEBKIT_JAVASCRIPT_ERROR_SCRIPT_FAILED)) {
+        ctx->error = g_strdup(err->message);
+    }
+    g_clear_error(&err);
+    g_main_loop_quit(ctx->loop);
+}
+
+/* Evaluate a script in a world, which is NULL for that of the page.  Gives the
+ * string it returns, to be freed, or NULL if it returns something else.
+ * out_error gets what it threw, to be freed, or NULL; it may be NULL itself. */
+static char *evaluate_in(WebKitWebView *wv, GMainLoop *loop, const char *world,
+                         const char *script, char **out_error) {
+    AnswerCtx ctx = { .loop = loop, .answer = NULL, .error = NULL };
+    webkit_web_view_evaluate_javascript(wv, script, -1, world, NULL, NULL,
+                                        on_answer, &ctx);
+    g_main_loop_run(loop);
+    if (out_error) {
+        *out_error = ctx.error;
+    } else {
+        g_free(ctx.error);
+    }
+    return ctx.answer;
+}
+
+/* The same in our world. */
+static char *evaluate(WebKitWebView *wv, GMainLoop *loop, const char *script) {
+    return evaluate_in(wv, loop, kWorld, script, NULL);
+}
+#endif
+
+static void on_process_terminated(WebKitWebView *wv,
+                                  WebKitWebProcessTerminationReason reason,
+                                  gpointer data) {
+    *(gboolean *)data = TRUE;
+}
+
+static int page_crashed(void) {
+    snprintf(wk_err_buf, sizeof(wk_err_buf),
+             "the process that renders the page ended");
+    return WK_ERR_RENDER;
+}
+
+static void pause_for(GMainLoop *loop, int milliseconds) {
+    if (milliseconds <= 0) return;
+    g_timeout_add((guint)milliseconds, js_delay_done, loop);
+    g_main_loop_run(loop);
+}
+
+/* Adds a line to `errors` for each script that failed.  `crashed` becomes TRUE
+ * when nothing will happen any more. */
+static int after_load(WebKitWebView *wv, GMainLoop *loop,
+                      const WkScripts *scripts, const gboolean *crashed,
+                      GString *errors) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    for (const char *const *script = scripts->run_scripts; *script; script++) {
+        char *error = NULL;
+        g_free(evaluate_in(wv, loop, NULL, *script, &error));
+        if (error) {
+            g_strdelimit(error, "\r\n", ' ');
+            g_string_append_printf(errors, "%s\n", error);
+            g_free(error);
+        }
+        if (*crashed) return page_crashed();
+    }
+    /* For as long as it takes, as in the original. */
+    gboolean is_ready = scripts->window_status == NULL;
+    while (!is_ready) {
+        char *status = evaluate_in(wv, loop, NULL, "window.status", NULL);
+        is_ready = !g_strcmp0(status, scripts->window_status);
+        g_free(status);
+        if (*crashed) return page_crashed();
+        if (!is_ready) pause_for(loop, 50);
+    }
+#else
+    if (*scripts->run_scripts || scripts->window_status) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "--run-script and --window-status need WebKitGTK 2.40 or newer");
+        return WK_ERR_RENDER;
+    }
+#endif
+    pause_for(loop, scripts->js_delay_ms);
+    return *crashed ? page_crashed() : WK_OK;
+}
+
 /* ── Local files ─────────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -246,12 +351,14 @@ static int add_content_rules(WebKitUserContentManager *content, GMainLoop *loop,
  * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
- * resources gets the WebKitWebResources of the page by URL, or is NULL. */
-static int load_page(const char *url, int width, int height, int js_delay_ms,
-                     int enable_javascript, gboolean is_transparent,
+ * resources gets the WebKitWebResources of the page by URL, or is NULL.
+ * out_script_errors is the one of wk_render_pdf. */
+static int load_page(const char *url, int width, int height,
+                     const WkScripts *scripts, gboolean is_transparent,
                      const char *css,
                      const char *content_rules,
                      GHashTable *resources,
+                     char **out_script_errors,
                      WebKitWebView **out_wv,
                      GMainLoop **out_loop) {
     int rc = ensure_gtk();
@@ -274,11 +381,11 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
     g_object_unref(content);
     g_object_ref_sink(wv);
     WebKitSettings *settings = webkit_web_view_get_settings(wv);
-    webkit_settings_set_enable_javascript(settings, enable_javascript != 0);
+    const gboolean enable_javascript = scripts->enable_javascript != 0;
+    webkit_settings_set_enable_javascript(settings, enable_javascript);
     /* Without them nothing of the page can run while a script of ours does:
      * see use_screen_styles. */
-    webkit_settings_set_enable_javascript_markup(settings,
-                                                 enable_javascript != 0);
+    webkit_settings_set_enable_javascript_markup(settings, enable_javascript);
     if (resources) {
         g_signal_connect(wv, "resource-load-started",
                          G_CALLBACK(on_resource_load_started), resources);
@@ -335,10 +442,20 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
         return WK_ERR_LOAD;
     }
 
-    /* JS delay. */
-    if (js_delay_ms > 0) {
-        g_timeout_add((guint)js_delay_ms, js_delay_done, loop);
-        g_main_loop_run(loop);
+    gboolean crashed = FALSE;
+    gulong   handler = g_signal_connect(wv, "web-process-terminated",
+                                        G_CALLBACK(on_process_terminated),
+                                        &crashed);
+    GString *errors = g_string_new(NULL);
+    rc = after_load(wv, loop, scripts, &crashed, errors);
+    g_signal_handler_disconnect(wv, handler);
+    if (rc == WK_OK && errors->len > 0) {
+        *out_script_errors = strdup(errors->str);
+    }
+    g_string_free(errors, TRUE);
+    if (rc != WK_OK) {
+        close_page(wv, loop);
+        return rc;
     }
 
     *out_wv   = wv;
@@ -349,32 +466,6 @@ static int load_page(const char *url, int width, int height, int js_delay_ms,
 /* ── Screen styles ───────────────────────────────────────────────────────── */
 
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
-typedef struct {
-    GMainLoop *loop;
-    char      *answer;
-} AnswerCtx;
-
-static void on_answer(GObject *src, GAsyncResult *res, gpointer data) {
-    AnswerCtx *ctx = data;
-    JSCValue *value = webkit_web_view_evaluate_javascript_finish(
-        WEBKIT_WEB_VIEW(src), res, NULL);
-    if (value) {
-        if (jsc_value_is_string(value)) ctx->answer = jsc_value_to_string(value);
-        g_object_unref(value);
-    }
-    g_main_loop_quit(ctx->loop);
-}
-
-/* Evaluate a script in our world.  Gives the string it returns, to be freed, or
- * NULL if it returns something else. */
-static char *evaluate(WebKitWebView *wv, GMainLoop *loop, const char *script) {
-    AnswerCtx ctx = { .loop = loop, .answer = NULL };
-    webkit_web_view_evaluate_javascript(wv, script, -1, kWorld, NULL, NULL,
-                                        on_answer, &ctx);
-    g_main_loop_run(loop);
-    return ctx.answer;
-}
-
 typedef struct {
     GMainLoop *loop;
     guchar    *data;
@@ -609,11 +700,13 @@ static gboolean print_timeout(gpointer data) {
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_facts, char **out_unread) {
+                  int *out_is_wide, char **out_facts, char **out_unread,
+                  char **out_script_errors) {
     wk_err_buf[0] = '\0';
     *out_is_wide = 0;
     *out_facts = NULL;
     *out_unread = NULL;
+    *out_script_errors = NULL;
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
@@ -622,11 +715,11 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     /* On screen the page is as wide as it will be on paper.  Its scripts and
      * media queries look at that, the latter also when it prints. */
     int rc = load_page(url, opts->view_width, opts->view_height,
-                       opts->js_delay_ms, opts->enable_javascript,
+                       &opts->scripts,
                        /* The paper is white already.  Headers and footers are
                         * printed on their own, and would cover the page. */
                        TRUE, opts->paper.css, opts->content_rules, resources,
-                       &wv, &loop);
+                       out_script_errors, &wv, &loop);
     char *unread = NULL;
     char *facts  = NULL;
     if (rc == WK_OK) {
@@ -638,7 +731,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         }
         facts = read_facts(wv, loop, opts->page_facts);
         webkit_settings_set_enable_javascript(settings,
-                                              opts->enable_javascript != 0);
+                                              opts->scripts.enable_javascript != 0);
     }
     if (wv) g_signal_handlers_disconnect_by_data(wv, resources);
     g_hash_table_unref(resources);
@@ -854,11 +947,12 @@ static int fit_view(WebKitWebView *wv, GMainLoop *loop, gboolean smart_width,
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
                   int smart_width,
-                  int js_delay_ms,
-                  int enable_javascript,
+                  const WkScripts *scripts,
                   const char *content_rules,
-                  unsigned char **out_data, size_t *out_len) {
+                  unsigned char **out_data, size_t *out_len,
+                  char **out_script_errors) {
     wk_err_buf[0] = '\0';
+    *out_script_errors = NULL;
 
     /* Low at first, as the original does it: a page is not lower than its
      * view. */
@@ -867,8 +961,9 @@ int wk_render_png(const char *url,
 
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
-    int rc = load_page(url, width, height, js_delay_ms, enable_javascript,
-                       FALSE, WK_HIDE_SCROLL_BARS, content_rules, NULL, &wv, &loop);
+    int rc = load_page(url, width, height, scripts, FALSE,
+                       WK_HIDE_SCROLL_BARS, content_rules, NULL,
+                       out_script_errors, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,

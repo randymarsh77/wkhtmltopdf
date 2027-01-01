@@ -8,15 +8,14 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
 
 use serde_json::json;
 
 use crate::devtools::ChromePage;
 use crate::file_access::FileAccess;
 use crate::renderer::{
-    page_facts_script, HtmlInput, Marks, PageFacts, PageGeometry, PrintedPage, RenderError,
-    RenderedPage, Renderer, SCREEN_HEIGHT,
+    page_facts_script, AfterLoad, HtmlInput, Marks, PageFacts, PageGeometry, PrintedPage,
+    RenderError, RenderedPage, Renderer, SCREEN_HEIGHT,
 };
 use crate::scale::{EngineScale, PrintScale};
 
@@ -94,7 +93,13 @@ fn find_chrome() -> Result<PathBuf, RenderError> {
 
 /// A [`Renderer`] implementation that takes PNG pictures with headless Chrome.
 pub struct ChromeRenderer {
-    /// Milliseconds to wait after the page has loaded.
+    /// Whether the page may run JavaScript.
+    pub enable_javascript: bool,
+    /// Scripts to run in the page once it has loaded.
+    pub run_scripts: Vec<String>,
+    /// Wait until `window.status` is this string.
+    pub window_status: Option<String>,
+    /// Milliseconds to wait after the page has loaded and all that.
     pub js_delay: u32,
     /// Whether to disable the GPU sandbox (needed in some container envs).
     pub no_sandbox: bool,
@@ -111,6 +116,9 @@ pub struct ChromeRenderer {
 impl ChromeRenderer {
     pub fn new() -> Self {
         Self {
+            enable_javascript: true,
+            run_scripts: Vec::new(),
+            window_status: None,
             js_delay: 200,
             no_sandbox: false,
             viewport_width: 1024,
@@ -137,12 +145,21 @@ impl Renderer for ChromeRenderer {
             // its view.
             height = 10;
         }
-        let mut page =
-            ChromePage::open(&find_chrome()?, self.no_sandbox, || self.files.guard(input))?;
+        let mut page = ChromePage::open(
+            &find_chrome()?,
+            self.no_sandbox,
+            self.enable_javascript,
+            || self.files.guard(input),
+        )?;
         page.set_view(width, height)?;
         page.load(
             &input.to_url_string(),
-            Duration::from_millis(self.js_delay.into()),
+            &AfterLoad::new(
+                self.enable_javascript,
+                &self.run_scripts,
+                &self.window_status,
+                self.js_delay,
+            ),
         )?;
         if self.smart_width {
             let page_width = page.size()?.0;
@@ -181,7 +198,13 @@ pub struct ChromePdfOptions {
     pub files: FileAccess,
     /// Whether to print background graphics.
     pub print_background: bool,
-    /// Milliseconds to wait after the page has loaded.
+    /// Whether the page may run JavaScript.
+    pub enable_javascript: bool,
+    /// Scripts to run in the page once it has loaded.
+    pub run_scripts: Vec<String>,
+    /// Wait until `window.status` is this string.
+    pub window_status: Option<String>,
+    /// Milliseconds to wait after the page has loaded and all that.
     pub js_delay: u32,
     /// Disable the GPU sandbox (for container environments).
     pub no_sandbox: bool,
@@ -202,6 +225,9 @@ impl Default for ChromePdfOptions {
             scale: PrintScale::default(),
             files: FileAccess::default(),
             print_background: true,
+            enable_javascript: true,
+            run_scripts: Vec::new(),
+            window_status: None,
             js_delay: 200,
             no_sandbox: false,
             generate_tagged_pdf: false,
@@ -220,7 +246,12 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<PrintedPage, RenderError> {
-    let mut page = ChromePage::open(&find_chrome()?, opts.no_sandbox, || opts.files.guard(input))?;
+    let mut page = ChromePage::open(
+        &find_chrome()?,
+        opts.no_sandbox,
+        opts.enable_javascript,
+        || opts.files.guard(input),
+    )?;
     // Before it loads, because its scripts can ask.
     page.set_media_type(if opts.print_media_type {
         "print"
@@ -231,7 +262,12 @@ pub fn chrome_print_to_pdf(
     page.set_view(width, height)?;
     page.load(
         &input.to_url_string(),
-        Duration::from_millis(opts.js_delay.into()),
+        &AfterLoad::new(
+            opts.enable_javascript,
+            &opts.run_scripts,
+            &opts.window_status,
+            opts.js_delay,
+        ),
     )?;
 
     let facts = page.evaluate(&page_facts_script(

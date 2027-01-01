@@ -407,11 +407,10 @@ fn picture_size_options_are_followed() {
 
 #[test]
 fn a_picture_without_scripts_is_as_large_as_the_page() {
-    // Chrome refuses: see protection_a_backend_cannot_give_is_refused.
-    for backend in backends().iter().filter(|name| *name != "chrome") {
+    for backend in backends() {
         let body = "<div style='height:1500px;width:600px'></div>";
         let args = ["--width", "400", "--disable-javascript"];
-        assert_eq!(page_png(backend, &args, body).dimensions(), (600, 1500));
+        assert_eq!(page_png(&backend, &args, body).dimensions(), (600, 1500));
     }
 }
 
@@ -465,8 +464,7 @@ fn scroll_bars_take_no_room_in_a_picture() {
 
 #[test]
 fn scripts_can_be_disabled() {
-    // Chrome refuses: see protection_a_backend_cannot_give_is_refused.
-    for backend in backends().iter().filter(|name| *name != "chrome") {
+    for backend in &backends() {
         let pages = Pages::new();
         let page = pages.add(
             "page.html",
@@ -479,6 +477,137 @@ fn scripts_can_be_disabled() {
         let picture = png(&args, &[&page, &pages.output("out.png")]);
         let colour = picture.get_pixel(100, 150);
         assert!(is_near(colour, [255, 0, 0]), "{backend}: {colour:?}");
+
+        // Those given for the page do not run either, and no status comes.
+        let args = ["--run-script", "p.textContent = 'Extra'"];
+        let args = [&args[..], &["--window-status", "ready"]].concat();
+        let args = [&["--disable-javascript"], &args[..]].concat();
+        let doc = page_pdf(backend, &args, "<p id=p>Before</p>");
+        assert_eq!(text(&doc, 1), "Before", "{backend}");
+    }
+}
+
+#[test]
+fn scripts_can_be_disabled_in_frames() {
+    let frame = "<p id=p>Before</p><script>p.textContent = 'After'</script>";
+    let server = serve(vec![("/frame.html", "text/html", frame.into())]);
+    // Another host, and a sandboxed frame: browsers give them processes of their own.
+    let other_host = server.replace("127.0.0.1", "localhost");
+    let body = format!(
+        "<iframe src='{server}/frame.html'></iframe>\
+         <iframe src='{other_host}/frame.html'></iframe>\
+         <iframe sandbox='allow-scripts' src='{server}/frame.html'></iframe>"
+    );
+    let page = serve(vec![("/", "text/html", format!("<!DOCTYPE html>{body}"))]);
+    for backend in backends() {
+        for (args, word) in [(&[][..], "After"), (&["--disable-javascript"], "Before")] {
+            let pages = Pages::new();
+            let args = [&["--backend", &backend], args].concat();
+            let doc = pdf(&args, &[Path::new(&page), &pages.output("out.pdf")]);
+            assert_eq!(text(&doc, 1), word.repeat(3), "{backend} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn extra_scripts_run_before_the_delay() {
+    // So what they start can finish.
+    let args = [
+        "--run-script",
+        "const words = ['Extra']; setTimeout(() => p.textContent = words.join(''), 100)",
+        "--run-script",
+        "words.push('Words'); d.style.background = '#0f0'",
+        "--javascript-delay",
+        "1000",
+    ];
+    let body = "<div id=d style='height:200px;background:#f00'></div><p id=p>Before</p>";
+    for backend in backends() {
+        let doc = page_pdf(&backend, &args, body);
+        assert_eq!(text(&doc, 1), "ExtraWords", "{backend}");
+        let picture = page_png(&backend, &args, body);
+        let colour = picture.get_pixel(100, 150);
+        assert!(is_near(colour, [0, 255, 0]), "{backend}: {colour:?}");
+    }
+}
+
+#[test]
+fn extra_scripts_that_fail_are_reported() {
+    // Qt does not say what comes of them.
+    for backend in backends().iter().filter(|name| *name != "qt") {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p id=p>Before</p>");
+        for (binary, out) in [
+            (env!("CARGO_BIN_EXE_wkhtmltopdf"), "out.pdf"),
+            (env!("CARGO_BIN_EXE_wkhtmltoimage"), "out.png"),
+        ] {
+            // The value of the last one cannot be handed over, which is no failure.
+            let args = ["nowhere.x = 1", "throw 'a word'", "document.body"];
+            let args = args.map(|script| ["--run-script", script]).concat();
+            let args = [&["--backend", backend], &args[..]].concat();
+            let output = succeed(binary, &args, &[&page, &pages.output(out)]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let warnings: Vec<_> = stderr
+                .lines()
+                .filter(|l| l.contains("--run-script"))
+                .collect();
+            let [first, second] = warnings[..] else {
+                panic!("{backend}: {stderr}");
+            };
+            assert!(first.contains("nowhere"), "{backend}: {first}");
+            assert!(second.contains("a word"), "{backend}: {second}");
+        }
+    }
+}
+
+#[test]
+fn window_status_is_waited_for() {
+    // Longer than the delay.
+    let body = "<div id=d style='height:200px;background:#f00'></div><p id=p>Before</p>\
+                <script>window.status = 'busy'; setTimeout(() => {\
+                p.textContent = 'After'; d.style.background = '#0f0';\
+                window.status = 'ready' }, 1500)</script>";
+    let args = ["--window-status", "ready"];
+    for backend in backends() {
+        assert_eq!(text(&page_pdf(&backend, &args, body), 1), "After");
+        let picture = page_png(&backend, &args, body);
+        let colour = picture.get_pixel(100, 150);
+        assert!(is_near(colour, [0, 255, 0]), "{backend}: {colour:?}");
+    }
+}
+
+#[test]
+fn window_status_can_be_that_of_the_next_page() {
+    let first = "<!DOCTYPE html><p>First</p><script>\
+                 setTimeout(() => location.href = '/next.html', 300)</script>";
+    let next = "<!DOCTYPE html><p>Next</p><script>\
+                setTimeout(() => window.status = 'ready', 300)</script>";
+    let server = serve(vec![
+        ("/", "text/html", first.into()),
+        ("/next.html", "text/html", next.into()),
+    ]);
+    for backend in backends() {
+        let pages = Pages::new();
+        let args = ["--backend", &backend, "--window-status", "ready"];
+        let doc = pdf(&args, &[Path::new(&server), &pages.output("out.pdf")]);
+        assert_eq!(text(&doc, 1), "Next", "{backend}");
+    }
+}
+
+#[test]
+fn extra_scripts_are_for_the_page_only() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<h1 id=h>Before</h1>");
+        let header = pages.add("header.html", "<h1 id=h>Header</h1>");
+        let output = pages.output("out.pdf");
+        let script = "h.textContent = 'Page'; window.status = 'ready'";
+        let args = ["--backend", &backend, "--run-script", script];
+        let args = [&args[..], &["--window-status", "ready", "--header-html"]].concat();
+        // The table of contents would wait forever for a status.
+        let files: &[&Path] = &[&header, Path::new("toc"), &page, &output];
+        let doc = pdf(&args, files);
+        assert_eq!(text(&doc, 2), "Page", "{backend}");
+        assert_eq!(bands(&doc, 2), ["Header"], "{backend}");
     }
 }
 
@@ -2363,6 +2492,7 @@ fn pdf_options_without_effect_are_reported() {
                 PAPER_SIZE,
                 "--print-media-type",
                 "--replace",
+                "--run-script",
                 "--zoom",
             ],
             "qt" => &[
@@ -2420,6 +2550,7 @@ fn image_options_without_effect_are_reported() {
         (&["--javascript-delay", "300"], "--javascript-delay"),
         (&["--proxy", "127.0.0.1:9"], "--proxy"),
         (&["--quality", "50"], "--quality"),
+        (&["--run-script", "1"], "--run-script"),
         (&["--transparent"], "--transparent"),
         (&["--width", "400"], "--width"),
     ];
@@ -2429,6 +2560,7 @@ fn image_options_without_effect_are_reported() {
             "--height",
             "--javascript-delay",
             "--quality",
+            "--run-script",
             "--width",
         ];
         let pages = Pages::new();
@@ -2773,29 +2905,6 @@ fn blocked_files_are_named() {
 }
 
 #[test]
-fn protection_a_backend_cannot_give_is_refused() {
-    for backend in backends() {
-        let pages = Pages::new();
-        let page = pages.add("page.html", "<p>Hello</p>");
-        let out = pages.output("out");
-        let to_pdf = env!("CARGO_BIN_EXE_wkhtmltopdf");
-        let to_image = env!("CARGO_BIN_EXE_wkhtmltoimage");
-        let mut refused = Vec::new();
-        if backend == "chrome" {
-            refused.push((to_pdf, "--disable-javascript"));
-            refused.push((to_image, "--disable-javascript"));
-        }
-        for (binary, option) in refused {
-            let output = run(binary, &["--backend", &backend, option], &[&page, &out]);
-            assert_eq!(output.status.code(), Some(1), "{backend} {option}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains(option), "{backend}: {stderr}");
-            assert!(!out.exists(), "{backend} {option}");
-        }
-    }
-}
-
-#[test]
 fn a_pdf_goes_from_stdin_to_stdout() {
     // printpdf is in every build, and takes well-formed pages only.
     let page = "<html><body><p>Piped</p>\
@@ -2967,14 +3076,6 @@ mod qt {
         assert_eq!(text(&doc, 1), "Before");
         let doc = qt_pdf(&["--javascript-delay", "2000"], body);
         assert_eq!(text(&doc, 1), "After");
-
-        // Extra scripts run before the delay, so what they start can finish.
-        let script = "setTimeout(() => p.textContent = 'Extra', 100)";
-        let doc = qt_pdf(
-            &["--run-script", script, "--javascript-delay", "1000"],
-            "<p id=p>Before</p>",
-        );
-        assert_eq!(text(&doc, 1), "Extra");
     }
 
     #[test]
@@ -2985,14 +3086,6 @@ mod qt {
                     setTimeout(step, 50)</script>";
         let doc = qt_pdf(&["--javascript-delay", "2000"], body);
         assert_eq!(text(&doc, 1), "8");
-    }
-
-    #[test]
-    fn window_status_is_waited_for() {
-        let body = "<p id=p>Before</p><script>setTimeout(() => {\
-                    p.textContent = 'After'; window.status = 'ready' }, 1000)</script>";
-        let doc = qt_pdf(&["--window-status", "ready"], body);
-        assert_eq!(text(&doc, 1), "After");
     }
 
     #[test]

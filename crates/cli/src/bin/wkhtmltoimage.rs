@@ -140,6 +140,14 @@ pub struct Cli {
     #[arg(long, value_name = "msec")]
     pub javascript_delay: Option<u32>,
 
+    /// Run this additional javascript after the page is done loading (repeatable).
+    #[arg(long, value_name = "js")]
+    pub run_script: Vec<String>,
+
+    /// Wait until window.status is equal to this string before rendering page.
+    #[arg(long, value_name = "window-status")]
+    pub window_status: Option<String>,
+
     /// Do not allow web pages to run JavaScript.
     #[arg(long = "disable-javascript", overrides_with = "enable_javascript")]
     pub disable_javascript: bool,
@@ -254,6 +262,8 @@ fn main() {
     if let Some(ms) = cli.javascript_delay {
         settings.load_page.js_delay = ms;
     }
+    settings.load_page.run_script = cli.run_script;
+    settings.load_page.window_status = cli.window_status;
     if cli.disable_javascript {
         settings.web.enable_javascript = false;
     }

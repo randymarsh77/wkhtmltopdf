@@ -17,7 +17,6 @@ use thiserror::Error;
 use wkhtmltopdf_core::io::PageSource;
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
-    refuse_lost_protection,
 };
 use wkhtmltopdf_core::ChromeRenderer;
 use wkhtmltopdf_core::{
@@ -104,20 +103,22 @@ impl Converter for ImageConverter {
 
         // Render the HTML to a PNG screenshot via the headless browser,
         // passing through the JavaScript settings from the global config.
-        refuse_lost_protection(self.engine(), &self.settings.web)
-            .map_err(|e| ConvertError::Render(e.to_string()))?;
         let format = OutputFormat::of(&self.settings)?;
         let page = PageSource::open(page_src)?;
         // The original's defaults: this width, and as high as the page is.
         let given = |side: Option<i32>| side.filter(|side| *side > 0);
         let width = given(self.settings.screen_width).unwrap_or(1024);
         let height = given(self.settings.screen_height).unwrap_or(0);
-        let files = FileAccess::from_settings(&self.settings.load_page);
+        let (web, load) = (&self.settings.web, &self.settings.load_page);
+        let files = FileAccess::from_settings(load);
         let rendered = match self.engine() {
             RenderBackend::Chrome => {
                 let mut renderer = ChromeRenderer::new();
                 renderer.files = files;
-                renderer.js_delay = self.settings.load_page.js_delay;
+                renderer.enable_javascript = web.enable_javascript;
+                renderer.run_scripts = load.run_script.clone();
+                renderer.window_status = load.window_status.clone();
+                renderer.js_delay = load.js_delay;
                 renderer.viewport_width = width;
                 renderer.viewport_height = height;
                 renderer.smart_width = self.settings.smart_width;
@@ -128,8 +129,10 @@ impl Converter for ImageConverter {
             RenderBackend::Webkit => {
                 let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
                 renderer.files = files;
-                renderer.js_delay = self.settings.load_page.js_delay;
-                renderer.enable_javascript = self.settings.web.enable_javascript;
+                renderer.enable_javascript = web.enable_javascript;
+                renderer.run_scripts = load.run_script.clone();
+                renderer.window_status = load.window_status.clone();
+                renderer.js_delay = load.js_delay;
                 renderer.viewport_width = width;
                 renderer.viewport_height = height;
                 renderer.smart_width = self.settings.smart_width;
@@ -138,9 +141,8 @@ impl Converter for ImageConverter {
                     .map_err(|e| ConvertError::Render(e.to_string()))?
             }
             RenderBackend::Qt | RenderBackend::Printpdf => {
-                let mut renderer =
-                    HeadlessRenderer::from_settings(&self.settings.web, &self.settings.load_page)
-                        .map_err(|e| ConvertError::Render(e.to_string()))?;
+                let mut renderer = HeadlessRenderer::from_settings(web, load)
+                    .map_err(|e| ConvertError::Render(e.to_string()))?;
                 renderer.viewport_width = width;
                 renderer.viewport_height = height;
                 renderer.smart_width = self.settings.smart_width;

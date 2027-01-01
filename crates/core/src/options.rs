@@ -10,8 +10,6 @@
 
 use wkhtmltopdf_settings::{LoadErrorHandling, LoadPage, ProxyType, RenderBackend, Web};
 
-use crate::renderer::RenderError;
-
 /// The names of the options that are given.
 pub fn given_options<const N: usize>(options: [(&'static str, bool); N]) -> Vec<&'static str> {
     options
@@ -22,9 +20,10 @@ pub fn given_options<const N: usize>(options: [(&'static str, bool); N]) -> Vec<
 
 /// The given options for loading and showing a page.
 ///
-/// `--disable-javascript` is not among them: see [`refuse_lost_protection`].
-/// Neither are `--disable-local-file-access` and `--allow`, which every engine
-/// follows: see [`crate::file_access`].
+/// `--disable-javascript` is not among them, because every engine follows it.  A
+/// warning that one does not would come with the damage done.  Neither are
+/// `--disable-local-file-access` and `--allow`, for the same reason: see
+/// [`crate::file_access`].
 pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
     given_options([
         (
@@ -96,7 +95,9 @@ pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
 /// makes a PDF or a picture.
 pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
-        RenderBackend::Chrome | RenderBackend::Webkit => &["--javascript-delay"],
+        RenderBackend::Chrome | RenderBackend::Webkit => {
+            &["--javascript-delay", "--run-script", "--window-status"]
+        }
         // What `HeadlessRenderer::from_settings` takes over.
         RenderBackend::Qt => &[
             "--debug-javascript",
@@ -130,22 +131,6 @@ pub fn ignored_option_warnings(mut given: Vec<&str>, followed: &[&[&str]]) -> Ve
         .iter()
         .map(|option| format!("{option} has no effect with this backend"))
         .collect()
-}
-
-/// Options that protect are an error where the engine cannot follow them:
-/// a warning would come with the damage done.
-pub fn refuse_lost_protection(backend: RenderBackend, web: &Web) -> Result<(), RenderError> {
-    let lost = match backend {
-        // Chrome's own flag for this also stops the script that prints.
-        RenderBackend::Chrome if !web.enable_javascript => Some("--disable-javascript"),
-        _ => None,
-    };
-    match lost {
-        None => Ok(()),
-        Some(option) => Err(RenderError::RenderFailed(format!(
-            "this backend cannot follow {option} yet, and ignoring it is not safe"
-        ))),
-    }
 }
 
 #[cfg(test)]
@@ -209,23 +194,5 @@ mod tests {
                 "--zoom has no effect with this backend"
             ]
         );
-    }
-
-    #[test]
-    fn protection_is_kept_or_refused() {
-        let web = Web::default();
-        let no_scripts = Web {
-            enable_javascript: false,
-            ..Web::default()
-        };
-        for backend in BACKENDS {
-            let is_kept = |web| refuse_lost_protection(backend, web).is_ok();
-            assert!(is_kept(&web), "{backend:?}");
-            assert_eq!(
-                is_kept(&no_scripts),
-                backend != RenderBackend::Chrome,
-                "{backend:?}"
-            );
-        }
     }
 }

@@ -48,8 +48,7 @@ The workspace is organised into focused crates under the `crates/` directory:
 | `printpdf` | None, pure Rust | Everywhere, PDF only. |
 
 No backend follows every option yet.  Each reports the ones it was given and
-does not follow, on stderr (`--quiet` turns that off).  `chrome` stops with an
-error for `--disable-javascript`, because ignoring that would not be safe.
+does not follow, on stderr (`--quiet` turns that off).
 
 The browser engines print a page as large as the original does.  A CSS pixel is
 0.6 points on paper, and a page that is too wide then is shrunk to fit, down to
@@ -60,6 +59,20 @@ the size that CSS gives it, so that `100mm` in a style sheet is 100 mm on paper.
 Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.
+
+### Scripts
+
+Once a page has loaded, the browser engines do the following in this order, as the
+original does:
+
+1. They run the scripts of `--run-script` in it.  `webkit` and `chrome` report those
+   that fail.
+2. They wait until the page sets `window.status` to the text of `--window-status`,
+   for as long as that takes.
+3. They wait for the time of `--javascript-delay`, which is 200 ms if not given.
+
+Headers, footers and the table of contents only get the last step.  With
+`--disable-javascript`, no scripts run at all, and only the last step is left.
 
 ### Headers and footers
 

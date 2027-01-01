@@ -50,6 +50,20 @@ extern "C" {
     ":root::-webkit-scrollbar, body::-webkit-scrollbar"                     \
     " { display: none !important }"
 
+/* ── Scripts ─────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    /* 0 keeps the page from running scripts. */
+    int    enable_javascript;
+    /* What happens once the page has loaded, in this order: these scripts run in
+     * it, then window.status becomes this string, and then some time passes.
+     * The list ends with NULL, and the string may be NULL.  Both have to be empty
+     * if the page may not run scripts. */
+    const char *const *run_scripts;
+    const char *window_status;
+    int    js_delay_ms;
+} WkScripts;
+
 /* ── PDF rendering options ───────────────────────────────────────────────── */
 
 /* The margins are inside the paper. */
@@ -74,8 +88,7 @@ typedef struct {
     int    view_width;
     int    view_height;
     int    print_backgrounds;
-    int    js_delay_ms;
-    int    enable_javascript;
+    WkScripts scripts;
     /* Use the page's print styles instead of its screen styles. */
     int    print_media_type;
     /* The script screen_styles.js, for engines that have no setting for the
@@ -106,6 +119,9 @@ typedef struct {
  * @param out_unread On success, receives NULL or a malloc'd string to free
  *                   with wk_free(): a line for each URL that may still apply
  *                   its print styles although they were not asked for.
+ * @param out_script_errors Receives NULL or a malloc'd string to free with
+ *                   wk_free(), whatever is returned: a line for each of the
+ *                   run_scripts that failed.
  * @return           WK_OK on success; a negative WK_ERR_* code on failure.
  *                   Call wk_last_error() for a human-readable message.
  */
@@ -115,7 +131,8 @@ int wk_render_pdf(const char *url,
                   size_t *out_len,
                   int *out_is_wide,
                   char **out_facts,
-                  char **out_unread);
+                  char **out_unread,
+                  char **out_script_errors);
 
 /**
  * Take a PNG picture of an HTML page via WebKit.
@@ -125,22 +142,22 @@ int wk_render_pdf(const char *url,
  * @param viewport_height  Height of the picture in CSS pixels; 0 takes the
  *                         whole page.
  * @param smart_width      Widen the picture when the page does not fit.
- * @param js_delay_ms      Milliseconds to wait after page load.
- * @param enable_javascript  0 keeps the page from running scripts.
+ * @param scripts          The scripts that run in the page.
  * @param content_rules    The same as in WkPdfOptions.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
+ * @param out_script_errors  The same as for wk_render_pdf.
  * @return                 WK_OK on success; negative WK_ERR_* on failure.
  */
 int wk_render_png(const char *url,
                   int viewport_width,
                   int viewport_height,
                   int smart_width,
-                  int js_delay_ms,
-                  int enable_javascript,
+                  const WkScripts *scripts,
                   const char *content_rules,
                   unsigned char **out_data,
-                  size_t *out_len);
+                  size_t *out_len,
+                  char **out_script_errors);
 
 /**
  * Return a human-readable error message from the last failed call.
