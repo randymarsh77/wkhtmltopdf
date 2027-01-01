@@ -195,10 +195,7 @@ impl PdfConverter {
             global.document_title.is_some() || global.author.is_some() || global.subject.is_some();
         let has_bands = has_band(&object.header) || has_band(&object.footer);
         let has_all_links = object.use_local_links && object.use_external_links;
-        let has_marks = part
-            .facts
-            .as_ref()
-            .is_some_and(|facts| !facts.headings.is_empty() || !facts.links.is_empty());
+        let has_marks = part.facts.as_ref().is_some_and(|facts| facts.has_marks);
         fits(part)
             && has_all_links
             && !has_marks

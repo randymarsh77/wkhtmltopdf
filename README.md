@@ -116,12 +116,12 @@ there works here as well:
 ### Links
 
 As in the original, links work in the PDF with the browser engines, to other
-documents and within the page.  With `webkit`, some are missing:
+documents and within the page.  Those with a CSS `filter` are missing, because the
+engines print them as a picture.  With `webkit`, these are missing as well:
 
 * on Linux those in frames, and on macOS as well when something on the page has a
   blend mode,
 * those in a shadow tree, in the same cases,
-* those with a CSS `filter`, which the engine prints as a picture,
 * those that have both a background and an `outline`, in the same cases as the
   first.
 

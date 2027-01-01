@@ -1541,6 +1541,53 @@ fn links_are_in_the_pdf() {
 }
 
 #[test]
+fn links_within_a_page_lead_to_the_height_of_their_target() {
+    let space = |height: u32| format!("<div style='height: {height}px'></div>");
+    let green = |id: &str| format!("<div id='{id}' style='background: #0a0'>Target</div>");
+    // The second link says the name of the file, as links to other inputs do.
+    let body = |wide: &str| {
+        format!(
+            "<p><a href='#far'>far</a><p><a href='page.html#é'>next</a><p><a href='#'>start</a>{}{}\
+             {wide}<div style='break-before: page'></div>{}{}",
+            space(700),
+            green("far"),
+            space(400),
+            green("é"),
+        )
+    };
+    let wide = "<div style='width: 1500px'>Wide</div>";
+    let cases: [(&[&str], &str); 5] = [
+        (&[], ""),
+        (&[], wide),
+        (&["--no-outline", "--zoom", "0.8"], ""),
+        (&["--disable-smart-shrinking"], ""),
+        (&["--margin-top", "40mm", "--page-size", "A3"], ""),
+    ];
+    for backend in backends() {
+        for (args, wide) in cases {
+            let doc = page_pdf(&backend, args, &body(wide));
+            assert_eq!(doc.get_pages().len(), 2, "{backend} {args:?}");
+            let [(_, far), (_, next), (_, start)] = &links(&doc, 1)[..] else {
+                panic!("{backend} {args:?}: {:?}", links(&doc, 1));
+            };
+            for (target, expected) in [(far, 1), (next, 2)] {
+                let (page, top) = target.clone().expect_err("a place in the document");
+                let [_, green, ..] = green_box(&doc, expected);
+                assert_eq!(page, expected, "{backend} {args:?}");
+                assert!(
+                    (top - green).abs() < 3.0,
+                    "{backend} {args:?}: {top} is not {green}"
+                );
+            }
+            let (page, top) = start.clone().expect_err("a place in the document");
+            assert!(page == 1 && top.abs() < 1.0, "{backend} {args:?}: {top}");
+            // Nothing is left of how they were found.
+            assert!(!format!("{:?}", doc.objects).contains("wkhtmltopdf-"));
+        }
+    }
+}
+
+#[test]
 fn links_with_a_background_are_in_the_pdf() {
     let body = |link: &str, layer: &str| {
         format!(
