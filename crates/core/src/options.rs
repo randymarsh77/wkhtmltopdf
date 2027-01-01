@@ -95,11 +95,33 @@ pub fn given_page_options(web: &Web, load: &LoadPage) -> Vec<&'static str> {
 /// makes a PDF or a picture.
 pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] {
     match backend {
-        RenderBackend::Chrome | RenderBackend::Webkit => {
-            &["--javascript-delay", "--run-script", "--window-status"]
-        }
+        RenderBackend::Chrome => &[
+            "--cookie",
+            "--custom-header",
+            "--custom-header-propagation",
+            "--javascript-delay",
+            "--post",
+            "--post-file",
+            "--run-script",
+            "--username, --password",
+            "--window-status",
+        ],
+        // It sends the headers with the page only.
+        RenderBackend::Webkit => &[
+            "--cookie",
+            "--custom-header",
+            "--javascript-delay",
+            "--post",
+            "--post-file",
+            "--run-script",
+            "--username, --password",
+            "--window-status",
+        ],
         // What `HeadlessRenderer::from_settings` takes over.
         RenderBackend::Qt => &[
+            "--cookie",
+            "--custom-header",
+            "--custom-header-propagation",
             "--debug-javascript",
             "--enable-plugins",
             "--encoding",
@@ -107,7 +129,10 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--minimum-font-size",
             "--no-background",
             "--no-images",
+            "--post",
+            "--post-file",
             "--run-script",
+            "--username, --password",
             "--window-status",
         ],
         // It loads the page itself.
@@ -166,6 +191,13 @@ mod tests {
             window_status: Some("ready".into()),
             custom_headers: vec![("a".into(), "b".into())],
             cookies: vec![("a".into(), "b".into())],
+            repeat_custom_headers: true,
+            post: [false, true]
+                .map(|file| wkhtmltopdf_settings::PostItem {
+                    file,
+                    ..Default::default()
+                })
+                .into(),
             debug_javascript: true,
             proxy: wkhtmltopdf_settings::Proxy {
                 proxy_type: ProxyType::Http,

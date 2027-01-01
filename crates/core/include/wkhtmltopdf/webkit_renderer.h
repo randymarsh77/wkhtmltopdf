@@ -16,15 +16,18 @@ struct QtImageGeometry;
 struct QtPrintOptions;
 struct QtPrintedPage;
 struct FileGuard;
+struct Requests;
 
 /// Load a page and return a picture of it as PNG bytes.
 ///
 /// @param files  says which local files the page may load.
+/// @param requests  says who may get the cookies, the password and the headers.
 /// @throws std::runtime_error  when Qt WebEngine cannot be started, the page
 ///                             fails to load or the picture cannot be taken.
 rust::Vec<uint8_t> render_png(const QtPageRequest &request,
                               const QtImageGeometry &geometry,
-                              const FileGuard &files);
+                              const FileGuard &files,
+                              const Requests &requests);
 
 /// Load a page and return it as a PDF document.
 ///
@@ -32,11 +35,13 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
 ///                       page's print styles.
 /// @param page_facts     a script to evaluate before the page prints.
 /// @param files          says which local files the page may load.
+/// @param requests       says who may get the cookies, the password and the
+///                       headers.
 /// @throws std::runtime_error  when Qt WebEngine cannot be started, the page
 ///                             fails to load or cannot be printed.
 QtPrintedPage render_pdf(const QtPageRequest &request,
                          const QtPrintOptions &options,
                          rust::Str screen_styles, rust::Str page_facts,
-                         const FileGuard &files);
+                         const FileGuard &files, const Requests &requests);
 
 } // namespace wkhtmltopdf

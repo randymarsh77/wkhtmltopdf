@@ -138,8 +138,7 @@ backend does not follow is reported on stderr.
 | Headers and footers (HTML) | Fully supported via `--header-html` / `--footer-html` |
 | Outline | Fully supported, with `--outline-depth`, `--exclude-from-outline` and `--dump-outline` |
 | Table of contents (`--toc`) | Fully supported; depth configurable via `--toc-depth` |
-| Cookies, custom HTTP headers | Fully supported |
-| Basic authentication | Fully supported |
+| Cookies, custom HTTP headers, passwords, `--post` | Supported by the browser backends, for the host of the page only; the README lists what is missing |
 | `--grayscale` | Fully supported |
 | `--copies` | Fully supported |
 | `--page-offset` | Fully supported |

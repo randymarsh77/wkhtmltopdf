@@ -60,6 +60,34 @@ Qt WebEngine is Chromium, which does not run as root with its sandbox.  In a
 container that runs as root, set `QTWEBENGINE_DISABLE_SANDBOX=1` if you trust
 the pages you convert.
 
+### Cookies, passwords and forms
+
+`--cookie`, `--custom-header`, `--username`, `--password`, `--post` and `--post-file`
+work as in the original with the browser engines.  A password that the server refuses
+is an error, and so is a page that wants one when none is given.
+
+**These go to fewer servers than with the original**, which sends cookies and passwords
+to everybody whose picture or script is on the page.  Here they go to:
+
+* the host of the page,
+* the hosts below it, such as `files.example.com` for a page of `example.com`; a page of
+  `www.example.com` counts as one of `example.com`,
+* for a local page, the hosts that are named in its HTML.
+
+`--custom-header-propagation` sends the headers with everything, whoever it is from.
+
+| What does not work | Where |
+|---|---|
+| `--custom-header-propagation` | `webkit` |
+| `--cookie` for what a local page loads from a server | `webkit` of macOS 27 and WebKitGTK 2.54; macOS 26 and WebKitGTK 2.52 send them |
+| `--username` and `--password` for what a local page loads from a server | everywhere, as far as tried |
+| `--custom-header` together with `--post` or `--post-file` | `webkit` on Linux |
+
+The last one is an error, and the others are a warning.
+
+A page is posted to once.  When a later input links to a name in it that its HTML does
+not show, that link is missing, with a warning.
+
 ### Scripts
 
 Once a page has loaded, the browser engines do the following in this order, as the

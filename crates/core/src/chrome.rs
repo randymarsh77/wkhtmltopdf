@@ -17,6 +17,7 @@ use crate::renderer::{
     page_facts_script, AfterLoad, HtmlInput, Marks, PageFacts, PageGeometry, PrintedPage,
     RenderError, RenderedPage, Renderer, SCREEN_HEIGHT,
 };
+use crate::requests::PageRequests;
 use crate::scale::{EngineScale, PrintScale};
 
 /// Locate the Chrome / Chromium binary.
@@ -111,6 +112,8 @@ pub struct ChromeRenderer {
     pub smart_width: bool,
     /// The local files that the page may use.
     pub files: FileAccess,
+    /// What goes along with its requests.
+    pub requests: PageRequests,
 }
 
 impl ChromeRenderer {
@@ -125,6 +128,7 @@ impl ChromeRenderer {
             viewport_height: 0,
             smart_width: true,
             files: FileAccess::default(),
+            requests: PageRequests::default(),
         }
     }
 }
@@ -145,10 +149,12 @@ impl Renderer for ChromeRenderer {
             // its view.
             height = 10;
         }
+        let requests = self.requests.for_page(input)?;
         let mut page = ChromePage::open(
             &find_chrome()?,
             self.no_sandbox,
             self.enable_javascript,
+            &requests,
             || self.files.guard(input),
         )?;
         page.set_view(width, height)?;
@@ -196,6 +202,8 @@ pub struct ChromePdfOptions {
     pub scale: PrintScale,
     /// The local files that the page may use.
     pub files: FileAccess,
+    /// What goes along with its requests.
+    pub requests: PageRequests,
     /// Whether to print background graphics.
     pub print_background: bool,
     /// Whether the page may run JavaScript.
@@ -224,6 +232,7 @@ impl Default for ChromePdfOptions {
             geometry: PageGeometry::default(),
             scale: PrintScale::default(),
             files: FileAccess::default(),
+            requests: PageRequests::default(),
             print_background: true,
             enable_javascript: true,
             run_scripts: Vec::new(),
@@ -246,10 +255,12 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<PrintedPage, RenderError> {
+    let requests = opts.requests.for_page(input)?;
     let mut page = ChromePage::open(
         &find_chrome()?,
         opts.no_sandbox,
         opts.enable_javascript,
+        &requests,
         || opts.files.guard(input),
     )?;
     // Before it loads, because its scripts can ask.

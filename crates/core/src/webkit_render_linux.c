@@ -72,6 +72,15 @@ typedef struct {
     char        msg[1024];
 } LoadCtx;
 
+/* Who wants to know that a server wants another password. */
+typedef struct {
+    const WkRequests *requests;
+    /* NULL once the page has loaded. */
+    LoadCtx          *load;
+    gboolean          failed;
+    char              msg[1024];
+} LoginCtx;
+
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event,
                              gpointer data) {
     LoadCtx *ctx = data;
@@ -112,6 +121,74 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
 static gboolean on_later_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
                                      const gchar *uri, GError *err,
                                      gpointer data) {
+    return TRUE;   /* handled */
+}
+
+/* Whether a host may get the cookies and the password. */
+static gboolean is_trusted(const WkRequests *requests, const char *name) {
+    /* Here an address may have no brackets, which it has in a URL. */
+    gboolean is_bare = strchr(name, ':') && name[0] != '[';
+    char *host = g_ascii_strdown(name, -1);
+    char *full = g_strdup_printf(is_bare ? "[%s]" : "%s", host);
+    char *below = g_strdup_printf(".%s", full);
+    gboolean trusted = FALSE;
+    for (const char *const *own = requests->hosts; *own; own++) {
+        trusted |= (*own)[0] == '.' ? g_str_has_suffix(below, *own)
+                                    : !strcmp(full, *own);
+    }
+    g_free(below);
+    g_free(full);
+    g_free(host);
+    return trusted;
+}
+
+/* `what` a host did, so that there is nothing to show. */
+static void fail_login(LoginCtx *ctx, WebKitAuthenticationRequest *request,
+                       const char *what) {
+    ctx->failed = TRUE;
+    snprintf(ctx->msg, sizeof(ctx->msg), "%s %s",
+             webkit_authentication_request_get_host(request), what);
+    if (ctx->load) {
+        snprintf(ctx->load->msg, sizeof(ctx->load->msg), "%s", ctx->msg);
+        ctx->load->failed = TRUE;
+        ctx->load->done   = TRUE;
+        g_main_loop_quit(ctx->load->loop);
+    }
+    webkit_authentication_request_cancel(request);
+}
+
+static gboolean on_authenticate(WebKitWebView *wv,
+                                WebKitAuthenticationRequest *request,
+                                gpointer data) {
+    LoginCtx         *ctx      = data;
+    const WkRequests *requests = ctx->requests;
+    gboolean is_for_proxy = webkit_authentication_request_is_for_proxy(request);
+    gboolean is_ours =
+        !is_for_proxy && requests->username &&
+        is_trusted(requests, webkit_authentication_request_get_host(request));
+    if (!is_ours && !is_for_proxy && ctx->load && !ctx->load->committed) {
+        /* That is for the page itself. */
+        fail_login(ctx, request, WK_WANTS_PASSWORD);
+    } else if (!is_ours) {
+        /* Go on without one.  Otherwise a dialog would wait for somebody. */
+        webkit_authentication_request_authenticate(request, NULL);
+    } else if (webkit_authentication_request_is_retry(request)) {
+        fail_login(ctx, request, WK_REFUSED_PASSWORD);
+    } else {
+        WebKitCredential *credential = webkit_credential_new(
+            requests->username, requests->password,
+            WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
+        webkit_authentication_request_authenticate(request, credential);
+        webkit_credential_free(credential);
+    }
+    return TRUE;   /* handled */
+}
+
+/* Nobody waits for what the page asks for later. */
+static gboolean on_later_authenticate(WebKitWebView *wv,
+                                      WebKitAuthenticationRequest *request,
+                                      gpointer data) {
+    webkit_authentication_request_authenticate(request, NULL);
     return TRUE;   /* handled */
 }
 
@@ -347,16 +424,102 @@ static int add_content_rules(WebKitUserContentManager *content, GMainLoop *loop,
     return WK_OK;
 }
 
+/* ── Requests ────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    GMainLoop *loop;
+    GError    *err;
+} CookieCtx;
+
+static void on_cookie_added(GObject *src, GAsyncResult *res, gpointer data) {
+    CookieCtx *ctx = data;
+    webkit_cookie_manager_add_cookie_finish(WEBKIT_COOKIE_MANAGER(src), res,
+                                            &ctx->err);
+    g_main_loop_quit(ctx->loop);
+}
+
+static int add_cookies(WebKitWebView *wv, GMainLoop *loop,
+                       const WkRequests *requests) {
+    WebKitCookieManager *manager = webkit_web_context_get_cookie_manager(
+        webkit_web_view_get_context(wv));
+    for (const char *const *cookie = requests->cookies; *cookie; cookie += 2) {
+        for (const char *const *host = requests->hosts; *host; host++) {
+            SoupCookie *new = soup_cookie_new(cookie[0], cookie[1], *host, "/",
+                                              -1);
+            CookieCtx ctx = { .loop = loop, .err = NULL };
+            webkit_cookie_manager_add_cookie(manager, new, NULL,
+                                             on_cookie_added, &ctx);
+            g_main_loop_run(loop);
+            soup_cookie_free(new);
+            if (ctx.err) {
+                snprintf(wk_err_buf, sizeof(wk_err_buf),
+                         "WebKit did not take the cookie %s: %s", cookie[0],
+                         ctx.err->message);
+                g_error_free(ctx.err);
+                return WK_ERR_RENDER;
+            }
+        }
+    }
+    return WK_OK;
+}
+
+/* Ask for the page. */
+static void load_request(WebKitWebView *wv, const char *url,
+                         const WkRequests *requests) {
+    WebKitURIRequest *request = webkit_uri_request_new(url);
+    /* It is NULL for URLs that are not those of a server. */
+    SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(request);
+    for (const char *const *header = requests->headers; headers && *header;
+         header += 2) {
+        soup_message_headers_replace(headers, header[0], header[1]);
+    }
+    webkit_web_view_load_request(wv, request);
+    g_object_unref(request);
+}
+
+/* Post a form to the page.  A request cannot have a body here, so a page with
+ * the same URL does it. */
+static void post_form(WebKitWebView *wv, LoadCtx *ctx, const char *url,
+                      const char *script) {
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    WebKitSettings *settings = webkit_web_view_get_settings(wv);
+    gboolean enable_javascript = webkit_settings_get_enable_javascript(settings);
+    webkit_settings_set_enable_javascript(settings, TRUE);
+    webkit_web_view_load_html(wv, "<!DOCTYPE html>", url);
+    g_main_loop_run(ctx->loop);
+    if (ctx->failed) return;
+
+    ctx->done      = FALSE;
+    ctx->committed = FALSE;
+    char *error = NULL;
+    g_free(evaluate_in(wv, ctx->loop, kWorld, script, &error));
+    webkit_settings_set_enable_javascript(settings, enable_javascript);
+    if (error) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "could not post: %s", error);
+        ctx->failed = TRUE;
+        ctx->done   = TRUE;
+        g_free(error);
+    }
+#else
+    snprintf(ctx->msg, sizeof(ctx->msg),
+             "--post and --post-file need WebKitGTK 2.40 or newer");
+    ctx->failed = TRUE;
+    ctx->done   = TRUE;
+#endif
+}
+
 /* The view gets its size from an off-screen window.
  * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
+ * requests is the one of WkPdfOptions.
  * resources gets the WebKitWebResources of the page by URL, or is NULL.
  * out_script_errors is the one of wk_render_pdf. */
 static int load_page(const char *url, int width, int height,
                      const WkScripts *scripts, gboolean is_transparent,
                      const char *css,
                      const char *content_rules,
+                     const WkRequests *requests,
                      GHashTable *resources,
                      char **out_script_errors,
                      WebKitWebView **out_wv,
@@ -376,8 +539,13 @@ static int load_page(const char *url, int width, int height,
             return rc;
         }
     }
+    /* A context of its own, so that no cookies and passwords are left for the
+     * next page. */
+    WebKitWebContext *context = webkit_web_context_new_ephemeral();
     WebKitWebView *wv = WEBKIT_WEB_VIEW(
-        webkit_web_view_new_with_user_content_manager(content));
+        g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context,
+                     "user-content-manager", content, NULL));
+    g_object_unref(context);
     g_object_unref(content);
     g_object_ref_sink(wv);
     WebKitSettings *settings = webkit_web_view_get_settings(wv);
@@ -401,6 +569,12 @@ static int load_page(const char *url, int width, int height,
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
     gtk_widget_show_all(window);
 
+    rc = add_cookies(wv, loop, requests);
+    if (rc != WK_OK) {
+        close_page(wv, loop);
+        return rc;
+    }
+
     LoadCtx ctx = { .loop = loop, .blocks_files = content_rules != NULL };
 
     g_signal_connect(wv, "load-changed",
@@ -409,6 +583,10 @@ static int load_page(const char *url, int width, int height,
                      G_CALLBACK(on_load_failed), &ctx);
     g_signal_connect(wv, "script-dialog",
                      G_CALLBACK(on_script_dialog), NULL);
+
+    LoginCtx login = { .requests = requests, .load = &ctx };
+    gulong login_handler = g_signal_connect(
+        wv, "authenticate", G_CALLBACK(on_authenticate), &login);
 
     guint timer = g_timeout_add_seconds(60, load_timeout, &ctx);
 
@@ -426,12 +604,15 @@ static int load_page(const char *url, int width, int height,
             snprintf(file_url, sizeof(file_url), "file://%s", url);
             webkit_web_view_load_uri(wv, file_url);
         }
+    } else if (requests->form_script) {
+        post_form(wv, &ctx, url, requests->form_script);
     } else {
-        webkit_web_view_load_uri(wv, url);
+        load_request(wv, url, requests);
     }
 
-    g_main_loop_run(loop);
+    if (!ctx.done) g_main_loop_run(loop);
     g_source_remove(timer);
+    login.load = NULL;
     /* The context ends with this function, and the page can go elsewhere. */
     g_signal_handlers_disconnect_by_data(wv, &ctx);
     g_signal_connect(wv, "load-failed", G_CALLBACK(on_later_load_failed), NULL);
@@ -449,6 +630,13 @@ static int load_page(const char *url, int width, int height,
     GString *errors = g_string_new(NULL);
     rc = after_load(wv, loop, scripts, &crashed, errors);
     g_signal_handler_disconnect(wv, handler);
+    g_signal_handler_disconnect(wv, login_handler);
+    g_signal_connect(wv, "authenticate", G_CALLBACK(on_later_authenticate),
+                     NULL);
+    if (rc == WK_OK && login.failed) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", login.msg);
+        rc = WK_ERR_LOAD;
+    }
     if (rc == WK_OK && errors->len > 0) {
         *out_script_errors = strdup(errors->str);
     }
@@ -718,8 +906,9 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                        &opts->scripts,
                        /* The paper is white already.  Headers and footers are
                         * printed on their own, and would cover the page. */
-                       TRUE, opts->paper.css, opts->content_rules, resources,
-                       out_script_errors, &wv, &loop);
+                       TRUE, opts->paper.css, opts->content_rules,
+                       &opts->requests, resources, out_script_errors, &wv,
+                       &loop);
     char *unread = NULL;
     char *facts  = NULL;
     if (rc == WK_OK) {
@@ -949,6 +1138,7 @@ int wk_render_png(const char *url,
                   int smart_width,
                   const WkScripts *scripts,
                   const char *content_rules,
+                  const WkRequests *requests,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors) {
     wk_err_buf[0] = '\0';
@@ -962,7 +1152,7 @@ int wk_render_png(const char *url,
     WebKitWebView *wv   = NULL;
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, scripts, FALSE,
-                       WK_HIDE_SCROLL_BARS, content_rules, NULL,
+                       WK_HIDE_SCROLL_BARS, content_rules, requests, NULL,
                        out_script_errors, &wv, &loop);
     if (rc != WK_OK) return rc;
 

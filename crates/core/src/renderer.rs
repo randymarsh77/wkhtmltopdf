@@ -17,6 +17,9 @@ use thiserror::Error;
 use wkhtmltopdf_settings::{LoadPage, Web};
 
 use crate::file_access::FileAccess;
+use crate::requests::PageRequests;
+#[cfg(feature = "qt-webkit")]
+use crate::requests::Requests;
 #[cfg(feature = "qt-webkit")]
 use crate::scale::EngineScale;
 use crate::scale::PrintScale;
@@ -564,6 +567,8 @@ pub struct HeadlessRenderer {
     pub scale: PrintScale,
     /// The local files that the page may use.
     pub files: FileAccess,
+    /// What goes along with its requests.
+    pub requests: PageRequests,
     /// Allow browser plugins.
     pub enable_plugins: bool,
     /// Minimum font size, or the engine's default.
@@ -601,6 +606,7 @@ impl HeadlessRenderer {
             find_names: BTreeSet::new(),
             scale: PrintScale::default(),
             files: FileAccess::default(),
+            requests: PageRequests::default(),
             enable_plugins: false,
             minimum_font_size: None,
             default_encoding: None,
@@ -640,6 +646,7 @@ impl HeadlessRenderer {
             print_media_type: load.print_media_type,
             scale: PrintScale::from_settings(web, load)?,
             files: FileAccess::from_settings(load),
+            requests: PageRequests::from_settings(load),
             enable_plugins: web.enable_plugins,
             minimum_font_size: web.minimum_font_size,
             default_encoding: web.default_encoding.clone(),
@@ -685,12 +692,14 @@ impl HeadlessRenderer {
                 SCREEN_STYLES_SCRIPT
             };
             let guard = self.files.guard(input);
+            let requests = self.requests.for_page(input)?;
             let printed = crate::qt_webkit::render_pdf(
-                &self.request(input),
+                &self.request(input, &requests),
                 &options,
                 screen_styles,
                 &page_facts_script(Marks::Links, self.find_headings, &self.find_names),
                 &guard,
+                &requests,
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
             let scale = if printed.is_wide {
@@ -700,7 +709,9 @@ impl HeadlessRenderer {
             };
             let facts = PageFacts::read(&printed.facts, &self.scale, geometry);
             let unread = printed.unread.iter().map(String::as_str);
-            Ok(PrintedPage::new(printed.pdf, scale, facts, unread).with_warnings(guard.warnings()))
+            Ok(PrintedPage::new(printed.pdf, scale, facts, unread)
+                .with_warnings(requests.warnings(true))
+                .with_warnings(guard.warnings()))
         }
 
         #[cfg(not(feature = "qt-webkit"))]
@@ -711,9 +722,11 @@ impl HeadlessRenderer {
     }
 
     #[cfg(feature = "qt-webkit")]
-    fn request(&self, input: &HtmlInput) -> crate::qt_webkit::QtPageRequest {
+    fn request(&self, input: &HtmlInput, requests: &Requests) -> crate::qt_webkit::QtPageRequest {
+        let url = input.to_url_string();
         crate::qt_webkit::QtPageRequest {
-            url: input.to_url_string(),
+            requests: crate::qt_webkit::QtRequests::new(requests, &url),
+            url,
             enable_javascript: self.enable_javascript,
             debug_javascript: self.debug_javascript,
             load_images: self.load_images,
@@ -759,11 +772,13 @@ impl Renderer for HeadlessRenderer {
                 height: self.viewport_height,
                 smart_width: self.smart_width,
             };
-            crate::qt_webkit::render_png(&self.request(input), &geometry, &guard)
+            let requests = self.requests.for_page(input)?;
+            let request = self.request(input, &requests);
+            crate::qt_webkit::render_png(&request, &geometry, &guard, &requests)
                 .map(|bytes| RenderedPage {
                     bytes,
                     mime_type: "image/png".to_string(),
-                    warnings: guard.warnings(),
+                    warnings: [requests.warnings(true), guard.warnings()].concat(),
                 })
                 .map_err(|e| RenderError::RenderFailed(e.to_string()))
         }
