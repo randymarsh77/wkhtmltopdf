@@ -42,6 +42,8 @@ static BOOL on_main_thread(void) {
 @interface WKRenderDelegate : NSObject <WKNavigationDelegate>
 @property (atomic) BOOL loadDone;
 @property (atomic) BOOL loadFailed;
+/* The process that runs the page has ended.  Nothing will happen any more. */
+@property (atomic) BOOL crashed;
 @property (atomic, strong) NSError *loadError;
 @end
 
@@ -70,6 +72,12 @@ static BOOL on_main_thread(void) {
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
     self.loadError = error;
+    self.loadFailed = YES;
+    self.loadDone = YES;
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    self.crashed = YES;
     self.loadFailed = YES;
     self.loadDone = YES;
 }
@@ -168,6 +176,19 @@ static int run_script(WKWebView *webView, NSString *script) {
     return WK_OK;
 }
 
+/* Evaluate a script that returns a string.  Gives nil if it does not. */
+static NSString *evaluate(WKWebView *webView, NSString *script) {
+    __block BOOL done = NO;
+    __block NSString *answer = nil;
+    [webView evaluateJavaScript:script
+              completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSString.class]) answer = result;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    return answer;
+}
+
 /* ── Add a style sheet of ours to the page ───────────────────────────────── */
 
 /* It has no quotes and no newlines. */
@@ -186,10 +207,74 @@ static int add_style(WKWebView *webView, NSString *css) {
          " document.documentElement.appendChild(style) }", css]);
 }
 
+/* ── What happens in a page once it has loaded ──────────────────────────── */
+
+static void pause_for(int milliseconds) {
+    BOOL never = NO;
+    spin_runloop_until(&never, milliseconds / 1000.0);
+}
+
+static int page_crashed(void) {
+    snprintf(wk_err_buf, sizeof(wk_err_buf),
+             "the process that renders the page ended");
+    return WK_ERR_RENDER;
+}
+
+/* Run a script of the user, which sees what those of the page see.  Adds a line
+ * to `errors` if it fails. */
+static int run_user_script(WKWebView *webView, WKRenderDelegate *delegate,
+                           NSString *script, NSMutableString *errors) {
+    __block BOOL done = NO;
+    __block NSError *failure = nil;
+    [webView evaluateJavaScript:script
+              completionHandler:^(id result, NSError *error) {
+        failure = error;
+        done = YES;
+    }];
+    spin_runloop_until(&done, 60.0);
+    if (delegate.crashed) return page_crashed();
+    if (!done) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "a script of --run-script did not end in 60 s");
+        return WK_ERR_RENDER;
+    }
+    /* Most other errors say that there is no Objective-C object for the value of
+     * the script, which nobody asked for. */
+    if ([failure.domain isEqualToString:WKErrorDomain] &&
+        failure.code == WKErrorJavaScriptExceptionOccurred) {
+        NSString *message = failure.userInfo[@"WKJavaScriptExceptionMessage"]
+                                ?: failure.localizedDescription;
+        [errors appendFormat:@"%@\n",
+            [message stringByReplacingOccurrencesOfString:@"\n"
+                                               withString:@" "]];
+    }
+    return WK_OK;
+}
+
+static int after_load(WKWebView *webView, WKRenderDelegate *delegate,
+                      const WkScripts *scripts, NSMutableString *errors) {
+    for (const char *const *script = scripts->run_scripts; *script; script++) {
+        int rc = run_user_script(webView, delegate, @(*script), errors);
+        if (rc != WK_OK) return rc;
+    }
+    if (scripts->window_status) {
+        /* For as long as it takes, as in the original. */
+        NSString *expected = @(scripts->window_status);
+        while (![evaluate(webView, @"window.status") isEqualToString:expected]) {
+            if (delegate.crashed) return page_crashed();
+            pause_for(50);
+        }
+    }
+    /* Pump the run loop so timers / async scripts fire. */
+    pause_for(scripts->js_delay_ms);
+    return delegate.crashed ? page_crashed() : WK_OK;
+}
+
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
 
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
-                    const char *url, int js_delay_ms) {
+                    const char *url, const WkScripts *scripts,
+                    char **out_script_errors) {
     NSURL *nsUrl = url_from_c_string(url);
     if (!nsUrl) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "invalid URL: %s", url);
@@ -206,6 +291,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
                  "page load timed out after 60 s: %s", url);
         return WK_ERR_LOAD;
     }
+    if (delegate.crashed) return page_crashed();
     if (delegate.loadFailed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "page load failed: %s",
                  delegate.loadError.localizedDescription.UTF8String
@@ -213,17 +299,12 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
         return WK_ERR_LOAD;
     }
 
-    /* JavaScript delay: pump the run loop so timers / async scripts fire. */
-    if (js_delay_ms > 0) {
-        NSDate *end = [NSDate dateWithTimeIntervalSinceNow:js_delay_ms / 1000.0];
-        while ([end timeIntervalSinceNow] > 0) {
-            [[NSRunLoop currentRunLoop]
-                runMode:NSDefaultRunLoopMode
-             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        }
+    NSMutableString *errors = [NSMutableString string];
+    int rc = after_load(webView, delegate, scripts, errors);
+    if (rc == WK_OK && errors.length > 0) {
+        *out_script_errors = strdup(errors.UTF8String);
     }
-
-    return WK_OK;
+    return rc;
 }
 
 /* Width and height of all of the page, which is at least as large as the view.
@@ -245,19 +326,6 @@ static int content_size(WKWebView *webView, int *width, int *height) {
     *width  = [size[0] intValue];
     *height = [size[1] intValue];
     return WK_OK;
-}
-
-/* Evaluate a script that returns a string.  Gives nil if it does not. */
-static NSString *evaluate(WKWebView *webView, NSString *script) {
-    __block BOOL done = NO;
-    __block NSString *answer = nil;
-    [webView evaluateJavaScript:script
-              completionHandler:^(id result, NSError *error) {
-        if ([result isKindOfClass:NSString.class]) answer = result;
-        done = YES;
-    }];
-    spin_runloop_until(&done, 60.0);
-    return answer;
 }
 
 /* ── Print delegate ──────────────────────────────────────────────────────── */
@@ -292,12 +360,14 @@ static NSString *evaluate(WKWebView *webView, NSString *script) {
 
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_facts, char **out_unread) {
+                  int *out_is_wide, char **out_facts, char **out_unread,
+                  char **out_script_errors) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
         *out_is_wide = 0;
         *out_facts = NULL;
         *out_unread = NULL;
+        *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
         if (@available(macOS 11.0, *)) {
@@ -318,7 +388,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         NSRect frame = NSMakeRect(0, 0, opts->view_width, opts->view_height);
 
         WKWebViewConfiguration *config =
-            new_configuration(opts->enable_javascript);
+            new_configuration(opts->scripts.enable_javascript);
         if (opts->content_rules) {
             int rc = add_content_rules(config, opts->content_rules);
             if (rc != WK_OK) return rc;
@@ -348,7 +418,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        int rc = load_url(webView, delegate, url, opts->js_delay_ms);
+        int rc = load_url(webView, delegate, url, &opts->scripts,
+                          out_script_errors);
         if (rc != WK_OK) return rc;
 
         NSString *facts = evaluate(webView, @(opts->page_facts));
@@ -542,12 +613,13 @@ static int draw_export(WKWebView *webView, NSRect part,
 int wk_render_png(const char *url,
                   int viewport_width, int viewport_height,
                   int smart_width,
-                  int js_delay_ms,
-                  int enable_javascript,
+                  const WkScripts *scripts,
                   const char *content_rules,
-                  unsigned char **out_data, size_t *out_len) {
+                  unsigned char **out_data, size_t *out_len,
+                  char **out_script_errors) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
         if (NSApp == nil) {
@@ -562,7 +634,7 @@ int wk_render_png(const char *url,
         NSRect frame = NSMakeRect(0, 0, width, height);
 
         WKWebViewConfiguration *config =
-            new_configuration(enable_javascript);
+            new_configuration(scripts->enable_javascript);
         if (content_rules) {
             int rc = add_content_rules(config, content_rules);
             if (rc != WK_OK) return rc;
@@ -580,7 +652,7 @@ int wk_render_png(const char *url,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        int rc = load_url(webView, delegate, url, js_delay_ms);
+        int rc = load_url(webView, delegate, url, scripts, out_script_errors);
         if (rc != WK_OK) return rc;
 
         /* They would take room from the page. */

@@ -34,7 +34,6 @@ use thiserror::Error;
 use wkhtmltopdf_core::io::{temporary_page, PageSource};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
-    refuse_lost_protection,
 };
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
@@ -240,6 +239,9 @@ impl PdfConverter {
                     geometry,
                     scale,
                     files,
+                    enable_javascript: web.enable_javascript,
+                    run_scripts: load.run_script.clone(),
+                    window_status: load.window_status.clone(),
                     js_delay: load.js_delay,
                     print_media_type: load.print_media_type,
                     find_headings: find.headings,
@@ -253,8 +255,10 @@ impl PdfConverter {
                     geometry,
                     scale,
                     files,
-                    js_delay_ms: load.js_delay,
                     enable_javascript: web.enable_javascript,
+                    run_scripts: load.run_script.clone(),
+                    window_status: load.window_status.clone(),
+                    js_delay_ms: load.js_delay,
                     print_media_type: load.print_media_type,
                     find_headings: find.headings,
                     find_names: find.names,
@@ -383,7 +387,7 @@ impl PdfConverter {
                     headings: true,
                     ..Find::default()
                 };
-                let printed = self.print(&input, object, *geometry, find)?;
+                let printed = self.print(&input, &beside_page(object), *geometry, find)?;
                 self.page_warnings.add_new(&printed.warnings);
                 *part = Some(Part::read(printed, geometry).map_err(failed)?);
             }
@@ -420,6 +424,16 @@ impl PdfConverter {
         }
         Ok(())
     }
+}
+
+/// The settings for what is printed for a page but is not the page: its headers and
+/// footers, or a table of contents.  As in the original they do not get the scripts
+/// for the page, nor do they wait for its `window.status`.
+pub(crate) fn beside_page(object: &PdfObject) -> PdfObject {
+    let mut object = object.clone();
+    object.load.run_script.clear();
+    object.load.window_status = None;
+    object
 }
 
 /// What came of an object, on the paper asked for.
@@ -783,10 +797,6 @@ impl Converter for PdfConverter {
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
         self.page_warnings.clear();
-        for object in &self.objects {
-            refuse_lost_protection(self.backend, &object.web)
-                .map_err(|e| ConvertError::Render(e.to_string()))?;
-        }
 
         // -----------------------------------------------------------------------
         // Browser-based backends: delegate PDF generation to an external engine.

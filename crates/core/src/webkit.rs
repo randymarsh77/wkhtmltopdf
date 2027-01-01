@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
-use crate::renderer::{page_facts_script, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
+use crate::renderer::{page_facts_script, AfterLoad, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
 use crate::renderer::{HtmlInput, PageGeometry, PrintedPage, RenderError, RenderedPage, Renderer};
 #[cfg(has_webkit)]
 use crate::scale::EngineScale;
@@ -42,6 +42,14 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub(super) struct WkScripts {
+        pub enable_javascript: c_int,
+        pub run_scripts: *const *const c_char,
+        pub window_status: *const c_char,
+        pub js_delay_ms: c_int,
+    }
+
+    #[repr(C)]
     pub(super) struct WkPdfOptions {
         pub paper: WkPaper,
         pub wide_paper: WkPaper,
@@ -49,8 +57,7 @@ mod ffi {
         pub view_width: c_int,
         pub view_height: c_int,
         pub print_backgrounds: c_int,
-        pub js_delay_ms: c_int,
-        pub enable_javascript: c_int,
+        pub scripts: WkScripts,
         pub print_media_type: c_int,
         pub screen_styles: *const c_char,
         pub content_rules: *const c_char,
@@ -66,6 +73,7 @@ mod ffi {
             out_is_wide: *mut c_int,
             out_facts: *mut *mut c_char,
             out_unread: *mut *mut c_char,
+            out_script_errors: *mut *mut c_char,
         ) -> c_int;
 
         pub fn wk_render_png(
@@ -73,11 +81,11 @@ mod ffi {
             viewport_width: c_int,
             viewport_height: c_int,
             smart_width: c_int,
-            js_delay_ms: c_int,
-            enable_javascript: c_int,
+            scripts: *const WkScripts,
             content_rules: *const c_char,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
+            out_script_errors: *mut *mut c_char,
         ) -> c_int;
 
         pub fn wk_last_error() -> *const c_char;
@@ -132,6 +140,58 @@ fn content_rules(
         .map_err(|e| RenderError::RenderFailed(e.to_string()))
 }
 
+/// [`AfterLoad`] as the C side takes it, and the strings it points to.
+#[cfg(has_webkit)]
+struct CScripts {
+    enable_javascript: bool,
+    _run_scripts: Vec<std::ffi::CString>,
+    /// Ends with null.
+    pointers: Vec<*const std::os::raw::c_char>,
+    window_status: Option<std::ffi::CString>,
+    js_delay_ms: std::os::raw::c_int,
+}
+
+#[cfg(has_webkit)]
+impl CScripts {
+    fn new(enable_javascript: bool, then: &AfterLoad) -> Result<Self, RenderError> {
+        use std::ffi::CString;
+
+        let string = |text: &str| {
+            CString::new(text).map_err(|_| {
+                RenderError::RenderFailed("a NUL byte in --run-script or --window-status".into())
+            })
+        };
+        let run_scripts = then.run_scripts.iter().map(|script| string(script));
+        let run_scripts = run_scripts.collect::<Result<Vec<_>, _>>()?;
+        let pointers = run_scripts.iter().map(|script| script.as_ptr());
+        Ok(Self {
+            enable_javascript,
+            pointers: pointers.chain([std::ptr::null()]).collect(),
+            _run_scripts: run_scripts,
+            window_status: then.window_status.map(string).transpose()?,
+            js_delay_ms: then.js_delay.as_millis().try_into().unwrap_or(i32::MAX),
+        })
+    }
+
+    /// Valid for as long as `self`.
+    fn to_ffi(&self) -> ffi::WkScripts {
+        ffi::WkScripts {
+            enable_javascript: self.enable_javascript.into(),
+            run_scripts: self.pointers.as_ptr(),
+            window_status: pointer_or_null(&self.window_status),
+            js_delay_ms: self.js_delay_ms,
+        }
+    }
+}
+
+/// The warnings for the scripts that failed, one in each line of a string of the C
+/// side, which may be null.
+#[cfg(has_webkit)]
+fn script_warnings(errors: *mut std::os::raw::c_char) -> Vec<String> {
+    let errors = take_string(errors).unwrap_or_default();
+    errors.lines().map(AfterLoad::warning).collect()
+}
+
 #[cfg(has_webkit)]
 fn pointer_or_null(text: &Option<std::ffi::CString>) -> *const std::os::raw::c_char {
     text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr())
@@ -148,8 +208,13 @@ pub struct WebkitPdfOptions {
     /// How large the page is on it.
     pub scale: PrintScale,
     pub print_backgrounds: bool,
-    pub js_delay_ms: u32,
     pub enable_javascript: bool,
+    /// Scripts to run in the page once it has loaded.
+    pub run_scripts: Vec<String>,
+    /// Wait until `window.status` is this string.
+    pub window_status: Option<String>,
+    /// Milliseconds to wait after the page has loaded and all that.
+    pub js_delay_ms: u32,
     /// Use the page's print styles instead of its screen styles.
     pub print_media_type: bool,
     /// Find the headings: see [`crate::renderer::PageFacts::headings`].
@@ -166,8 +231,10 @@ impl Default for WebkitPdfOptions {
             geometry: PageGeometry::default(),
             scale: PrintScale::default(),
             print_backgrounds: true,
-            js_delay_ms: 200,
             enable_javascript: true,
+            run_scripts: Vec::new(),
+            window_status: None,
+            js_delay_ms: 200,
             print_media_type: false,
             find_headings: false,
             find_names: BTreeSet::new(),
@@ -224,6 +291,13 @@ pub fn webkit_print_to_pdf(
         CString::new(page_facts).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
     let content_rules = content_rules(&opts.files, input)?;
+    let then = AfterLoad::new(
+        opts.enable_javascript,
+        &opts.run_scripts,
+        &opts.window_status,
+        opts.js_delay_ms,
+    );
+    let scripts = CScripts::new(opts.enable_javascript, &then)?;
 
     let c_opts = ffi::WkPdfOptions {
         paper: ffi_paper(&papers[0], css),
@@ -232,8 +306,7 @@ pub fn webkit_print_to_pdf(
         view_width,
         view_height,
         print_backgrounds: opts.print_backgrounds as c_int,
-        js_delay_ms: opts.js_delay_ms as c_int,
-        enable_javascript: opts.enable_javascript as c_int,
+        scripts: scripts.to_ffi(),
         print_media_type: opts.print_media_type as c_int,
         screen_styles: screen_styles.as_ptr(),
         content_rules: pointer_or_null(&content_rules),
@@ -245,6 +318,7 @@ pub fn webkit_print_to_pdf(
     let mut is_wide: c_int = 0;
     let mut facts = ptr::null_mut();
     let mut unread = ptr::null_mut();
+    let mut script_errors = ptr::null_mut();
 
     let rc = unsafe {
         ffi::wk_render_pdf(
@@ -255,8 +329,10 @@ pub fn webkit_print_to_pdf(
             &mut is_wide,
             &mut facts,
             &mut unread,
+            &mut script_errors,
         )
     };
+    let warnings = script_warnings(script_errors);
 
     if rc != 0 {
         return Err(match rc {
@@ -284,7 +360,7 @@ pub fn webkit_print_to_pdf(
     let facts = take_string(facts);
     let facts = facts.and_then(|facts| PageFacts::read(&facts, &opts.scale, &opts.geometry));
     let unread = take_string(unread).unwrap_or_default();
-    Ok(PrintedPage::new(bytes, scale, facts, unread.lines()))
+    Ok(PrintedPage::new(bytes, scale, facts, unread.lines()).with_warnings(warnings))
 }
 
 /// Stub when native WebKit was not found at build time.
@@ -308,10 +384,14 @@ pub struct WebkitRenderer {
     pub viewport_height: i32,
     /// Widen a picture when the page does not fit in `viewport_width`.
     pub smart_width: bool,
-    /// Milliseconds to wait after page load for JavaScript to settle.
-    pub js_delay: u32,
     /// Whether the page may run JavaScript.
     pub enable_javascript: bool,
+    /// Scripts to run in the page once it has loaded.
+    pub run_scripts: Vec<String>,
+    /// Wait until `window.status` is this string.
+    pub window_status: Option<String>,
+    /// Milliseconds to wait after the page has loaded and all that.
+    pub js_delay: u32,
     /// The local files that the page may use.
     pub files: FileAccess,
 }
@@ -322,8 +402,10 @@ impl WebkitRenderer {
             viewport_width: 1024,
             viewport_height: 0,
             smart_width: true,
-            js_delay: 200,
             enable_javascript: true,
+            run_scripts: Vec::new(),
+            window_status: None,
+            js_delay: 200,
             files: FileAccess::default(),
         }
     }
@@ -348,6 +430,14 @@ impl Renderer for WebkitRenderer {
         })?;
 
         let content_rules = content_rules(&self.files, input)?;
+        let then = AfterLoad::new(
+            self.enable_javascript,
+            &self.run_scripts,
+            &self.window_status,
+            self.js_delay,
+        );
+        let scripts = CScripts::new(self.enable_javascript, &then)?;
+        let mut script_errors = ptr::null_mut();
 
         let mut data: *mut u8 = ptr::null_mut();
         let mut len: usize = 0;
@@ -358,13 +448,14 @@ impl Renderer for WebkitRenderer {
                 self.viewport_width as c_int,
                 self.viewport_height as c_int,
                 self.smart_width as c_int,
-                self.js_delay as c_int,
-                self.enable_javascript as c_int,
+                &scripts.to_ffi(),
                 pointer_or_null(&content_rules),
                 &mut data,
                 &mut len,
+                &mut script_errors,
             )
         };
+        let warnings = script_warnings(script_errors);
 
         if rc != 0 {
             return Err(match rc {
@@ -387,7 +478,7 @@ impl Renderer for WebkitRenderer {
         Ok(RenderedPage {
             bytes,
             mime_type: "image/png".into(),
-            warnings: Vec::new(),
+            warnings,
         })
     }
 

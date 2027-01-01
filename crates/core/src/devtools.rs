@@ -18,7 +18,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::file_access::FileGuard;
-use crate::renderer::{RenderError, PAGE_SIZE_SCRIPT};
+use crate::renderer::{AfterLoad, RenderError, PAGE_SIZE_SCRIPT};
 
 /// How long Chrome may take for a step that does not load, print or
 /// take a picture.
@@ -30,6 +30,8 @@ const PRINT_TIMEOUT: Duration = Duration::from_secs(300);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long Chrome may take to end when asked to.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often to look at `window.status`, as in the original.
+const STATUS_INTERVAL: Duration = Duration::from_millis(50);
 
 fn failed(message: impl Into<String>) -> RenderError {
     RenderError::RenderFailed(message.into())
@@ -51,7 +53,10 @@ pub(crate) struct ChromePage {
     /// The page has fired its load event.
     is_loaded: bool,
     has_crashed: bool,
+    enable_javascript: bool,
     files: FileGuard,
+    /// The scripts that failed, for the user.
+    script_errors: Vec<String>,
     /// Chrome's profile and its messages.  Removed after Chrome has ended.
     directory: tempfile::TempDir,
 }
@@ -64,12 +69,12 @@ impl ChromePage {
     pub(crate) fn open(
         chrome: &Path,
         no_sandbox: bool,
+        enable_javascript: bool,
         files: impl Fn() -> FileGuard,
     ) -> Result<Self, RenderError> {
-        let mut page = match Self::start(chrome, no_sandbox, files(), START_TIMEOUT) {
-            Err(RenderError::RenderFailed(_)) => {
-                Self::start(chrome, no_sandbox, files(), STEP_TIMEOUT)?
-            }
+        let start = |timeout| Self::start(chrome, no_sandbox, enable_javascript, files(), timeout);
+        let mut page = match start(START_TIMEOUT) {
+            Err(RenderError::RenderFailed(_)) => start(STEP_TIMEOUT)?,
             started => started?,
         };
         page.step_timeout = STEP_TIMEOUT;
@@ -79,6 +84,7 @@ impl ChromePage {
     fn start(
         chrome: &Path,
         no_sandbox: bool,
+        enable_javascript: bool,
         files: FileGuard,
         step_timeout: Duration,
     ) -> Result<Self, RenderError> {
@@ -130,7 +136,9 @@ impl ChromePage {
             blank_document: Value::Null,
             is_loaded: false,
             has_crashed: false,
+            enable_javascript,
             files,
+            script_errors: Vec::new(),
             directory,
         };
         let target = page.call("Target.createTarget", json!({ "url": "about:blank" }))?;
@@ -146,17 +154,15 @@ impl ChromePage {
         page.main_frame = frame["id"].clone();
         page.blank_document = frame["loaderId"].clone();
         page.call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }))?;
-        if page.files.is_needed() {
-            for (method, parameters) in guard_files() {
-                page.call(method, parameters)?;
-            }
+        for (method, parameters) in page.protection() {
+            page.call(method, parameters)?;
         }
         Ok(page)
     }
 
     /// What it was not allowed to do, for the user.
     pub(crate) fn warnings(&self) -> Vec<String> {
-        self.files.warnings()
+        [self.files.warnings(), self.script_errors.clone()].concat()
     }
 
     /// Choose whose styles apply, `screen` or `print`, also when it prints.
@@ -165,8 +171,8 @@ impl ChromePage {
         Ok(())
     }
 
-    /// Load a page, and give its scripts `js_delay` more time after that.
-    pub(crate) fn load(&mut self, url: &str, js_delay: Duration) -> Result<(), RenderError> {
+    /// Load a page, and do `then` in it.
+    pub(crate) fn load(&mut self, url: &str, then: &AfterLoad) -> Result<(), RenderError> {
         let result =
             self.call_with_timeout("Page.navigate", json!({ "url": url }), LOAD_TIMEOUT)?;
         if let Some(error) = result["errorText"].as_str() {
@@ -181,10 +187,33 @@ impl ChromePage {
                 )));
             }
         }
-        // Not a sleep: a page may open a dialog, which stops it until answered.
-        let deadline = Instant::now() + js_delay;
+        for script in then.run_scripts {
+            let result = self.call("Runtime.evaluate", json!({ "expression": script }))?;
+            if let Some(error) = thrown(&result) {
+                self.script_errors.push(AfterLoad::warning(&error));
+            }
+        }
+        if let Some(status) = then.window_status {
+            // For as long as it takes, as in the original.
+            while !self.has_status(status)? {
+                self.pause(STATUS_INTERVAL)?;
+            }
+        }
+        self.pause(then.js_delay)
+    }
+
+    /// Not a sleep: a page may open a dialog, which stops it until answered.
+    fn pause(&mut self, time: Duration) -> Result<(), RenderError> {
+        let deadline = Instant::now() + time;
         while self.next_message(deadline)?.is_some() {}
         Ok(())
+    }
+
+    fn has_status(&mut self, status: &str) -> Result<bool, RenderError> {
+        let script = json!({ "expression": "window.status", "returnByValue": true });
+        let answer = self.ask("Runtime.evaluate", script, self.step_timeout)?;
+        // Chrome refuses while the page goes elsewhere.
+        Ok(answer["result"]["result"]["value"] == status)
     }
 
     /// Add a style sheet of ours to the page.
@@ -198,7 +227,7 @@ impl ChromePage {
         // In braces, so that the name is not left behind in the page.
         let script = json!({ "expression": format!("{{ {script} }}") });
         let result = self.call("Runtime.evaluate", script)?;
-        match result["exceptionDetails"]["exception"]["description"].as_str() {
+        match thrown(&result) {
             None => Ok(()),
             Some(error) => Err(failed(format!("could not style the page: {error}"))),
         }
@@ -284,22 +313,32 @@ impl ChromePage {
         parameters: Value,
         timeout: Duration,
     ) -> Result<Value, RenderError> {
+        let mut answer = self.ask(method, parameters, timeout)?;
+        if let Some(error) = answer["error"]["message"].as_str() {
+            return Err(failed(format!("Chrome refused {method}: {error}")));
+        }
+        Ok(answer["result"].take())
+    }
+
+    /// Send a command and wait for the answer, which may be that Chrome refuses.
+    fn ask(
+        &mut self,
+        method: &str,
+        parameters: Value,
+        timeout: Duration,
+    ) -> Result<Value, RenderError> {
         let id = self.send(method, parameters)?;
         let deadline = Instant::now() + timeout;
         loop {
-            let Some(mut message) = self.next_message(deadline)? else {
+            let Some(message) = self.next_message(deadline)? else {
                 return Err(failed(format!(
                     "Chrome did not answer {method} in {} seconds",
                     timeout.as_secs()
                 )));
             };
-            if message["id"] != id {
-                continue;
+            if message["id"] == id {
+                return Ok(message);
             }
-            if let Some(error) = message["error"]["message"].as_str() {
-                return Err(failed(format!("Chrome refused {method}: {error}")));
-            }
-            return Ok(message["result"].take());
         }
     }
 
@@ -377,7 +416,7 @@ impl ChromePage {
             // A frame with a process of its own, which waits too.
             Some("Target.attachedToTarget") if self.session.is_some() => {
                 let session = &parameters["sessionId"];
-                for (method, parameters) in guard_files() {
+                for (method, parameters) in self.protection() {
                     self.send_to(session.clone(), method, parameters)?;
                 }
                 self.send_to(
@@ -394,6 +433,29 @@ impl ChromePage {
         Ok(Some(message))
     }
 
+    /// The commands that a page needs before it loads, and each frame of it with a
+    /// process of its own: to ask before it loads a local file, and not to run
+    /// scripts.  There are none if it may do all that.
+    fn protection(&self) -> Vec<(&'static str, Value)> {
+        let mut commands = Vec::new();
+        if self.files.is_needed() {
+            let files = json!({ "patterns": [{ "urlPattern": "file:*" }] });
+            commands.push(("Fetch.enable", files));
+        }
+        if !self.enable_javascript {
+            // Those that DevTools evaluates run nevertheless.
+            let disabled = json!({ "value": true });
+            commands.push(("Emulation.setScriptExecutionDisabled", disabled));
+        }
+        if !commands.is_empty() {
+            commands.push((
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+            ));
+        }
+        commands
+    }
+
     /// The error for a Chrome that is gone, with the last it had to say.
     fn has_ended(&mut self) -> RenderError {
         let mut stderr = Vec::new();
@@ -408,19 +470,18 @@ impl ChromePage {
     }
 }
 
-/// The commands that make a page, or a frame of it with a process of its own,
-/// ask before it loads a local file.
-fn guard_files() -> [(&'static str, Value); 2] {
-    [
-        (
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "file:*" }] }),
-        ),
-        (
-            "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
-        ),
-    ]
+/// What a script threw, from the result of `Runtime.evaluate`.
+fn thrown(result: &Value) -> Option<String> {
+    let details = result.get("exceptionDetails")?;
+    let exception = &details["exception"];
+    // What is thrown can be anything.  An error has its stack in the description.
+    let text = match (&exception["description"], &exception["value"]) {
+        (Value::String(text), _) => text.lines().next().unwrap_or_default().to_owned(),
+        (_, Value::Null) => details["text"].as_str().unwrap_or_default().to_owned(),
+        (_, Value::String(text)) => text.clone(),
+        (_, value) => value.to_string(),
+    };
+    Some(text)
 }
 
 impl Drop for ChromePage {

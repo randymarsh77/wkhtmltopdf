@@ -152,8 +152,8 @@ backend does not follow is reported on stderr.
 | Feature | Change |
 |---|---|
 | **Rendering engine** | Qt WebKit → headless Chromium.  Visual output may differ for some pages. |
-| **JavaScript** | `--disable-javascript` is followed by the `webkit` and `qt` backends; `chrome` refuses it. |
-| **`--window-status`** | Accepted for compatibility; Chromium uses `--javascript-delay` instead. |
+| **JavaScript** | `--disable-javascript` and `--run-script` are followed by the browser backends. |
+| **`--window-status`** | Followed by the browser backends, also with `--javascript-delay 0`, where the original does not wait. |
 | **DPI** | Default DPI is inherited from Chromium (96); use `--dpi` to override for image capture. |
 | **Font rendering** | System fonts are used directly; Qt's bundled fonts are no longer included. |
 

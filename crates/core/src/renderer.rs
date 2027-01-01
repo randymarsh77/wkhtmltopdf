@@ -12,11 +12,11 @@ use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use thiserror::Error;
-use wkhtmltopdf_settings::{LoadPage, RenderBackend, Web};
+use wkhtmltopdf_settings::{LoadPage, Web};
 
 use crate::file_access::FileAccess;
-use crate::options::refuse_lost_protection;
 #[cfg(feature = "qt-webkit")]
 use crate::scale::EngineScale;
 use crate::scale::PrintScale;
@@ -114,6 +114,41 @@ pub(crate) fn path_url(path: &Path, escaped: &'static AsciiSet) -> String {
         format!("file:///{}", percent_encode(&path, escaped))
     } else {
         format!("file://{}", percent_encode(path, escaped))
+    }
+}
+
+/// What happens in a page between its load and its print, in the order of the
+/// original.
+#[cfg_attr(not(has_webkit), allow(dead_code))]
+pub(crate) struct AfterLoad<'a> {
+    /// Scripts that see what those of the page see.
+    pub run_scripts: &'a [String],
+    /// Wait until `window.status` is this.
+    pub window_status: Option<&'a str>,
+    /// More time after all that.
+    pub js_delay: Duration,
+}
+
+impl<'a> AfterLoad<'a> {
+    /// Where the page may not run scripts there are no others either, and nothing
+    /// ever changes its status.
+    pub(crate) fn new(
+        enable_javascript: bool,
+        run_scripts: &'a [String],
+        window_status: &'a Option<String>,
+        js_delay_ms: u32,
+    ) -> Self {
+        let status = window_status.as_deref().filter(|status| !status.is_empty());
+        Self {
+            run_scripts: if enable_javascript { run_scripts } else { &[] },
+            window_status: status.filter(|_| enable_javascript),
+            js_delay: Duration::from_millis(js_delay_ms.into()),
+        }
+    }
+
+    /// For the user, because the page looks as if the script had not been given.
+    pub(crate) fn warning(error: &str) -> String {
+        format!("a script of --run-script failed: {error}")
     }
 }
 
@@ -592,10 +627,8 @@ impl HeadlessRenderer {
     /// Create a `HeadlessRenderer` that follows a page's settings.
     ///
     /// The options it follows are listed by
-    /// [`crate::options::followed_page_options`].  It is an error when ignoring
-    /// one would expose what the user wants protected.
+    /// [`crate::options::followed_page_options`].
     pub fn from_settings(web: &Web, load: &LoadPage) -> Result<Self, RenderError> {
-        refuse_lost_protection(RenderBackend::Qt, web)?;
         Ok(Self {
             enable_javascript: web.enable_javascript,
             js_delay: load.js_delay,
