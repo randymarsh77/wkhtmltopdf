@@ -97,13 +97,17 @@ fn correct_places(doc: &mut Document) -> Result<(), Error> {
     let [Some(first), Some(second)] = RULERS.map(|name| places.remove(name.as_bytes())) else {
         return Ok(());
     };
-    if let Some(transform) = take_correction(doc, &first, &second)? {
+    if let Some(correction) = take_correction(doc, &first, &second)? {
+        let mut start = first;
+        correction.object(&mut start);
+        let page_start = named_place(&start).and_then(|(page, _)| page_start(doc, page));
         for (name, place) in places.iter_mut() {
-            // Without an element of that name these are the start of the document,
-            // which is right as it is.
+            correction.object(place);
+            // Without an element of that name these are the start of the document.
+            // Versions of Chromium differ in whether that is below the margin.
             let is_top = name.is_empty() || name.eq_ignore_ascii_case(b"top");
-            if !(is_top && is_page_start(doc, place)) {
-                transform.object(place);
+            if let (true, Some(page_start)) = (is_top && is_same(place, &start), &page_start) {
+                *place = page_start.clone();
             }
         }
     }
@@ -165,11 +169,10 @@ fn take_rulers(doc: &mut Document, page: ObjectId) -> Result<[Option<[f64; 4]>; 
     Ok(areas)
 }
 
-/// Whether a name stands for the top of a page.
-fn is_page_start(doc: &Document, place: &Object) -> bool {
-    named_place(place).is_some_and(|(page, top)| {
-        page_sides(doc, page).is_some_and(|[_, _, _, start]| (start - top).abs() < REST)
-    })
+/// Whether two names stand for the same height.
+fn is_same(a: &Object, b: &Object) -> bool {
+    let both = named_place(a).zip(named_place(b));
+    both.is_some_and(|((page, top), (other, start))| page == other && (top - start).abs() < REST)
 }
 
 /// The page and the height that a name stands for.
@@ -413,8 +416,13 @@ mod tests {
             dictionary! { "Subtype" => "Link", "Rect" => sides, "Dest" => name }
         };
         // At half of the size and 30 points below.  If the second ruler is on the
-        // next page, nobody knows.
-        for (is_known, expected) in [(true, [350.0, 400.0, 170.0]), (false, [360.0, 400.0, 0.0])] {
+        // next page, nobody knows.  The last one is a version that has it right.
+        let cases = [
+            (true, [400, 396], [350.0, 400.0, 170.0]),
+            (false, [400, 396], [360.0, 400.0, 0.0]),
+            (true, [370, 368], [360.0, 400.0, 0.0]),
+        ];
+        for (is_known, [start, next], expected) in cases {
             let mut doc = Document::new();
             let pages = [doc.new_object_id(), doc.new_object_id()];
             let [first, second] = pages;
@@ -444,10 +452,10 @@ mod tests {
             let ruler_page = if is_known { first } else { second };
             let places = doc.add_object(dictionary! {
                 "a" => place(second, 360),
-                "top" => place(first, 400),
+                "top" => place(first, start),
                 "" => place(second, 0),
-                RULERS[0] => place(first, 400),
-                RULERS[1] => place(ruler_page, 396),
+                RULERS[0] => place(first, start),
+                RULERS[1] => place(ruler_page, next),
             });
             let catalog = dictionary! { "Type" => "Catalog", "Pages" => root, "Dests" => places };
             let catalog = doc.add_object(catalog);
