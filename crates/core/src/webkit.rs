@@ -401,8 +401,8 @@ pub fn webkit_print_to_pdf(
     let scripts = CScripts::new(opts.enable_javascript, &then)?;
 
     let requests = opts.requests.for_page(input)?;
-    // It takes what a local page loads for that of others.  There is no setting for
-    // that which macOS has for anybody but Safari, or that WebKitGTK has at all.
+    // macOS 26 and WebKitGTK 2.52 send cookies for what a local page loads, macOS 27
+    // and WebKitGTK 2.54 do not, and there is no setting for it.
     let request_warnings = requests.warnings(false);
     let requests = CRequests::new(&requests, &url_str)?;
 
@@ -550,8 +550,8 @@ impl Renderer for WebkitRenderer {
         );
         let scripts = CScripts::new(self.enable_javascript, &then)?;
         let requests = self.requests.for_page(input)?;
-        // It takes what a local page loads for that of others.  There is no setting for
-        // that which macOS has for anybody but Safari, or that WebKitGTK has at all.
+        // macOS 26 and WebKitGTK 2.52 send cookies for what a local page loads, macOS 27
+        // and WebKitGTK 2.54 do not, and there is no setting for it.
         let request_warnings = requests.warnings(false);
         let requests = CRequests::new(&requests, &url_str)?;
         let mut script_errors = ptr::null_mut();

@@ -110,22 +110,25 @@ impl Requests {
         host_of_url(url).is_some_and(|host| self.hosts.iter().any(|own| own.has(&host)))
     }
 
-    /// What an engine will not do with them, for the user.  `sends_cookies` is whether it
-    /// sends cookies for what a local page loads.  None uses passwords for that,
-    /// because what such a page loads is that of others for a browser.
+    /// What an engine may not do with them, for the user.  `sends_cookies` is whether it
+    /// always sends cookies for what a local page loads.
+    ///
+    /// For a browser, what such a page loads is that of others.  Engines differ in what
+    /// they leave out then, also from version to version, and do not say so.
     pub(crate) fn warnings(&self, sends_cookies: bool) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.is_local && !self.hosts.is_empty() {
             if !self.cookies.is_empty() && !sends_cookies {
                 warnings.push(
-                    "what a local page loads from a server gets no cookies of --cookie with this \
-                     backend; chrome and qt send them"
+                    "what a local page loads from a server may get no cookies of --cookie with \
+                     this backend; chrome and qt send them"
                         .into(),
                 );
             }
             if self.login.is_some() {
                 warnings.push(
-                    "what a local page loads from a server gets no password of --password".into(),
+                    "what a local page loads from a server may get no password of --password"
+                        .into(),
                 );
             }
         }

@@ -2821,20 +2821,31 @@ fn cookies_and_passwords_are_for_one_page_only() {
 }
 
 #[test]
-fn cookies_are_sent_for_a_local_page_or_reported() {
+fn what_a_local_page_may_load_without_cookies_or_password_is_reported() {
     let asked = Asked::new();
     for backend in backends() {
         let pages = Pages::new();
-        let page = pages.add("page.html", &format!("<img src='{}'>", asked.url("/a.svg")));
-        let args = ["--backend", &backend, "--cookie", "a", "1"];
-        let files = [page.as_path(), &pages.output("out.pdf")];
-        let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
-        let is_reported = String::from_utf8_lossy(&output.stderr).contains("--cookie");
-        let is_webkit = backend == "webkit";
-        assert_eq!(is_reported, is_webkit, "{backend}");
-        let cookies = if is_webkit { "" } else { "a=1" };
-        let expected = pairs(&[("/a.svg", cookies)]);
-        assert_eq!(asked.values("cookie"), expected, "{backend}");
+        for (args, header, path, value) in [
+            (&["--cookie", "a", "1"][..], "cookie", "/a.svg", "a=1"),
+            (
+                &["--username", "me", "--password", "secret"],
+                "authorization",
+                "/login.svg",
+                LOGIN,
+            ),
+        ] {
+            let page = pages.add("page.html", &format!("<img src='{}'>", asked.url(path)));
+            let args = [&["--backend", &backend][..], args].concat();
+            let files = [page.as_path(), &pages.output("out.pdf")];
+            let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
+            let sent = asked.values(header).iter().any(|(_, sent)| sent == value);
+            let error = String::from_utf8_lossy(&output.stderr);
+            let is_reported = error.contains("what a local page loads from a server");
+            // It depends on the version of WebKit, which cannot be asked.
+            let is_sure = header == "cookie" && backend != "webkit";
+            assert!(sent || is_reported, "{backend} {header}: {error}");
+            assert_eq!(is_reported, !is_sure, "{backend} {header}: {error}");
+        }
     }
 }
 

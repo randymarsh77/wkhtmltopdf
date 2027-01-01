@@ -79,8 +79,8 @@ to everybody whose picture or script is on the page.  Here they go to:
 | What does not work | Where |
 |---|---|
 | `--custom-header-propagation` | `webkit` |
-| `--cookie` for what a local page loads from a server | `webkit` |
-| `--username` and `--password` for what a local page loads | everywhere |
+| `--cookie` for what a local page loads from a server | `webkit` of macOS 27 and WebKitGTK 2.54; macOS 26 and WebKitGTK 2.52 send them |
+| `--username` and `--password` for what a local page loads from a server | everywhere, as far as tried |
 | `--custom-header` together with `--post` or `--post-file` | `webkit` on Linux |
 
 The last one is an error, and the others are a warning.
