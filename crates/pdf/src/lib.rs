@@ -17,6 +17,7 @@ mod links;
 mod marks;
 mod outline;
 mod scale;
+mod soft_masks;
 mod stamp;
 mod toc;
 mod xslt;
@@ -196,12 +197,19 @@ impl PdfConverter {
         let has_bands = has_band(&object.header) || has_band(&object.footer);
         let has_all_links = object.use_local_links && object.use_external_links;
         let has_marks = part.facts.as_ref().is_some_and(|facts| facts.has_marks);
+        let has_wrong_masks = self.is_from_quartz() && soft_masks::may_be_wrong(&part.pdf);
         fits(part)
+            && !has_wrong_masks
             && has_all_links
             && !has_marks
             && !has_metadata
             && !has_bands
             && global.dump_outline.is_none()
+    }
+
+    /// Whether the PDF writer of macOS writes what the engine prints.
+    fn is_from_quartz(&self) -> bool {
+        cfg!(target_os = "macos") && self.backend == RenderBackend::Webkit
     }
 
     fn print(
@@ -330,6 +338,13 @@ impl PdfConverter {
         }
         self.finish_outline(&mut doc, &outline)?;
         set_metadata(&mut doc, global);
+        if self.is_from_quartz() {
+            let failed = soft_masks::rewrite(&mut doc).into_iter();
+            let warn =
+                |page| format!("masks and transparent gradients may look wrong on page {page}");
+            self.page_warnings
+                .add(&failed.map(warn).collect::<Vec<_>>());
+        }
         // Such as links that others took the place of, which can name local files.
         doc.prune_objects();
         let mut pdf = Vec::new();
