@@ -16,6 +16,7 @@ use std::time::Duration;
 use thiserror::Error;
 use wkhtmltopdf_settings::{LoadPage, Web};
 
+use crate::appearance::Appearance;
 use crate::file_access::FileAccess;
 use crate::requests::PageRequests;
 #[cfg(feature = "qt-webkit")]
@@ -294,6 +295,7 @@ pub(crate) fn gradient_alphas_script() -> String {
 /// Gives what [`PageFacts::read`] takes.
 pub(crate) fn page_facts_script(
     marks: Marks,
+    print_backgrounds: bool,
     find_headings: bool,
     find_names: &BTreeSet<String>,
 ) -> String {
@@ -306,6 +308,7 @@ pub(crate) fn page_facts_script(
     };
     include_str!("page_facts.js")
         .replace("MARK_COLOUR;", &format!("{mark_colour};"))
+        .replace("PRINT_BACKGROUNDS;", &format!("{print_backgrounds};"))
         .replace("FIND_HEADINGS;", &format!("{find_headings};"))
         .replace("ANCHOR_PREFIX", ANCHOR_PREFIX)
         .replace("MARK_SCHEME", MARK_SCHEME)
@@ -553,10 +556,8 @@ pub struct HeadlessRenderer {
     pub window_status: Option<String>,
     /// Write the page's console messages to stderr.
     pub debug_javascript: bool,
-    /// Load the images of the page.
-    pub load_images: bool,
-    /// Print background colours and images.
-    pub print_backgrounds: bool,
+    /// How the page looks.
+    pub appearance: Appearance,
     /// Print with the page's print styles instead of its screen styles.
     pub print_media_type: bool,
     /// Find the headings of a page that is printed: see [`PageFacts::headings`].
@@ -571,10 +572,6 @@ pub struct HeadlessRenderer {
     pub requests: PageRequests,
     /// Allow browser plugins.
     pub enable_plugins: bool,
-    /// Minimum font size, or the engine's default.
-    pub minimum_font_size: Option<i32>,
-    /// Text encoding of pages that declare none, or the engine's default.
-    pub default_encoding: Option<String>,
     /// Width of a picture in CSS pixels.
     pub viewport_width: i32,
     /// Height of a picture in CSS pixels; 0 takes the whole page.
@@ -599,8 +596,7 @@ impl HeadlessRenderer {
             run_scripts: Vec::new(),
             window_status: None,
             debug_javascript: false,
-            load_images: true,
-            print_backgrounds: true,
+            appearance: Appearance::default(),
             print_media_type: false,
             find_headings: false,
             find_names: BTreeSet::new(),
@@ -608,8 +604,6 @@ impl HeadlessRenderer {
             files: FileAccess::default(),
             requests: PageRequests::default(),
             enable_plugins: false,
-            minimum_font_size: None,
-            default_encoding: None,
             viewport_width: 1024,
             viewport_height: 0,
             smart_width: true,
@@ -633,7 +627,8 @@ impl HeadlessRenderer {
     /// Create a `HeadlessRenderer` that follows a page's settings.
     ///
     /// The options it follows are listed by
-    /// [`crate::options::followed_page_options`].
+    /// [`crate::options::followed_page_options`].  Those for [`Self::appearance`] are
+    /// up to the caller, who has the [`crate::UserStyles`] that it needs.
     pub fn from_settings(web: &Web, load: &LoadPage) -> Result<Self, RenderError> {
         Ok(Self {
             enable_javascript: web.enable_javascript,
@@ -641,15 +636,11 @@ impl HeadlessRenderer {
             run_scripts: load.run_script.clone(),
             window_status: load.window_status.clone(),
             debug_javascript: load.debug_javascript,
-            load_images: web.load_images,
-            print_backgrounds: web.background,
             print_media_type: load.print_media_type,
             scale: PrintScale::from_settings(web, load)?,
             files: FileAccess::from_settings(load),
             requests: PageRequests::from_settings(load),
             enable_plugins: web.enable_plugins,
-            minimum_font_size: web.minimum_font_size,
-            default_encoding: web.default_encoding.clone(),
             ..Self::new()
         })
     }
@@ -694,10 +685,19 @@ impl HeadlessRenderer {
             let guard = self.files.guard(input);
             let requests = self.requests.for_page(input)?;
             let printed = crate::qt_webkit::render_pdf(
-                &self.request(input, &requests),
+                &self.request(
+                    input,
+                    &requests,
+                    self.appearance.style_sheet_to_print(self.print_media_type),
+                ),
                 &options,
                 screen_styles,
-                &page_facts_script(Marks::Links, self.find_headings, &self.find_names),
+                &page_facts_script(
+                    Marks::Links,
+                    self.appearance.print_backgrounds,
+                    self.find_headings,
+                    &self.find_names,
+                ),
                 &guard,
                 &requests,
             )
@@ -722,18 +722,26 @@ impl HeadlessRenderer {
     }
 
     #[cfg(feature = "qt-webkit")]
-    fn request(&self, input: &HtmlInput, requests: &Requests) -> crate::qt_webkit::QtPageRequest {
+    fn request(
+        &self,
+        input: &HtmlInput,
+        requests: &Requests,
+        style_sheet: Option<String>,
+    ) -> crate::qt_webkit::QtPageRequest {
         let url = input.to_url_string();
+        let appearance = &self.appearance;
+        let script = |css: &str| Appearance::style_script(css);
         crate::qt_webkit::QtPageRequest {
             requests: crate::qt_webkit::QtRequests::new(requests, &url),
             url,
             enable_javascript: self.enable_javascript,
             debug_javascript: self.debug_javascript,
-            load_images: self.load_images,
-            print_backgrounds: self.print_backgrounds,
+            load_images: appearance.load_images,
+            print_backgrounds: appearance.print_backgrounds,
             enable_plugins: self.enable_plugins,
-            minimum_font_size: self.minimum_font_size.unwrap_or(0),
-            default_encoding: self.default_encoding.clone().unwrap_or_default(),
+            minimum_font_size: appearance.minimum_font_size.unwrap_or(0),
+            default_encoding: appearance.default_encoding.unwrap_or_default().into(),
+            style_script: style_sheet.as_deref().map_or(String::new(), script),
             run_scripts: self.run_scripts.clone(),
             window_status: self.window_status.clone().unwrap_or_default(),
             js_delay_ms: self.js_delay,
@@ -773,7 +781,7 @@ impl Renderer for HeadlessRenderer {
                 smart_width: self.smart_width,
             };
             let requests = self.requests.for_page(input)?;
-            let request = self.request(input, &requests);
+            let request = self.request(input, &requests, self.appearance.style_sheet());
             crate::qt_webkit::render_png(&request, &geometry, &guard, &requests)
                 .map(|bytes| RenderedPage {
                     bytes,

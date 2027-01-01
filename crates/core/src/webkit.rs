@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::appearance::Appearance;
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
 use crate::renderer::{page_facts_script, AfterLoad, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
@@ -53,13 +54,23 @@ mod ffi {
     }
 
     #[repr(C)]
+    pub(super) struct WkAppearance {
+        pub print_backgrounds: c_int,
+        pub load_images: c_int,
+        pub minimum_font_size: c_int,
+        pub default_encoding: *const c_char,
+        pub style_sheet: *const c_char,
+        pub style_script: *const c_char,
+    }
+
+    #[repr(C)]
     pub(super) struct WkPdfOptions {
         pub paper: WkPaper,
         pub wide_paper: WkPaper,
         pub wide_from: c_int,
         pub view_width: c_int,
         pub view_height: c_int,
-        pub print_backgrounds: c_int,
+        pub appearance: WkAppearance,
         pub scripts: WkScripts,
         pub print_media_type: c_int,
         pub screen_styles: *const c_char,
@@ -100,6 +111,7 @@ mod ffi {
             scripts: *const WkScripts,
             content_rules: *const c_char,
             requests: *const WkRequests,
+            appearance: *const WkAppearance,
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
             out_script_errors: *mut *mut c_char,
@@ -282,6 +294,46 @@ impl CRequests {
     }
 }
 
+/// [`Appearance`] as the C side takes it, and the strings it points to.
+#[cfg(has_webkit)]
+struct CAppearance {
+    print_backgrounds: bool,
+    load_images: bool,
+    minimum_font_size: i32,
+    default_encoding: Option<std::ffi::CString>,
+    style_sheet: Option<std::ffi::CString>,
+    style_script: Option<std::ffi::CString>,
+}
+
+#[cfg(has_webkit)]
+impl CAppearance {
+    fn new(appearance: &Appearance, style_sheet: Option<String>) -> Result<Self, RenderError> {
+        // Browsers read it as this character.
+        let style_sheet = style_sheet.map(|css| css.replace('\0', "\u{fffd}"));
+        let script = style_sheet.as_deref().map(Appearance::style_script);
+        Ok(Self {
+            print_backgrounds: appearance.print_backgrounds,
+            load_images: appearance.load_images,
+            minimum_font_size: appearance.minimum_font_size.unwrap_or(0),
+            default_encoding: appearance.default_encoding.map(c_string).transpose()?,
+            style_script: script.as_deref().map(c_string).transpose()?,
+            style_sheet: style_sheet.as_deref().map(c_string).transpose()?,
+        })
+    }
+
+    /// Valid for as long as `self`.
+    fn to_ffi(&self) -> ffi::WkAppearance {
+        ffi::WkAppearance {
+            print_backgrounds: self.print_backgrounds.into(),
+            load_images: self.load_images.into(),
+            minimum_font_size: self.minimum_font_size,
+            default_encoding: pointer_or_null(&self.default_encoding),
+            style_sheet: pointer_or_null(&self.style_sheet),
+            style_script: pointer_or_null(&self.style_script),
+        }
+    }
+}
+
 /// The warnings for the scripts that failed, one in each line of a string of the C
 /// side, which may be null.
 #[cfg(has_webkit)]
@@ -305,7 +357,8 @@ pub struct WebkitPdfOptions {
     pub geometry: PageGeometry,
     /// How large the page is on it.
     pub scale: PrintScale,
-    pub print_backgrounds: bool,
+    /// How the page looks.
+    pub appearance: Appearance,
     pub enable_javascript: bool,
     /// Scripts to run in the page once it has loaded.
     pub run_scripts: Vec<String>,
@@ -330,7 +383,7 @@ impl Default for WebkitPdfOptions {
         Self {
             geometry: PageGeometry::default(),
             scale: PrintScale::default(),
-            print_backgrounds: true,
+            appearance: Appearance::default(),
             enable_javascript: true,
             run_scripts: Vec::new(),
             window_status: None,
@@ -384,7 +437,12 @@ pub fn webkit_print_to_pdf(
     let screen_styles =
         CString::new(SCREEN_STYLES_SCRIPT).map_err(|e| RenderError::RenderFailed(e.to_string()))?;
 
-    let page_facts = page_facts_script(Marks::Areas, opts.find_headings, &opts.find_names);
+    let page_facts = page_facts_script(
+        Marks::Areas,
+        opts.appearance.print_backgrounds,
+        opts.find_headings,
+        &opts.find_names,
+    );
     // The answer is that of the last script.
     #[cfg(target_os = "macos")]
     let page_facts = crate::renderer::gradient_alphas_script() + &page_facts;
@@ -405,6 +463,11 @@ pub fn webkit_print_to_pdf(
     // and WebKitGTK 2.54 do not, and there is no setting for it.
     let request_warnings = requests.warnings(false);
     let requests = CRequests::new(&requests, &url_str)?;
+    #[cfg(target_os = "linux")]
+    let style_sheet = opts.appearance.style_sheet_to_print(opts.print_media_type);
+    #[cfg(not(target_os = "linux"))]
+    let style_sheet = opts.appearance.style_sheet();
+    let appearance = CAppearance::new(&opts.appearance, style_sheet)?;
 
     let c_opts = ffi::WkPdfOptions {
         paper: ffi_paper(&papers[0], css),
@@ -412,7 +475,7 @@ pub fn webkit_print_to_pdf(
         wide_from: wide_from.ceil() as c_int,
         view_width,
         view_height,
-        print_backgrounds: opts.print_backgrounds as c_int,
+        appearance: appearance.to_ffi(),
         scripts: scripts.to_ffi(),
         print_media_type: opts.print_media_type as c_int,
         screen_styles: screen_styles.as_ptr(),
@@ -505,6 +568,8 @@ pub struct WebkitRenderer {
     pub files: FileAccess,
     /// What goes along with its requests.
     pub requests: PageRequests,
+    /// How the page looks.
+    pub appearance: Appearance,
 }
 
 impl WebkitRenderer {
@@ -519,6 +584,7 @@ impl WebkitRenderer {
             js_delay: 200,
             files: FileAccess::default(),
             requests: PageRequests::default(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -554,6 +620,7 @@ impl Renderer for WebkitRenderer {
         // and WebKitGTK 2.54 do not, and there is no setting for it.
         let request_warnings = requests.warnings(false);
         let requests = CRequests::new(&requests, &url_str)?;
+        let appearance = CAppearance::new(&self.appearance, self.appearance.style_sheet())?;
         let mut script_errors = ptr::null_mut();
 
         let mut data: *mut u8 = ptr::null_mut();
@@ -568,6 +635,7 @@ impl Renderer for WebkitRenderer {
                 &scripts.to_ffi(),
                 pointer_or_null(&content_rules),
                 &requests.to_ffi(),
+                &appearance.to_ffi(),
                 &mut data,
                 &mut len,
                 &mut script_errors,

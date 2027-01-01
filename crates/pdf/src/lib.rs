@@ -37,13 +37,13 @@ use wkhtmltopdf_core::options::{
 };
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
-    chrome_print_to_pdf, webkit_print_to_pdf, ChromePdfOptions, ConvertError, Converter,
-    FileAccess, HeadlessRenderer, PageGeometry, PageRequests, PageWarnings, PrintScale,
-    WebkitPdfOptions,
+    chrome_print_to_pdf, webkit_print_to_pdf, Appearance, ChromePdfOptions, ConvertError,
+    Converter, FileAccess, HeadlessRenderer, PageGeometry, PageRequests, PageWarnings, PrintScale,
+    UserStyles, WebkitPdfOptions,
 };
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
-    PdfObject, PrintResolution, ProxyType, RenderBackend, TableOfContent, Unit, UnitReal,
+    PdfObject, PrintResolution, RenderBackend, TableOfContent, Unit, UnitReal,
 };
 
 use bands::{has_band, wants_section, HtmlBands, Printed};
@@ -75,6 +75,7 @@ pub struct PdfConverter {
     objects: Vec<PdfObject>,
     backend: wkhtmltopdf_settings::RenderBackend,
     page_warnings: PageWarnings,
+    user_styles: UserStyles,
 }
 
 impl PdfConverter {
@@ -85,6 +86,7 @@ impl PdfConverter {
             objects: Vec::new(),
             backend: wkhtmltopdf_settings::RenderBackend::default(),
             page_warnings: PageWarnings::default(),
+            user_styles: UserStyles::default(),
         }
     }
 
@@ -95,6 +97,7 @@ impl PdfConverter {
             objects: Vec::new(),
             backend,
             page_warnings: PageWarnings::default(),
+            user_styles: UserStyles::default(),
         }
     }
 
@@ -242,6 +245,9 @@ impl PdfConverter {
         let scale = PrintScale::from_settings(web, load)?;
         let files = FileAccess::from_settings(load);
         let requests = PageRequests::from_settings(load);
+        let appearance = Appearance::from_settings(web, load, &self.user_styles);
+        // Many pages can have the same one.
+        self.page_warnings.add_new(&appearance.warnings);
         match self.backend {
             RenderBackend::Chrome => chrome_print_to_pdf(
                 input,
@@ -250,6 +256,7 @@ impl PdfConverter {
                     scale,
                     files,
                     requests,
+                    appearance,
                     enable_javascript: web.enable_javascript,
                     run_scripts: load.run_script.clone(),
                     window_status: load.window_status.clone(),
@@ -267,6 +274,7 @@ impl PdfConverter {
                     scale,
                     files,
                     requests,
+                    appearance,
                     enable_javascript: web.enable_javascript,
                     run_scripts: load.run_script.clone(),
                     window_status: load.window_status.clone(),
@@ -274,13 +282,13 @@ impl PdfConverter {
                     print_media_type: load.print_media_type,
                     find_headings: find.headings,
                     find_names: find.names,
-                    ..Default::default()
                 },
             ),
             RenderBackend::Qt => {
                 let renderer = HeadlessRenderer {
                     find_headings: find.headings,
                     find_names: find.names,
+                    appearance,
                     ..HeadlessRenderer::from_settings(web, load)?
                 };
                 renderer.print_to_pdf(input, &geometry)
@@ -813,6 +821,7 @@ impl Converter for PdfConverter {
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
         self.page_warnings.clear();
+        self.user_styles.clear();
 
         // -----------------------------------------------------------------------
         // Browser-based backends: delegate PDF generation to an external engine.
@@ -1057,7 +1066,7 @@ fn validate_local_path(path: &str) -> Result<(), ConvertError> {
 /// SSL verification).
 fn fetch_html(source: &str, load: &LoadPage) -> Result<String, ConvertError> {
     if source.starts_with("http://") || source.starts_with("https://") {
-        let agent = build_http_agent(load)?;
+        let agent = wkhtmltopdf_core::http::agent(load).map_err(ConvertError::Render)?;
         let mut request = agent.get(source);
 
         // Custom HTTP headers.
@@ -1097,30 +1106,6 @@ fn fetch_html(source: &str, load: &LoadPage) -> Result<String, ConvertError> {
         validate_local_path(source)?;
         std::fs::read_to_string(source).map_err(ConvertError::Io)
     }
-}
-
-/// Build a [`ureq::Agent`] configured with proxy and TLS settings from `load`.
-fn build_http_agent(load: &LoadPage) -> Result<ureq::Agent, ConvertError> {
-    // ureq's `disable_verification` disables the full TLS handshake check
-    // (both certificate chain and hostname matching) as a single flag.  We
-    // therefore disable verification when *either* ssl_verify_peer or
-    // ssl_verify_host is turned off, since partial verification is not
-    // supported by the underlying TLS backend.
-    let disable_tls_verify = !load.ssl_verify_peer || !load.ssl_verify_host;
-    let tls_config = ureq::tls::TlsConfig::builder()
-        .disable_verification(disable_tls_verify)
-        .build();
-
-    let mut builder = ureq::Agent::config_builder().tls_config(tls_config);
-
-    if load.proxy.proxy_type != ProxyType::None {
-        let proxy_url = load.proxy.to_string();
-        let proxy = ureq::Proxy::new(&proxy_url)
-            .map_err(|e| ConvertError::Render(format!("invalid proxy URL '{proxy_url}': {e}")))?;
-        builder = builder.proxy(Some(proxy));
-    }
-
-    Ok(builder.build().new_agent())
 }
 
 /// The paper and its margins.

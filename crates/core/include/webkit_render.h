@@ -91,6 +91,25 @@ typedef struct {
 #define WK_REFUSED_PASSWORD "refused the username or the password"
 #define WK_WANTS_PASSWORD   "wants a username and a password"
 
+/* ── Appearance ──────────────────────────────────────────────────────────── */
+
+/* How the page looks, besides what it says itself: see appearance.rs. */
+typedef struct {
+    /* For PDF.  Pictures always have them. */
+    int    print_backgrounds;
+    int    load_images;
+    /* In CSS pixels.  0 leaves the engine's default. */
+    int    minimum_font_size;
+    /* The encoding of pages that do not say theirs, or NULL. */
+    const char *default_encoding;
+    /* A style sheet to add to the page, and a script that does that, or both NULL.
+     * The script is for every page whose scripts can run: the PDF is searched for
+     * marks that the page is given, and a style sheet of the user in the engine
+     * could hide them. */
+    const char *style_sheet;
+    const char *style_script;
+} WkAppearance;
+
 /* ── PDF rendering options ───────────────────────────────────────────────── */
 
 /* The margins are inside the paper. */
@@ -114,7 +133,7 @@ typedef struct {
     /* The view to load the page in, in CSS pixels. */
     int    view_width;
     int    view_height;
-    int    print_backgrounds;
+    WkAppearance appearance;
     WkScripts scripts;
     /* Use the page's print styles instead of its screen styles. */
     int    print_media_type;
@@ -173,6 +192,7 @@ int wk_render_pdf(const char *url,
  * @param scripts          The scripts that run in the page.
  * @param content_rules    The same as in WkPdfOptions.
  * @param requests         What goes along with the requests of the page.
+ * @param appearance       How the page looks.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
  * @param out_script_errors  The same as for wk_render_pdf.
@@ -185,6 +205,7 @@ int wk_render_png(const char *url,
                   const WkScripts *scripts,
                   const char *content_rules,
                   const WkRequests *requests,
+                  const WkAppearance *appearance,
                   unsigned char **out_data,
                   size_t *out_len,
                   char **out_script_errors);

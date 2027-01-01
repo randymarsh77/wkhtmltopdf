@@ -11,6 +11,7 @@ use std::process::Command;
 
 use serde_json::json;
 
+use crate::appearance::Appearance;
 use crate::devtools::ChromePage;
 use crate::file_access::FileAccess;
 use crate::renderer::{
@@ -114,6 +115,8 @@ pub struct ChromeRenderer {
     pub files: FileAccess,
     /// What goes along with its requests.
     pub requests: PageRequests,
+    /// How the page looks.
+    pub appearance: Appearance,
 }
 
 impl ChromeRenderer {
@@ -129,6 +132,7 @@ impl ChromeRenderer {
             smart_width: true,
             files: FileAccess::default(),
             requests: PageRequests::default(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -154,6 +158,7 @@ impl Renderer for ChromeRenderer {
             &find_chrome()?,
             self.no_sandbox,
             self.enable_javascript,
+            &self.appearance,
             &requests,
             || self.files.guard(input),
         )?;
@@ -204,8 +209,8 @@ pub struct ChromePdfOptions {
     pub files: FileAccess,
     /// What goes along with its requests.
     pub requests: PageRequests,
-    /// Whether to print background graphics.
-    pub print_background: bool,
+    /// How the page looks.
+    pub appearance: Appearance,
     /// Whether the page may run JavaScript.
     pub enable_javascript: bool,
     /// Scripts to run in the page once it has loaded.
@@ -233,7 +238,7 @@ impl Default for ChromePdfOptions {
             scale: PrintScale::default(),
             files: FileAccess::default(),
             requests: PageRequests::default(),
-            print_background: true,
+            appearance: Appearance::default(),
             enable_javascript: true,
             run_scripts: Vec::new(),
             window_status: None,
@@ -260,6 +265,7 @@ pub fn chrome_print_to_pdf(
         &find_chrome()?,
         opts.no_sandbox,
         opts.enable_javascript,
+        &opts.appearance,
         &requests,
         || opts.files.guard(input),
     )?;
@@ -283,6 +289,7 @@ pub fn chrome_print_to_pdf(
 
     let facts = page.evaluate(&page_facts_script(
         Marks::Links,
+        opts.appearance.print_backgrounds,
         opts.find_headings,
         &opts.find_names,
     ))?;
@@ -313,7 +320,7 @@ pub fn chrome_print_to_pdf(
         "marginBottom": inches(paper.margin_bottom_mm),
         "marginLeft": inches(paper.margin_left_mm),
         "marginRight": inches(paper.margin_right_mm),
-        "printBackground": opts.print_background,
+        "printBackground": opts.appearance.print_backgrounds,
         "generateTaggedPDF": opts.generate_tagged_pdf,
     }))?;
     Ok(PrintedPage::new(pdf, scale, facts, []).with_warnings(page.warnings()))

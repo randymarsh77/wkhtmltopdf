@@ -139,6 +139,7 @@ backend does not follow is reported on stderr.
 | Outline | Fully supported, with `--outline-depth`, `--exclude-from-outline` and `--dump-outline` |
 | Table of contents (`--toc`) | Fully supported; depth configurable via `--toc-depth` |
 | Cookies, custom HTTP headers, passwords, `--post` | Supported by the browser backends, for the host of the page only; the README lists what is missing |
+| `--encoding`, `--minimum-font-size`, `--no-background`, `--no-images`, `--user-style-sheet` | Supported by the browser backends; the README lists what is missing |
 | `--grayscale` | Fully supported |
 | `--copies` | Fully supported |
 | `--page-offset` | Fully supported |

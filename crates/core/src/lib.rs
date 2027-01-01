@@ -5,15 +5,19 @@
 //! [`renderer`] module, which contains the [`renderer::Renderer`] trait and
 //! the [`renderer::HeadlessRenderer`] implementation.
 
+pub mod appearance;
 pub mod chrome;
 mod devtools;
 pub mod file_access;
+pub mod http;
 pub mod io;
 pub mod options;
 pub mod renderer;
 pub mod requests;
 pub mod scale;
+pub mod user_style;
 pub mod webkit;
+pub use appearance::Appearance;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use file_access::FileAccess;
 pub use renderer::{
@@ -22,6 +26,7 @@ pub use renderer::{
 };
 pub use requests::PageRequests;
 pub use scale::PrintScale;
+pub use user_style::UserStyles;
 pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 
 #[cfg(feature = "qt-webkit")]

@@ -102,6 +102,30 @@ original does:
 Headers, footers and the table of contents only get the last step.  With
 `--disable-javascript`, no scripts run at all, and only the last step is left.
 
+### Appearance
+
+These work with the browser engines, also for HTML headers and footers and the table of
+contents:
+
+* `--encoding` is for pages that do not say their encoding.  Without it, `webkit` reads
+  them as Latin-1, as the original does.  `chrome` and `qt` guess first, and use what
+  you give when they find nothing: that is so for UTF-8 from a server.
+* `--minimum-font-size` is in CSS pixels.
+* `--no-background` leaves out the backgrounds of a PDF.
+* `--no-images` loads no pictures.  As in the original, nothing is in their place but
+  the room that the page gives them.
+* `--user-style-sheet` adds a style sheet to every page and its frames, from a file or a
+  URL.  What a page says itself wins over it, except over what is `!important`.
+
+What cannot be followed, such as an encoding that does not exist or a style sheet that
+cannot be read, is a warning.  The original says nothing.
+
+| What does not work | Where |
+|---|---|
+| `--no-images` for CSS backgrounds in a `data:` URL | `webkit`, `qt` |
+| `--no-images` in a picture, where Chrome is the small `chrome-headless-shell` | `chrome` |
+| `--user-style-sheet` with `--disable-javascript`, when it hides all backgrounds with `!important`: then links and headings are missing in the PDF | `webkit` on Linux |
+
 ### Headers and footers
 
 `--header-left`, `--footer-html` and the others work as in the original with the
@@ -174,7 +198,7 @@ engines print them as a picture.  With `webkit`, these are missing as well:
   blend mode,
 * those in a shadow tree, in the same cases,
 * those that have both a background and an `outline`, in the same cases as the
-  first.
+  first.  With `--no-background`, an `outline` is enough for that.
 
 A link from one input to another one leads to its page in the PDF, as in the
 original, and to the right place on it if the link has a name after a `#`.  A name
