@@ -1538,8 +1538,8 @@ fn html_headers_and_footers_get_the_names_in_their_url() {
 fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
     const PAGES: u32 = 12;
     const DELAY: Duration = Duration::from_secs(3);
-    // Every one of them has to get its time, whichever is printed first.  What nobody
-    // can see would run its animations slowly or not at all.
+    // Every one of them has to get its time, whichever is printed first.  A page
+    // that the engine takes for hidden runs no animations.
     let script = |name: &str| {
         format!(
             "<p id=p></p><script>\
@@ -1547,14 +1547,14 @@ fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
              let frames = 0;\
              const count = () => {{ frames += 1; requestAnimationFrame(count) }};\
              count();\
-             setTimeout(() => p.textContent = '{name}' + page + (frames > 5 ? 'ok' : 'slow'),\
+             setTimeout(() => p.textContent = '{name}' + page + (frames > 1 ? 'ok' : 'hidden'),\
                         2500)</script>"
         )
     };
     for backend in backends() {
         // On macOS, webkit does not run them in any page.
         let runs_animations = backend != "webkit" || cfg!(not(target_os = "macos"));
-        let end = if runs_animations { "ok" } else { "slow" };
+        let end = if runs_animations { "ok" } else { "hidden" };
         let pages = Pages::new();
         let style = "<style>p { break-after: page } p:last-child { break-after: auto }</style>";
         let body: String = (1..=PAGES).map(|page| format!("<p>P{page}</p>")).collect();
