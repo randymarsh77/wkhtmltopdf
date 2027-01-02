@@ -4453,6 +4453,81 @@ fn a_page_is_printed_when_all_of_its_frames_have_loaded() {
     }
 }
 
+/// Engines load what is `loading=lazy` when somebody scrolls near to it, and nobody does.
+#[test]
+fn what_is_lazy_is_in_the_document() {
+    const RED: [u8; 3] = [200, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 200];
+    let picture = |fill: &str| {
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>\
+             <rect width='100' height='100' fill='{fill}'/></svg>"
+        )
+    };
+    let style = "<style>body { margin: 0 } img, iframe { display: block }</style>";
+    // The pictures are in the page, in a shadow tree, and added by a script.
+    let html = format!(
+        "<!DOCTYPE html>{style}<div style='height: 5000px'>Start</div>\
+         <img loading=lazy width=100 height=100 src=/slow-red.svg>\
+         <iframe loading=lazy height=100 src=/slow-frame.html></iframe>\
+         <div id=host></div><script>\
+         host.attachShadow({{ mode: 'open' }}).innerHTML =\
+         '<img loading=lazy width=100 height=100 src=/slow-blue.svg>';\
+         const image = new Image(100, 100);\
+         image.loading = 'lazy';\
+         image.src = '/slow-green.svg';\
+         document.body.append(image);\
+         const isOld = [HTMLImageElement, HTMLIFrameElement].some(\
+         (kind) => !('loading' in kind.prototype));\
+         document.body.append(isOld ? 'Old' : document.images[0].loading)</script>\
+         <img loading=lazy width=100 height=100 src=/missing.png>"
+    );
+    let svg = |colour| ("image/svg+xml", picture(colour));
+    let (red, blue, green) = (svg("#c80000"), svg("#0000c8"), svg("#00aa00"));
+    let server = serve(vec![
+        ("/", "text/html", html),
+        ("/slow-red.svg", red.0, red.1),
+        ("/slow-blue.svg", blue.0, blue.1),
+        ("/slow-green.svg", green.0, green.1),
+        ("/slow-frame.html", "text/html", "Framed".into()),
+    ]);
+    let page = PathBuf::from(server);
+    for backend in backends() {
+        let pages = Pages::new();
+        // Without scripts the others are not there.
+        for (args, with_scripts) in [(&[][..], true), (&["--disable-javascript"], false)] {
+            println!("{backend} {args:?}");
+            let args = [&["--backend", &backend], args].concat();
+            let out = pages.output("out.pdf");
+            let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+            let missing = missing_parts(&output);
+            assert!(
+                missing.len() == 1 && missing[0].contains("/missing.png"),
+                "{missing:?}"
+            );
+            let doc = Document::load(&out).expect("a PDF");
+            let numbers: Vec<u32> = doc.get_pages().into_keys().collect();
+            let is_there = |is_wanted| {
+                let mut boxes = numbers.iter().map(|n| filled_box(&doc, *n, is_wanted));
+                boxes.any(|found| found.is_some())
+            };
+            assert!(is_there(|[r, g, b]| r > 0.5 && g.max(b) < 0.3));
+            let is_blue = is_there(|[r, g, b]| b > 0.5 && r.max(g) < 0.3);
+            let is_green = is_there(|[r, g, b]| g > 0.4 && r.max(b) < 0.4);
+            assert_eq!([is_blue, is_green], [with_scripts; 2]);
+            let texts: String = numbers.iter().map(|n| text(&doc, *n)).collect();
+            assert!(texts.contains("Framed"), "{texts}");
+            // A page can find out that the engine knows `loading`.
+            assert_eq!(texts.contains("lazy"), with_scripts, "{texts}");
+
+            let picture = png(&args, &[&page, &pages.output("out.png")]);
+            assert!(has_colour(&picture, RED));
+            let found = [BLUE, GREEN].map(|colour| has_colour(&picture, colour));
+            assert_eq!(found, [with_scripts; 2]);
+        }
+    }
+}
+
 /// Chrome now and then does not answer when it starts, or ends.
 #[test]
 #[cfg(unix)]

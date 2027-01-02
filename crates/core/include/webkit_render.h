@@ -67,6 +67,8 @@ typedef struct {
      * not load to the message handler `wkhtmltopdf`: see missing_parts.js.  NULL
      * elsewhere. */
     const char        *find_missing;
+    /* What a page needs when WebKit is not lazy: see loading_property.js. */
+    const char        *loading_property;
 } WkScripts;
 
 /* ── Proxy ───────────────────────────────────────────────────────────────── */

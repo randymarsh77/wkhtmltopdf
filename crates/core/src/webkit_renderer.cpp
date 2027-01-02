@@ -119,6 +119,8 @@ QApplication *create_application(bool sandbox) {
 #endif
     arg("--webEngineArgs");
     arg("--disable-gpu");
+    // Nobody scrolls to what is further down.
+    arg("--disable-lazy-loading");
     argc = static_cast<int>(argv.size());
     argv.push_back(nullptr);
 

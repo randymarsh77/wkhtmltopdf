@@ -13,6 +13,7 @@
 #import <WebKit/WebKit.h>
 #import <AppKit/AppKit.h>
 #import <Network/Network.h>
+#include <objc/message.h>
 #include <stdlib.h>
 #include <string.h>
 #include "webkit_render.h"
@@ -425,6 +426,34 @@ static int apply_appearance(WKWebViewConfiguration *config,
               inContentWorld:[WKContentWorld worldWithName:@"wkhtmltopdf"]]];
     }
     return rc;
+}
+
+/* Load pictures and frames with loading=lazy at once: nobody scrolls to them.
+ * There is no public name for this, and none at all before macOS 13.3. */
+static void load_lazy(WKWebViewConfiguration *config, const WkScripts *scripts) {
+    SEL list = NSSelectorFromString(@"_features");
+    SEL set  = NSSelectorFromString(@"_setEnabled:forFeature:");
+    if (![WKPreferences respondsToSelector:list] ||
+        ![config.preferences respondsToSelector:set]) {
+        return;
+    }
+    NSArray *names    = @[ @"LazyImageLoadingEnabled", @"LazyIframeLoadingEnabled" ];
+    NSArray *features = ((NSArray *(*)(id, SEL))objc_msgSend)(WKPreferences.class, list);
+    for (NSObject *feature in features) {
+        @try {
+            if (![names containsObject:[feature valueForKey:@"key"]]) continue;
+        } @catch (NSException *exception) {
+            /* Another version of macOS has other names. */
+            return;
+        }
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(config.preferences, set, NO,
+                                                    feature);
+    }
+    [config.userContentController addUserScript:[[WKUserScript alloc]
+          initWithSource:@(scripts->loading_property)
+           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+        forMainFrameOnly:NO
+          inContentWorld:WKContentWorld.pageWorld]];
 }
 
 /* Load everything through the proxy. */
@@ -854,6 +883,7 @@ int wk_open_pdf(const char *url, const WkPdfOptions *options,
             rc = add_content_rules(config, opts->content_rules);
         }
         if (rc != WK_OK) return rc;
+        load_lazy(config, &opts->scripts);
         if (@available(macOS 13.3, *)) {
             config.preferences.shouldPrintBackgrounds =
                 opts->appearance.print_backgrounds != 0;
@@ -1146,6 +1176,7 @@ int wk_render_png(const char *url,
             rc = add_content_rules(config, content_rules);
         }
         if (rc != WK_OK) return rc;
+        load_lazy(config, scripts);
         WKWebView *webView = [[WKWebView alloc] initWithFrame:frame
                                                 configuration:config];
 
