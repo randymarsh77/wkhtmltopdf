@@ -3607,12 +3607,11 @@ fn a_page_that_says_there_was_an_error_is_converted_and_is_an_error() {
         let url = format!("{server}/404");
         let args = ["--backend", &backend, "--quiet", &url];
         let output = run(env!("CARGO_BIN_EXE_wkhtmltoimage"), &args, &[&out]);
-        // The last line is there in any case, as in the original.
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).trim_end(),
-            NOT_FOUND
-        );
-        assert_eq!(output.status.code(), Some(1), "{backend}");
+        // The last line is there in any case, as in the original, and ours are not.
+        // GTK and Qt have some of their own.
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Failed to load"), "{backend}: {stderr}");
         let picture = image::open(&out).expect("a picture");
         assert!(picture.height() > 10, "{backend}");
     }
