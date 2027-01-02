@@ -157,6 +157,22 @@ impl<'a> AfterLoad<'a> {
     }
 }
 
+/// How many pages an engine has open at the same time.  Each waits for its scripts, and
+/// that is most of the time a small one takes.
+pub(crate) const OPEN_PAGES: usize = 8;
+
+/// What came of each of several pages, in their order: what was printed, or why the page
+/// did not load.  Where the caller wants to stop at an error, the first one is the last
+/// there is.
+pub type PrintedPages = Vec<Result<PrintedPage, LoadError>>;
+
+/// What came of a page that is the only one.
+pub(crate) fn the_only_page(mut pages: PrintedPages) -> Result<PrintedPage, RenderError> {
+    let page = pages.pop();
+    let page = page.unwrap_or_else(|| unreachable!("there is one for each page"));
+    page.map_err(RenderError::LoadFailed)
+}
+
 /// The output of a successful render operation.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
@@ -681,7 +697,18 @@ impl HeadlessRenderer {
         input: &HtmlInput,
         geometry: &PageGeometry,
     ) -> Result<PrintedPage, RenderError> {
-        check_url_scheme(input)?;
+        let inputs = std::slice::from_ref(input);
+        the_only_page(self.print_all_to_pdf(inputs, geometry, true)?)
+    }
+
+    /// The same for several, each to a document of its own: see [`PrintedPages`].
+    pub fn print_all_to_pdf(
+        &self,
+        inputs: &[HtmlInput],
+        geometry: &PageGeometry,
+        stop_at_error: bool,
+    ) -> Result<PrintedPages, RenderError> {
+        inputs.iter().try_for_each(check_url_scheme)?;
 
         #[cfg(feature = "qt-webkit")]
         {
@@ -706,20 +733,27 @@ impl HeadlessRenderer {
                 wide_from: wide_from.ceil() as i32,
                 view_width,
                 view_height,
+                open_pages: OPEN_PAGES,
+                stop_at_error,
             };
             let screen_styles = if self.print_media_type {
                 ""
             } else {
                 SCREEN_STYLES_SCRIPT
             };
-            let guard = self.files.guard(input);
-            let requests = self.requests.for_page(input)?;
-            let printed = crate::qt_webkit::render_pdf(
-                &self.request(
-                    input,
-                    &requests,
-                    self.appearance.style_sheet_to_print(self.print_media_type),
-                ),
+            let style_sheet = self.appearance.style_sheet_to_print(self.print_media_type);
+            let pages = inputs.iter().map(|input| {
+                let requests = self.requests.for_page(input)?;
+                Ok(crate::qt_webkit::QtPage {
+                    request: self.request(input, &requests, style_sheet.clone()),
+                    files: self.files.guard(input),
+                    requests,
+                })
+            });
+            let pages = pages.collect::<Result<Vec<_>, RenderError>>()?;
+            let pages = crate::qt_webkit::QtPages(pages);
+            let printed = crate::qt_webkit::render_pdfs(
+                &pages,
                 &options,
                 screen_styles,
                 &page_facts_script(
@@ -728,29 +762,34 @@ impl HeadlessRenderer {
                     self.find_headings,
                     &self.find_names,
                 ),
-                &guard,
-                &requests,
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
-            let load_error = printed.answer.check(&input.to_url_string())?;
-            let missing_parts = printed.answer.missing_parts(&guard);
-            let scale = if printed.is_wide {
-                wide_scale
-            } else {
-                scale.normal
-            };
-            let facts = PageFacts::read(&printed.facts, &self.scale, geometry);
-            let unread = printed.unread.iter().map(String::as_str);
-            Ok(PrintedPage::new(printed.pdf, scale, facts, unread)
-                .with_warnings(requests.warnings(true))
-                .with_warnings(guard.warnings())
-                .with_load_error(load_error)
-                .with_missing_parts(missing_parts))
+
+            let printed = printed.into_iter().zip(&pages.0).map(|(printed, page)| {
+                let load_error = match printed.answer.check(&page.request.url) {
+                    Err(RenderError::LoadFailed(error)) => return Ok(Err(error)),
+                    checked => checked?,
+                };
+                let missing_parts = printed.answer.missing_parts(&page.files);
+                let scale = if printed.is_wide {
+                    wide_scale
+                } else {
+                    scale.normal
+                };
+                let facts = PageFacts::read(&printed.facts, &self.scale, geometry);
+                let unread = printed.unread.iter().map(String::as_str);
+                Ok(Ok(PrintedPage::new(printed.pdf, scale, facts, unread)
+                    .with_warnings(page.requests.warnings(true))
+                    .with_warnings(page.files.warnings())
+                    .with_load_error(load_error)
+                    .with_missing_parts(missing_parts)))
+            });
+            printed.collect()
         }
 
         #[cfg(not(feature = "qt-webkit"))]
         {
-            let _ = geometry;
+            let _ = (geometry, stop_at_error);
             Err(RenderError::BackendUnavailable(NOT_AVAILABLE.into()))
         }
     }

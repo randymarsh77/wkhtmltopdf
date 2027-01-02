@@ -39,13 +39,13 @@ use wkhtmltopdf_core::options::{
 };
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
-    chrome_print_to_pdf, webkit_print_to_pdf, Appearance, ChromePdfOptions, ConvertError,
+    chrome_print_all_to_pdf, webkit_print_all_to_pdf, Appearance, ChromePdfOptions, ConvertError,
     Converter, FileAccess, HeadlessRenderer, LoadError, LoadErrors, PageGeometry, PageRequests,
-    PageWarnings, PrintScale, UserStyles, WebkitPdfOptions,
+    PageWarnings, PrintScale, PrintedPages, UserStyles, WebkitPdfOptions,
 };
 use wkhtmltopdf_settings::{
-    ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
-    PdfObject, PrintResolution, RenderBackend, TableOfContent, Unit, UnitReal,
+    ColorMode, HeaderFooter, LoadErrorHandling, LoadPage, Orientation, PageSize, PdfAConformance,
+    PdfGlobal, PdfObject, PrintResolution, RenderBackend, TableOfContent, Unit, UnitReal,
 };
 
 use bands::{has_band, wants_section, HtmlBands, Printed};
@@ -270,13 +270,27 @@ impl PdfConverter {
         geometry: PageGeometry,
         find: Find,
     ) -> Result<Option<PrintedPage>, ConvertError> {
-        let error = match self.print_with_engine(input, object, geometry, find) {
+        let printed = match self.print_with_engine(input, object, geometry, find) {
+            Ok(printed) => Ok(printed),
+            Err(RenderError::LoadFailed(error)) => Err(error),
+            Err(e) => return Err(ConvertError::Render(e.to_string())),
+        };
+        self.handle(printed, object, geometry)
+    }
+
+    /// The same for what came of a page.
+    fn handle(
+        &self,
+        printed: Result<PrintedPage, LoadError>,
+        object: &PdfObject,
+        geometry: PageGeometry,
+    ) -> Result<Option<PrintedPage>, ConvertError> {
+        let error = match printed {
             Ok(printed) => {
                 self.add_load_errors(&printed, object);
                 return Ok(Some(printed));
             }
-            Err(RenderError::LoadFailed(error)) => error,
-            Err(e) => return Err(ConvertError::Render(e.to_string())),
+            Err(error) => error,
         };
         let handling = object.load.load_error_handling;
         if !self
@@ -312,6 +326,27 @@ impl PdfConverter {
         }
     }
 
+    /// The same for several, which the engine loads at the same time as far as it can.
+    pub(crate) fn print_all_in_place(
+        &self,
+        inputs: &[HtmlInput],
+        object: &PdfObject,
+        geometry: PageGeometry,
+    ) -> Result<Vec<PrintedPage>, ConvertError> {
+        let stop_at_error = object.load.load_error_handling == LoadErrorHandling::Abort;
+        let find = Find::default();
+        let printed = self.print_all_with_engine(inputs, object, geometry, find, stop_at_error);
+        let printed = printed.map_err(|e| ConvertError::Render(e.to_string()))?;
+        let printed =
+            printed
+                .into_iter()
+                .map(|printed| match self.handle(printed, object, geometry)? {
+                    Some(printed) => Ok(printed),
+                    None => self.print_empty(object, geometry),
+                });
+        printed.collect()
+    }
+
     /// Print an empty page in the place of one that did not load.
     fn print_empty(
         &self,
@@ -335,6 +370,22 @@ impl PdfConverter {
         geometry: PageGeometry,
         find: Find,
     ) -> Result<PrintedPage, RenderError> {
+        let inputs = std::slice::from_ref(input);
+        let mut printed = self.print_all_with_engine(inputs, object, geometry, find, true)?;
+        let printed = printed.pop();
+        let printed = printed.unwrap_or_else(|| unreachable!("there is one for each input"));
+        printed.map_err(RenderError::LoadFailed)
+    }
+
+    /// Print pages with the same settings: see [`PrintedPages`].
+    fn print_all_with_engine(
+        &self,
+        inputs: &[HtmlInput],
+        object: &PdfObject,
+        geometry: PageGeometry,
+        find: Find,
+        stop_at_error: bool,
+    ) -> Result<PrintedPages, RenderError> {
         let (web, load) = (&object.web, &object.load);
         let scale = PrintScale::from_settings(web, load)?;
         let files = FileAccess::from_settings(load);
@@ -343,8 +394,8 @@ impl PdfConverter {
         // Many pages can have the same one.
         self.page_warnings.add_new(&appearance.warnings);
         match self.backend {
-            RenderBackend::Chrome => chrome_print_to_pdf(
-                input,
+            RenderBackend::Chrome => chrome_print_all_to_pdf(
+                inputs,
                 &ChromePdfOptions {
                     geometry,
                     scale,
@@ -360,9 +411,10 @@ impl PdfConverter {
                     find_names: find.names,
                     ..Default::default()
                 },
+                stop_at_error,
             ),
-            RenderBackend::Webkit => webkit_print_to_pdf(
-                input,
+            RenderBackend::Webkit => webkit_print_all_to_pdf(
+                inputs,
                 &WebkitPdfOptions {
                     geometry,
                     scale,
@@ -377,6 +429,7 @@ impl PdfConverter {
                     find_headings: find.headings,
                     find_names: find.names,
                 },
+                stop_at_error,
             ),
             RenderBackend::Qt => {
                 let renderer = HeadlessRenderer {
@@ -385,7 +438,7 @@ impl PdfConverter {
                     appearance,
                     ..HeadlessRenderer::from_settings(web, load)?
                 };
-                renderer.print_to_pdf(input, &geometry)
+                renderer.print_all_to_pdf(inputs, &geometry, stop_at_error)
             }
             RenderBackend::Printpdf => Err(RenderError::BackendUnavailable(
                 "printpdf is not a browser engine".into(),

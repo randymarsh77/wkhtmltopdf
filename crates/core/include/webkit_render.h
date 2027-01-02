@@ -6,7 +6,8 @@
  *
  * These functions are called from Rust through FFI defined in
  * crates/core/src/webkit.rs.  They are synchronous: each call blocks the
- * calling thread until the render completes or times out.
+ * calling thread until the render completes or times out.  Only what
+ * wk_open_pdf() starts goes on while others are called.
  */
 
 #ifndef WEBKIT_RENDER_H
@@ -194,12 +195,34 @@ typedef struct {
 
 /* ── Functions ───────────────────────────────────────────────────────────── */
 
+/* A page that loads, or has loaded, in order to be printed. */
+typedef struct WkPdfPage WkPdfPage;
+
 /**
- * Render an HTML page to PDF via WebKit.
+ * Start to load an HTML page.  Several can be open at the same time: each loads
+ * and runs its scripts while another one is waited for or printed.
  *
  * @param url        URL string: http://, https://, file://, or a bare
  *                   local path (which is converted to file:// internally).
- * @param opts       PDF rendering options (page size, margins, etc.).
+ * @param opts       PDF rendering options (page size, margins, etc.).  They are
+ *                   copied, but what they point to has to stay until the page
+ *                   is closed.
+ * @param beside     An open page with the same options, or NULL.  Where engines
+ *                   start processes for each page that take long to start, the
+ *                   two share them, and what servers store, such as cookies.
+ * @param out_page   On success, receives the page.  The caller must close it
+ *                   with wk_close_pdf().
+ * @return           WK_OK on success; a negative WK_ERR_* code on failure.
+ *                   Call wk_last_error() for a human-readable message.
+ */
+int wk_open_pdf(const char *url, const WkPdfOptions *opts,
+                const WkPdfPage *beside, WkPdfPage **out_page);
+
+/**
+ * Wait for a page, and for its scripts as WkScripts says, and render it to PDF.
+ * Once for each page.
+ *
+ * @param page       The page.
  * @param out_data   On success, receives a malloc'd buffer with the PDF
  *                   bytes.  The caller must free it with wk_free().
  * @param out_len    On success, receives the length of *out_data.
@@ -216,23 +239,24 @@ typedef struct {
  * @param out_answer Receives what the server answered, whatever is returned.  A
  *                   page that says that there was an error is printed like any
  *                   other, but one with nothing in it is a WK_ERR_LOAD.
- * @return           WK_OK on success; a negative WK_ERR_* code on failure.
- *                   Call wk_last_error() for a human-readable message.
+ * @return           The same as for wk_open_pdf().
  */
-int wk_render_pdf(const char *url,
-                  const WkPdfOptions *opts,
-                  unsigned char **out_data,
-                  size_t *out_len,
-                  int *out_is_wide,
-                  char **out_facts,
-                  char **out_unread,
-                  char **out_script_errors,
-                  WkAnswer *out_answer);
+int wk_print_pdf(WkPdfPage *page,
+                 unsigned char **out_data,
+                 size_t *out_len,
+                 int *out_is_wide,
+                 char **out_facts,
+                 char **out_unread,
+                 char **out_script_errors,
+                 WkAnswer *out_answer);
+
+/** Close a page, whether or not it was printed. */
+void wk_close_pdf(WkPdfPage *page);
 
 /**
  * Take a PNG picture of an HTML page via WebKit.
  *
- * @param url              URL string (same formats as wk_render_pdf).
+ * @param url              URL string (same formats as wk_open_pdf).
  * @param viewport_width   Width of the picture in CSS pixels, above 0.
  * @param viewport_height  Height of the picture in CSS pixels; 0 takes the
  *                         whole page.
@@ -243,8 +267,8 @@ int wk_render_pdf(const char *url,
  * @param appearance       How the page looks.
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
- * @param out_script_errors  The same as for wk_render_pdf.
- * @param out_answer       The same as for wk_render_pdf.
+ * @param out_script_errors  The same as for wk_print_pdf.
+ * @param out_answer       The same as for wk_print_pdf.
  * @return                 WK_OK on success; negative WK_ERR_* on failure.
  */
 int wk_render_png(const char *url,
@@ -267,7 +291,7 @@ int wk_render_png(const char *url,
  */
 const char *wk_last_error(void);
 
-/** Free memory allocated by wk_render_pdf / wk_render_png. */
+/** Free memory allocated by wk_print_pdf / wk_render_png. */
 void wk_free(void *ptr);
 
 #ifdef __cplusplus
