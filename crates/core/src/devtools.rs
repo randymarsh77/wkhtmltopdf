@@ -154,6 +154,9 @@ impl Chrome {
             // Do not ask for the user's keychain.
             "--password-store=basic".into(),
             "--use-mock-keychain".into(),
+            // Pages whose window is behind another one are hidden otherwise, and get
+            // neither animations nor timers in time.
+            "--disable-backgrounding-occluded-windows".into(),
             "--remote-debugging-pipe".into(),
             format!("--user-data-dir={}", directory.path().display()),
         ];
