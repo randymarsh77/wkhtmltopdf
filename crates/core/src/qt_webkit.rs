@@ -7,7 +7,9 @@
 //! Qt 6 with the `WebEngineWidgets` module must be installed on the build host.
 
 use crate::file_access::FileGuard;
+use crate::load_error::LoadError;
 use crate::proxy::{ProxyServer, LOGIN_URL};
+use crate::renderer::RenderError;
 use crate::requests::{Host, Requests};
 
 #[cxx::bridge(namespace = "wkhtmltopdf")]
@@ -130,7 +132,26 @@ mod ffi {
         view_height: i32,
     }
 
+    /// What came of the request for the page.
+    #[derive(Default)]
+    struct QtAnswer {
+        /// There is nothing of the page, and so no document.
+        is_missing: bool,
+        /// Of HTTP if that is an error, such as 404, and otherwise 0.
+        status: i32,
+        /// Where the page is that is there.
+        url: String,
+        /// Why the page is missing, if there is more to say than the status.
+        message: String,
+    }
+
+    struct QtPicture {
+        png: Vec<u8>,
+        answer: QtAnswer,
+    }
+
     struct QtPrintedPage {
+        answer: QtAnswer,
         pdf: Vec<u8>,
         /// Whether it is on `wide_paper`.
         is_wide: bool,
@@ -148,7 +169,7 @@ mod ffi {
             geometry: &QtImageGeometry,
             files: &FileGuard,
             requests: &Requests,
-        ) -> Result<Vec<u8>>;
+        ) -> Result<QtPicture>;
 
         /// `screen_styles` is the script that makes the page print with its
         /// screen styles, or empty to print it with its print styles.
@@ -168,6 +189,22 @@ pub use ffi::{
     render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions, QtProxy,
     QtRequests,
 };
+
+impl ffi::QtAnswer {
+    /// What is wrong with the page that was asked for with this URL: an error if it is
+    /// not there, and otherwise that it is the page of an error.
+    pub(crate) fn check(&self, url: &str) -> Result<Option<LoadError>, RenderError> {
+        let status = self.status.into();
+        if !self.is_missing {
+            return Ok(LoadError::of_answer(&self.url, status));
+        }
+        Err(RenderError::LoadFailed(LoadError {
+            url: url.into(),
+            status: LoadError::of_answer(url, status).and_then(|error| error.status),
+            message: self.message.clone(),
+        }))
+    }
+}
 
 impl QtRequests {
     pub(crate) fn new(requests: &Requests, url: &str) -> Self {

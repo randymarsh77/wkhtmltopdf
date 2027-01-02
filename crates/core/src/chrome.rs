@@ -191,6 +191,7 @@ impl Renderer for ChromeRenderer {
             bytes: page.take_picture(width, height)?,
             mime_type: "image/png".into(),
             warnings: page.warnings(),
+            load_error: page.load_error(),
         })
     }
 }
@@ -323,7 +324,9 @@ pub fn chrome_print_to_pdf(
         "printBackground": opts.appearance.print_backgrounds,
         "generateTaggedPDF": opts.generate_tagged_pdf,
     }))?;
-    Ok(PrintedPage::new(pdf, scale, facts, []).with_warnings(page.warnings()))
+    Ok(PrintedPage::new(pdf, scale, facts, [])
+        .with_warnings(page.warnings())
+        .with_load_error(page.load_error()))
 }
 
 // ---------------------------------------------------------------------------

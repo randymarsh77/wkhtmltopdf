@@ -32,14 +32,15 @@ use printpdf::{
 };
 use thiserror::Error;
 use wkhtmltopdf_core::io::{temporary_page, PageSource};
+use wkhtmltopdf_core::load_error::{for_empty_page, EMPTY_PAGE};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
 };
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
     chrome_print_to_pdf, webkit_print_to_pdf, Appearance, ChromePdfOptions, ConvertError,
-    Converter, FileAccess, HeadlessRenderer, PageGeometry, PageRequests, PageWarnings, PrintScale,
-    UserStyles, WebkitPdfOptions,
+    Converter, FileAccess, HeadlessRenderer, LoadError, LoadErrors, PageGeometry, PageRequests,
+    PageWarnings, PrintScale, UserStyles, WebkitPdfOptions,
 };
 use wkhtmltopdf_settings::{
     ColorMode, HeaderFooter, LoadPage, Orientation, PageSize, PdfAConformance, PdfGlobal,
@@ -75,6 +76,7 @@ pub struct PdfConverter {
     objects: Vec<PdfObject>,
     backend: wkhtmltopdf_settings::RenderBackend,
     page_warnings: PageWarnings,
+    load_errors: LoadErrors,
     user_styles: UserStyles,
 }
 
@@ -86,6 +88,7 @@ impl PdfConverter {
             objects: Vec::new(),
             backend: wkhtmltopdf_settings::RenderBackend::default(),
             page_warnings: PageWarnings::default(),
+            load_errors: LoadErrors::default(),
             user_styles: UserStyles::default(),
         }
     }
@@ -97,6 +100,7 @@ impl PdfConverter {
             objects: Vec::new(),
             backend,
             page_warnings: PageWarnings::default(),
+            load_errors: LoadErrors::default(),
             user_styles: UserStyles::default(),
         }
     }
@@ -120,7 +124,7 @@ impl PdfConverter {
     /// Print every page with a browser engine, and make one document of them.
     fn convert_with_browser(&self) -> Result<Vec<u8>, ConvertError> {
         let has_page = |o: &&PdfObject| o.is_table_of_content || o.page.is_some();
-        let objects: Vec<&PdfObject> = self.objects.iter().filter(has_page).collect();
+        let mut objects: Vec<&PdfObject> = self.objects.iter().filter(has_page).collect();
         let bands = objects.iter().map(|object| HtmlBands::open(object));
         let mut bands = bands.collect::<Result<Vec<_>, _>>()?;
         let geometry = self.make_room(page_geometry(&self.global), &objects, &mut bands)?;
@@ -138,18 +142,20 @@ impl PdfConverter {
             let source = (!object.is_table_of_content).then(|| PageSource::open(page));
             source.transpose()
         };
-        let sources = objects.iter().map(open).collect::<Result<Vec<_>, _>>()?;
+        let mut sources = objects.iter().map(open).collect::<Result<Vec<_>, _>>()?;
 
         // What links name, as far as it is known before an input is printed.
         let mut names = names_in_files(&sources);
         let mut parts = Vec::new();
         let mut asked = Vec::new();
+        let mut is_skipped = Vec::new();
         let find = |object: &PdfObject, names: &BTreeSet<String>| Find {
             headings: needs_headings && object.include_in_outline,
             names: names.clone(),
         };
         for (object, source) in objects.iter().zip(&sources) {
             asked.push(names.clone());
+            is_skipped.push(false);
             let Some(source) = source else {
                 // A table of contents needs all others.
                 parts.push(None);
@@ -157,7 +163,11 @@ impl PdfConverter {
             };
             let find = find(object, &names);
             let needs_headings = find.headings;
-            let printed = self.print(source.input(), object, geometry, find)?;
+            let Some(printed) = self.print(source.input(), object, geometry, find)? else {
+                is_skipped[parts.len()] = true;
+                parts.push(None);
+                continue;
+            };
             self.page_warnings.add(&printed.warnings);
             if needs_headings && printed.facts.is_none() {
                 self.page_warnings.add_new(&[
@@ -173,6 +183,22 @@ impl PdfConverter {
             names.extend(part.linked_names.iter().map(|(_, name)| name.clone()));
             parts.push(Some(part));
         }
+
+        let blank = PdfObject::default();
+        if is_skipped.iter().all(|is_skipped| *is_skipped) && !objects.is_empty() {
+            // As in the original, a document has a page.
+            let printed = self.print_empty(&blank, geometry)?;
+            parts[0] = Some(Part::read(printed, &geometry).map_err(failed)?);
+            sources[0] = None;
+            objects[0] = &blank;
+            bands[0] = HtmlBands::open(&blank)?;
+            is_skipped[0] = false;
+        }
+        leave_out(&mut objects, &is_skipped);
+        leave_out(&mut sources, &is_skipped);
+        leave_out(&mut bands, &is_skipped);
+        leave_out(&mut parts, &is_skipped);
+        leave_out(&mut asked, &is_skipped);
 
         // An input that later ones link to, by names that are only known now, has to
         // be printed again.
@@ -193,7 +219,20 @@ impl PdfConverter {
                 continue;
             }
             asked.extend(missing);
-            let printed = self.print(source.input(), object, geometry, find(object, asked))?;
+            let printed =
+                match self.print_with_engine(source.input(), object, geometry, find(object, asked))
+                {
+                    Ok(printed) => printed,
+                    // What there is of it stays, without the links.
+                    Err(RenderError::LoadFailed(error)) => {
+                        self.load_errors.add(&error);
+                        continue;
+                    }
+                    Err(e) => return Err(ConvertError::Render(e.to_string())),
+                };
+            if let Some(error) = &printed.load_error {
+                self.load_errors.add(error);
+            }
             self.page_warnings.add_new(&printed.warnings);
             parts[index] = Some(Part::read(printed, &geometry).map_err(failed)?);
         }
@@ -223,14 +262,62 @@ impl PdfConverter {
         cfg!(target_os = "macos") && self.backend == RenderBackend::Webkit
     }
 
+    /// Print a page, or what `--load-error-handling` wants in its place if it does not
+    /// load.  `None` is to leave it out.
     fn print(
         &self,
         input: &HtmlInput,
         object: &PdfObject,
         geometry: PageGeometry,
         find: Find,
+    ) -> Result<Option<PrintedPage>, ConvertError> {
+        let error = match self.print_with_engine(input, object, geometry, find) {
+            Ok(printed) => {
+                if let Some(error) = &printed.load_error {
+                    self.load_errors.add(error);
+                }
+                return Ok(Some(printed));
+            }
+            Err(RenderError::LoadFailed(error)) => error,
+            Err(e) => return Err(ConvertError::Render(e.to_string())),
+        };
+        let handling = object.load.load_error_handling;
+        if !self
+            .load_errors
+            .handle(&error, handling, &self.page_warnings)?
+        {
+            return Ok(None);
+        }
+        self.print_empty(object, geometry).map(Some)
+    }
+
+    /// The same for what has a place in the document whatever comes of it.
+    fn print_in_place(
+        &self,
+        input: &HtmlInput,
+        object: &PdfObject,
+        geometry: PageGeometry,
+        find: Find,
     ) -> Result<PrintedPage, ConvertError> {
-        self.print_with_engine(input, object, geometry, find)
+        match self.print(input, object, geometry, find)? {
+            Some(printed) => Ok(printed),
+            None => self.print_empty(object, geometry),
+        }
+    }
+
+    /// Print an empty page in the place of one that did not load.
+    fn print_empty(
+        &self,
+        object: &PdfObject,
+        geometry: PageGeometry,
+    ) -> Result<PrintedPage, ConvertError> {
+        let file = temporary_page(&mut EMPTY_PAGE.as_bytes())?;
+        let input = HtmlInput::File(file.to_path_buf());
+        let object = PdfObject {
+            load: for_empty_page(&object.load),
+            ..object.clone()
+        };
+        self.print_with_engine(&input, &object, geometry, Find::default())
             .map_err(|e| ConvertError::Render(e.to_string()))
     }
 
@@ -411,7 +498,7 @@ impl PdfConverter {
                 // No server has anything to do with it.
                 beside.load.cookies.clear();
                 beside.load.username = None;
-                let printed = self.print(&input, &beside, *geometry, find)?;
+                let printed = self.print_in_place(&input, &beside, *geometry, find)?;
                 self.page_warnings.add_new(&printed.warnings);
                 *part = Some(Part::read(printed, geometry).map_err(failed)?);
             }
@@ -458,6 +545,12 @@ pub(crate) fn beside_page(object: &PdfObject) -> PdfObject {
     object.load.run_script.clear();
     object.load.window_status = None;
     object
+}
+
+/// Keep only those that are not skipped.
+fn leave_out<T>(list: &mut Vec<T>, is_skipped: &[bool]) {
+    let mut is_skipped = is_skipped.iter();
+    list.retain(|_| !is_skipped.next().is_some_and(|is_skipped| *is_skipped));
 }
 
 /// What came of an object, on the paper asked for.
@@ -811,6 +904,10 @@ impl Converter for PdfConverter {
         self.page_warnings.to_vec()
     }
 
+    fn load_errors(&self) -> Vec<LoadError> {
+        self.load_errors.to_vec()
+    }
+
     /// Render all added page objects to a PDF and return the raw PDF bytes.
     ///
     /// Each [`PdfObject`] whose `page` field is `Some` is fetched (from a
@@ -821,6 +918,7 @@ impl Converter for PdfConverter {
     /// settings from [`PdfGlobal`].
     fn convert(&self) -> Result<Vec<u8>, ConvertError> {
         self.page_warnings.clear();
+        self.load_errors.clear();
         self.user_styles.clear();
 
         // -----------------------------------------------------------------------

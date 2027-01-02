@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use crate::appearance::Appearance;
 use crate::file_access::FileAccess;
 #[cfg(has_webkit)]
+use crate::load_error::LoadError;
+#[cfg(has_webkit)]
 use crate::proxy::ProxyServer;
 #[cfg(has_webkit)]
 use crate::renderer::{page_facts_script, AfterLoad, Marks, PageFacts, SCREEN_STYLES_SCRIPT};
@@ -107,6 +109,12 @@ mod ffi {
         pub refused_password: *const c_char,
     }
 
+    #[repr(C)]
+    pub(super) struct WkAnswer {
+        pub status: c_int,
+        pub url: *mut c_char,
+    }
+
     extern "C" {
         pub fn wk_render_pdf(
             url: *const c_char,
@@ -117,6 +125,7 @@ mod ffi {
             out_facts: *mut *mut c_char,
             out_unread: *mut *mut c_char,
             out_script_errors: *mut *mut c_char,
+            out_answer: *mut WkAnswer,
         ) -> c_int;
 
         pub fn wk_render_png(
@@ -131,6 +140,7 @@ mod ffi {
             out_data: *mut *mut c_uchar,
             out_len: *mut usize,
             out_script_errors: *mut *mut c_char,
+            out_answer: *mut WkAnswer,
         ) -> c_int;
 
         pub fn wk_last_error() -> *const c_char;
@@ -410,6 +420,32 @@ fn script_warnings(errors: *mut std::os::raw::c_char) -> Vec<String> {
     errors.lines().map(AfterLoad::warning).collect()
 }
 
+/// What is wrong with a page, from what the C side returned and the server answered:
+/// an error for one that is not there, and otherwise that it is the page of an error.
+#[cfg(has_webkit)]
+fn check(rc: i32, url: &str, answer: ffi::WkAnswer) -> Result<Option<LoadError>, RenderError> {
+    let answered = take_string(answer.url).unwrap_or_else(|| url.into());
+    let error = LoadError::of_answer(&answered, answer.status.into());
+    Err(match rc {
+        0 => return Ok(error),
+        -1 => RenderError::BackendUnavailable(last_error()),
+        -2 => RenderError::LoadFailed(LoadError {
+            url: url.into(),
+            status: error.and_then(|error| error.status),
+            message: last_error(),
+        }),
+        -3 => RenderError::RenderFailed(last_error()),
+        _ => RenderError::Io(std::io::Error::other(last_error())),
+    })
+}
+
+/// To be filled in by the C side.
+#[cfg(has_webkit)]
+const NO_ANSWER: ffi::WkAnswer = ffi::WkAnswer {
+    status: 0,
+    url: std::ptr::null_mut(),
+};
+
 #[cfg(has_webkit)]
 fn pointer_or_null(text: &Option<std::ffi::CString>) -> *const std::os::raw::c_char {
     text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr())
@@ -558,6 +594,7 @@ pub fn webkit_print_to_pdf(
     let mut facts = ptr::null_mut();
     let mut unread = ptr::null_mut();
     let mut script_errors = ptr::null_mut();
+    let mut answer = NO_ANSWER;
 
     let rc = unsafe {
         ffi::wk_render_pdf(
@@ -569,19 +606,13 @@ pub fn webkit_print_to_pdf(
             &mut facts,
             &mut unread,
             &mut script_errors,
+            &mut answer,
         )
     };
     let mut warnings = script_warnings(script_errors);
     warnings.extend(request_warnings);
 
-    if rc != 0 {
-        return Err(match rc {
-            -1 => RenderError::BackendUnavailable(last_error()),
-            -2 => RenderError::RenderFailed(format!("page load failed: {}", last_error())),
-            -3 => RenderError::RenderFailed(last_error()),
-            _ => RenderError::Io(std::io::Error::other(last_error())),
-        });
-    }
+    let load_error = check(rc, &url_str, answer)?;
 
     if data.is_null() || len == 0 {
         return Err(RenderError::RenderFailed(
@@ -600,7 +631,9 @@ pub fn webkit_print_to_pdf(
     let facts = take_string(facts);
     let facts = facts.and_then(|facts| PageFacts::read(&facts, &opts.scale, &opts.geometry));
     let unread = take_string(unread).unwrap_or_default();
-    Ok(PrintedPage::new(bytes, scale, facts, unread.lines()).with_warnings(warnings))
+    Ok(PrintedPage::new(bytes, scale, facts, unread.lines())
+        .with_warnings(warnings)
+        .with_load_error(load_error))
 }
 
 /// Stub when native WebKit was not found at build time.
@@ -690,6 +723,7 @@ impl Renderer for WebkitRenderer {
         let requests = CRequests::new(&requests, &url_str)?;
         let appearance = CAppearance::new(&self.appearance, self.appearance.style_sheet())?;
         let mut script_errors = ptr::null_mut();
+        let mut answer = NO_ANSWER;
 
         let mut data: *mut u8 = ptr::null_mut();
         let mut len: usize = 0;
@@ -707,19 +741,13 @@ impl Renderer for WebkitRenderer {
                 &mut data,
                 &mut len,
                 &mut script_errors,
+                &mut answer,
             )
         };
         let mut warnings = script_warnings(script_errors);
         warnings.extend(request_warnings);
 
-        if rc != 0 {
-            return Err(match rc {
-                -1 => RenderError::BackendUnavailable(last_error()),
-                -2 => RenderError::RenderFailed(format!("page load failed: {}", last_error())),
-                -3 => RenderError::RenderFailed(last_error()),
-                _ => RenderError::Io(std::io::Error::other(last_error())),
-            });
-        }
+        let load_error = check(rc, &url_str, answer)?;
 
         if data.is_null() || len == 0 {
             return Err(RenderError::RenderFailed(
@@ -734,6 +762,7 @@ impl Renderer for WebkitRenderer {
             bytes,
             mime_type: "image/png".into(),
             warnings,
+            load_error,
         })
     }
 

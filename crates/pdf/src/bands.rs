@@ -163,7 +163,8 @@ impl HtmlBand {
             margin_bottom_mm: 0.0,
             ..*geometry
         };
-        let printed = converter.print(input, &beside_page(object), geometry, Find::default())?;
+        let printed =
+            converter.print_in_place(input, &beside_page(object), geometry, Find::default())?;
         if self.is_constant {
             self.printed = Some(printed.clone());
         }
@@ -442,7 +443,7 @@ impl PdfConverter {
             margin_left_mm: 0.0,
         };
         let file = temporary_page(&mut html.as_bytes())?;
-        let printed = self.print(
+        let printed = self.print_in_place(
             &HtmlInput::File(file.to_path_buf()),
             &object,
             paper,

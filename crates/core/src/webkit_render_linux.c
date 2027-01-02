@@ -78,6 +78,8 @@ typedef struct {
     /* NULL once the page has loaded. */
     LoadCtx          *load;
     gboolean          failed;
+    /* 401, or 407 if it is the proxy. */
+    int               status;
     char              msg[1024];
 } LoginCtx;
 
@@ -144,8 +146,9 @@ static gboolean is_trusted(const WkRequests *requests, const char *name) {
 
 /* There is nothing to show. */
 static void fail_login(LoginCtx *ctx, WebKitAuthenticationRequest *request,
-                       const char *message) {
+                       int status, const char *message) {
     ctx->failed = TRUE;
+    ctx->status = status;
     snprintf(ctx->msg, sizeof(ctx->msg), "%s", message);
     if (ctx->load) {
         snprintf(ctx->load->msg, sizeof(ctx->load->msg), "%s", ctx->msg);
@@ -162,7 +165,7 @@ static void fail_server_login(LoginCtx *ctx,
                               const char *what) {
     char *message = g_strdup_printf(
         "%s %s", webkit_authentication_request_get_host(request), what);
-    fail_login(ctx, request, message);
+    fail_login(ctx, request, 401, message);
     g_free(message);
 }
 
@@ -187,8 +190,9 @@ static gboolean on_authenticate(WebKitWebView *wv,
             webkit_authentication_request_authenticate(request, NULL);
         } else if (!proxy->username || is_retry) {
             /* Nothing would load. */
-            fail_login(ctx, request, is_retry ? proxy->refused_password
-                                              : proxy->wants_password);
+            fail_login(ctx, request, 407,
+                       is_retry ? proxy->refused_password
+                                : proxy->wants_password);
         } else {
             log_in(request, proxy->username, proxy->password);
         }
@@ -219,7 +223,7 @@ static gboolean on_later_authenticate(WebKitWebView *wv,
 
 static gboolean load_timeout(gpointer data) {
     LoadCtx *ctx = data;
-    snprintf(ctx->msg, sizeof(ctx->msg), "page load timed out (60 s)");
+    snprintf(ctx->msg, sizeof(ctx->msg), "it took longer than 60 seconds");
     ctx->failed = TRUE;
     ctx->done   = TRUE;
     g_main_loop_quit(ctx->loop);
@@ -593,13 +597,75 @@ static void post_form(WebKitWebView *wv, LoadCtx *ctx, const char *url,
 #endif
 }
 
+/* ── What came of the page ───────────────────────────────────────────────── */
+
+typedef struct {
+    GMainLoop *loop;
+    guchar    *data;
+    gsize      length;
+} DataCtx;
+
+static void on_resource_data(GObject *src, GAsyncResult *res, gpointer data) {
+    DataCtx *ctx = data;
+    ctx->data = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(src),
+                                                    res, &ctx->length, NULL);
+    g_main_loop_quit(ctx->loop);
+}
+
+/* Whether a response is a page in HTML that is as long as it says it is: not a
+ * compressed one, which has the length before that. */
+static gboolean has_length(WebKitURIResponse *response) {
+    SoupMessageHeaders *headers = webkit_uri_response_get_http_headers(response);
+    return headers && webkit_uri_response_get_content_length(response) > 0 &&
+           !soup_message_headers_get_one(headers, "Content-Encoding") &&
+           !g_strcmp0(webkit_uri_response_get_mime_type(response), "text/html");
+}
+
+/* Whether all of the page is there.  WebKit says nothing when the server hangs up
+ * before its end, or sends nothing but an error. */
+static gboolean is_complete(WebKitWebView *wv, GMainLoop *loop) {
+    WebKitWebResource *page = webkit_web_view_get_main_resource(wv);
+    WebKitURIResponse *response =
+        page ? webkit_web_resource_get_response(page) : NULL;
+    if (!response) return TRUE;
+    gboolean is_error = webkit_uri_response_get_status_code(response) >= 400;
+    if (!is_error && !has_length(response)) return TRUE;
+    DataCtx ctx = { .loop = loop, .data = NULL, .length = 0 };
+    webkit_web_resource_get_data(page, NULL, on_resource_data, &ctx);
+    g_main_loop_run(loop);
+    /* It gives a NUL for nothing. */
+    gboolean is_empty =
+        ctx.length == 0 || (ctx.length == 1 && ctx.data[0] == '\0');
+    gboolean is_cut =
+        ctx.data && has_length(response) &&
+        ctx.length < webkit_uri_response_get_content_length(response);
+    g_free(ctx.data);
+    if (is_cut) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf),
+                 "the connection ended before the page did");
+    }
+    return !is_cut && !(is_error && is_empty);
+}
+
+/* Say what the server answered.  The page can have gone elsewhere since it was
+ * loaded. */
+static void give_answer(WebKitWebView *wv, WkAnswer *out_answer) {
+    WebKitWebResource *page = webkit_web_view_get_main_resource(wv);
+    WebKitURIResponse *response =
+        page ? webkit_web_resource_get_response(page) : NULL;
+    if (!response) return;
+    free(out_answer->url);
+    out_answer->status = (int)webkit_uri_response_get_status_code(response);
+    out_answer->url    = strdup(webkit_uri_response_get_uri(response));
+}
+
 /* The view gets its size from an off-screen window.
  * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
  * requests and appearance are those of WkPdfOptions.
  * resources gets the WebKitWebResources of the page by URL, or is NULL.
- * out_script_errors is the one of wk_render_pdf. */
+ * out_script_errors and out_answer are those of wk_render_pdf. */
 static int load_page(const char *url, int width, int height,
                      const WkScripts *scripts, gboolean is_transparent,
                      const char *css,
@@ -608,6 +674,7 @@ static int load_page(const char *url, int width, int height,
                      const WkAppearance *appearance,
                      GHashTable *resources,
                      char **out_script_errors,
+                     WkAnswer *out_answer,
                      WebKitWebView **out_wv,
                      GMainLoop **out_loop) {
     int rc = ensure_gtk();
@@ -703,10 +770,16 @@ static int load_page(const char *url, int width, int height,
     login.load = NULL;
     /* The context ends with this function, and the page can go elsewhere. */
     g_signal_handlers_disconnect_by_data(wv, &ctx);
+    give_answer(wv, out_answer);
     g_signal_connect(wv, "load-failed", G_CALLBACK(on_later_load_failed), NULL);
 
     if (ctx.failed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", ctx.msg);
+        if (login.failed) out_answer->status = login.status;
+        close_page(wv, loop);
+        return WK_ERR_LOAD;
+    }
+    if (!is_complete(wv, loop)) {
         close_page(wv, loop);
         return WK_ERR_LOAD;
     }
@@ -721,8 +794,10 @@ static int load_page(const char *url, int width, int height,
     g_signal_handler_disconnect(wv, login_handler);
     g_signal_connect(wv, "authenticate", G_CALLBACK(on_later_authenticate),
                      NULL);
+    give_answer(wv, out_answer);
     if (rc == WK_OK && login.failed) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", login.msg);
+        out_answer->status = login.status;
         rc = WK_ERR_LOAD;
     }
     if (rc == WK_OK && errors->len > 0) {
@@ -748,19 +823,6 @@ static int load_page(const char *url, int width, int height,
 /* ── Screen styles ───────────────────────────────────────────────────────── */
 
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
-typedef struct {
-    GMainLoop *loop;
-    guchar    *data;
-    gsize      length;
-} DataCtx;
-
-static void on_resource_data(GObject *src, GAsyncResult *res, gpointer data) {
-    DataCtx *ctx = data;
-    ctx->data = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(src),
-                                                    res, &ctx->length, NULL);
-    g_main_loop_quit(ctx->loop);
-}
-
 /* The answer to a page that asks for a style sheet, to be freed: see
  * screen_styles.js. */
 static char *load_style_sheet(GMainLoop *loop, GHashTable *resources,
@@ -983,8 +1045,9 @@ static gboolean print_timeout(gpointer data) {
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
                   int *out_is_wide, char **out_facts, char **out_unread,
-                  char **out_script_errors) {
+                  char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
+    *out_answer = (WkAnswer){ 0, NULL };
     *out_is_wide = 0;
     *out_facts = NULL;
     *out_unread = NULL;
@@ -1002,7 +1065,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                         * printed on their own, and would cover the page. */
                        TRUE, opts->paper.css, opts->content_rules,
                        &opts->requests, &opts->appearance, resources,
-                       out_script_errors, &wv, &loop);
+                       out_script_errors, out_answer, &wv, &loop);
     char *unread = NULL;
     char *facts  = NULL;
     if (rc == WK_OK) {
@@ -1235,8 +1298,9 @@ int wk_render_png(const char *url,
                   const WkRequests *requests,
                   const WkAppearance *appearance,
                   unsigned char **out_data, size_t *out_len,
-                  char **out_script_errors) {
+                  char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
+    *out_answer = (WkAnswer){ 0, NULL };
     *out_script_errors = NULL;
 
     /* Low at first, as the original does it: a page is not lower than its
@@ -1248,7 +1312,7 @@ int wk_render_png(const char *url,
     GMainLoop     *loop = NULL;
     int rc = load_page(url, width, height, scripts, FALSE,
                        WK_HIDE_SCROLL_BARS, content_rules, requests, appearance,
-                       NULL, out_script_errors, &wv, &loop);
+                       NULL, out_script_errors, out_answer, &wv, &loop);
     if (rc != WK_OK) return rc;
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,

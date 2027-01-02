@@ -18,6 +18,7 @@ use wkhtmltopdf_settings::{LoadPage, Web};
 
 use crate::appearance::Appearance;
 use crate::file_access::FileAccess;
+use crate::load_error::LoadError;
 use crate::requests::PageRequests;
 #[cfg(feature = "qt-webkit")]
 use crate::requests::Requests;
@@ -165,6 +166,8 @@ pub struct RenderedPage {
     pub mime_type: String,
     /// What the engine could not do as it was asked to, for the user.
     pub warnings: Vec<String>,
+    /// The error that this is the page of, if the server sent one.
+    pub load_error: Option<LoadError>,
 }
 
 /// A page that has been printed.
@@ -179,6 +182,8 @@ pub struct PrintedPage {
     pub facts: Option<PageFacts>,
     /// What the engine could not do as it was asked to, for the user.
     pub warnings: Vec<String>,
+    /// The error that this is the page of, if the server sent one.
+    pub load_error: Option<LoadError>,
 }
 
 /// What a page says about itself when it is printed.
@@ -375,11 +380,17 @@ impl PrintedPage {
             scale,
             facts,
             warnings,
+            load_error: None,
         }
     }
 
     pub(crate) fn with_warnings(mut self, warnings: Vec<String>) -> Self {
         self.warnings.extend(warnings);
+        self
+    }
+
+    pub(crate) fn with_load_error(mut self, load_error: Option<LoadError>) -> Self {
+        self.load_error = load_error;
         self
     }
 }
@@ -423,6 +434,9 @@ pub enum RenderError {
     /// The page could not be rendered.
     #[error("render failed: {0}")]
     RenderFailed(String),
+    /// There is nothing of the page.
+    #[error("{0}")]
+    LoadFailed(LoadError),
     /// An I/O error occurred (e.g. reading a local file).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -702,6 +716,7 @@ impl HeadlessRenderer {
                 &requests,
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+            let load_error = printed.answer.check(&input.to_url_string())?;
             let scale = if printed.is_wide {
                 wide_scale
             } else {
@@ -711,7 +726,8 @@ impl HeadlessRenderer {
             let unread = printed.unread.iter().map(String::as_str);
             Ok(PrintedPage::new(printed.pdf, scale, facts, unread)
                 .with_warnings(requests.warnings(true))
-                .with_warnings(guard.warnings()))
+                .with_warnings(guard.warnings())
+                .with_load_error(load_error))
         }
 
         #[cfg(not(feature = "qt-webkit"))]
@@ -782,13 +798,14 @@ impl Renderer for HeadlessRenderer {
             };
             let requests = self.requests.for_page(input)?;
             let request = self.request(input, &requests, self.appearance.style_sheet());
-            crate::qt_webkit::render_png(&request, &geometry, &guard, &requests)
-                .map(|bytes| RenderedPage {
-                    bytes,
-                    mime_type: "image/png".to_string(),
-                    warnings: [requests.warnings(true), guard.warnings()].concat(),
-                })
-                .map_err(|e| RenderError::RenderFailed(e.to_string()))
+            let picture = crate::qt_webkit::render_png(&request, &geometry, &guard, &requests)
+                .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
+            Ok(RenderedPage {
+                load_error: picture.answer.check(&input.to_url_string())?,
+                bytes: picture.png,
+                mime_type: "image/png".to_string(),
+                warnings: [requests.warnings(true), guard.warnings()].concat(),
+            })
         }
 
         #[cfg(not(feature = "qt-webkit"))]
@@ -888,6 +905,7 @@ mod tests {
             bytes: vec![1, 2, 3],
             mime_type: "image/png".to_string(),
             warnings: Vec::new(),
+            load_error: None,
         };
         assert_eq!(page.bytes, vec![1, 2, 3]);
         assert_eq!(page.mime_type, "image/png");

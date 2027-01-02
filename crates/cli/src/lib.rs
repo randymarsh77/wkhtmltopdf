@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 
 use clap::{Command, CommandFactory, Error, FromArgMatches};
-use wkhtmltopdf_core::Converter;
+use wkhtmltopdf_core::{Converter, LoadError};
 use wkhtmltopdf_settings::LogLevel;
 
 pub use common::{pairs, CommonOptions};
@@ -50,19 +50,38 @@ pub fn show(text: &str) -> ! {
 }
 
 /// Convert, show the warnings, and write the document.
+///
+/// Gives a message when a server answered with an error for one of the pages, or a page
+/// was left out.  As in the original, there is a document then and the program still
+/// ends with 1.
 pub fn convert(
     converter: &impl Converter,
     log_level: LogLevel,
     output: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let show = |warnings: Vec<String>| {
         for warning in warnings.iter().filter(|_| log_level >= LogLevel::Warn) {
             eprintln!("Warning: {warning}");
         }
     };
     show(converter.warnings());
-    let document = converter.convert().map_err(|e| format!("error: {e}"))?;
+    let converted = converter.convert();
+    let load_errors = converter.load_errors();
+    for error in load_errors.iter().filter(|_| log_level >= LogLevel::Error) {
+        eprintln!("Error: {error}");
+    }
+    let worst = load_errors.iter().max_by_key(|error| error.code());
+    let worst = worst.map(LoadError::exit_message);
+    let document = converted.map_err(|e| {
+        let message = format!("error: {e}");
+        [Some(message), worst.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
     show(converter.page_warnings());
     wkhtmltopdf_core::io::write_document(output, &document)
-        .map_err(|e| format!("error writing output file '{output}': {e}"))
+        .map_err(|e| format!("error writing output file '{output}': {e}"))?;
+    Ok(worst)
 }

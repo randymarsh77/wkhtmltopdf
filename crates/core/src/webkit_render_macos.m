@@ -52,6 +52,12 @@ static BOOL on_main_thread(void) {
 @property (atomic, strong) NSString *loginError;
 /* Valid for as long as the page is open. */
 @property (atomic) const WkRequests *requests;
+/* What the server answered, of HTTP, and for which URL: for the page that is
+ * there, and for the one that comes. */
+@property (atomic) NSInteger status;
+@property (atomic, strong) NSURL *answered;
+@property (atomic) NSInteger nextStatus;
+@property (atomic, strong) NSURL *nextAnswered;
 @end
 
 /* Whether a host may get the cookies and the password. */
@@ -81,8 +87,38 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
 }
 
 - (void)webView:(WKWebView *)webView
+    didStartProvisionalNavigation:(WKNavigation *)navigation {
+    self.nextStatus   = 0;
+    self.nextAnswered = nil;
+}
+
+/* To know the answer.  The decision is the one of WebKit without this method. */
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigation
+                      decisionHandler:
+        (void (^)(WKNavigationResponsePolicy policy))decide {
+    NSURLResponse *response = navigation.response;
+    if (navigation.forMainFrame &&
+        [response isKindOfClass:NSHTTPURLResponse.class]) {
+        self.nextStatus   = ((NSHTTPURLResponse *)response).statusCode;
+        self.nextAnswered = response.URL;
+    }
+    BOOL isShown = navigation.canShowMIMEType;
+    if (response.URL.fileURL) {
+        BOOL isDirectory = NO;
+        isShown &= [NSFileManager.defaultManager
+                       fileExistsAtPath:response.URL.path
+                            isDirectory:&isDirectory] && !isDirectory;
+    }
+    decide(isShown ? WKNavigationResponsePolicyAllow
+                   : WKNavigationResponsePolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView
     didCommitNavigation:(WKNavigation *)navigation {
     self.committed = YES;
+    self.status    = self.nextStatus;
+    self.answered  = self.nextAnswered;
 }
 
 - (void)webView:(WKWebView *)webView
@@ -130,6 +166,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
         /* Nothing would load. */
         self.loginError = @(proxy->username ? proxy->refused_password
                                             : proxy->wants_password);
+        self.status     = 407;
         self.loadFailed = YES;
         self.loadDone = YES;
         answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
@@ -148,6 +185,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
         self.loginError = [NSString
             stringWithFormat:@"%@ %s", space.host,
                              isOurs ? WK_REFUSED_PASSWORD : WK_WANTS_PASSWORD];
+        self.status     = 401;
         self.loadFailed = YES;
         self.loadDone = YES;
         answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
@@ -456,13 +494,29 @@ static int login_failed(WKRenderDelegate *delegate) {
     return WK_ERR_LOAD;
 }
 
+/* Say what the server answered.  The page can have gone elsewhere since it was
+ * loaded. */
+static void give_answer(WKRenderDelegate *delegate, WkAnswer *out_answer) {
+    free(out_answer->url);
+    const char *url     = delegate.answered.absoluteString.UTF8String;
+    out_answer->status  = (int)delegate.status;
+    out_answer->url     = url ? strdup(url) : NULL;
+}
+
+/* Whether the page has nothing in it, which is not shown as an error is. */
+static BOOL is_empty(WKWebView *webView) {
+    return [evaluate(webView, @"document.documentElement.outerHTML")
+        isEqualToString:@"<html><head></head><body></body></html>"];
+}
+
 static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
                     const char *url, const WkScripts *scripts,
                     const WkRequests *requests,
-                    const WkAppearance *appearance, char **out_script_errors) {
+                    const WkAppearance *appearance, char **out_script_errors,
+                    WkAnswer *out_answer) {
     NSURL *nsUrl = url_from_c_string(url);
     if (!nsUrl) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf), "invalid URL: %s", url);
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "it is not a URL");
         return WK_ERR_LOAD;
     }
 
@@ -483,23 +537,27 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
 
     /* Wait up to 60 s for load to complete. */
     spin_runloop_until(&delegate->_loadDone, 60.0);
+    give_answer(delegate, out_answer);
 
     if (!delegate.loadDone) {
         snprintf(wk_err_buf, sizeof(wk_err_buf),
-                 "page load timed out after 60 s: %s", url);
+                 "it took longer than 60 seconds");
         return WK_ERR_LOAD;
     }
     if (delegate.crashed) return page_crashed();
     if (delegate.loginError) return login_failed(delegate);
     if (delegate.loadFailed) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf), "page load failed: %s",
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s",
                  delegate.loadError.localizedDescription.UTF8String
                      ?: "unknown error");
         return WK_ERR_LOAD;
     }
+    /* The answer is all there is to say about it. */
+    if (delegate.status >= 400 && is_empty(webView)) return WK_ERR_LOAD;
 
     NSMutableString *errors = [NSMutableString string];
     rc = after_load(webView, delegate, scripts, errors);
+    give_answer(delegate, out_answer);
     if (rc == WK_OK && delegate.loginError) rc = login_failed(delegate);
     if (rc == WK_OK && errors.length > 0) {
         *out_script_errors = strdup(errors.UTF8String);
@@ -565,9 +623,10 @@ static int content_size(WKWebView *webView, int *width, int *height) {
 int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   unsigned char **out_data, size_t *out_len,
                   int *out_is_wide, char **out_facts, char **out_unread,
-                  char **out_script_errors) {
+                  char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        *out_answer = (WkAnswer){ 0, NULL };
         *out_is_wide = 0;
         *out_facts = NULL;
         *out_unread = NULL;
@@ -624,7 +683,8 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         webView.navigationDelegate = delegate;
 
         rc = load_url(webView, delegate, url, &opts->scripts,
-                      &opts->requests, &opts->appearance, out_script_errors);
+                      &opts->requests, &opts->appearance, out_script_errors,
+                      out_answer);
         if (rc != WK_OK) return rc;
 
         NSString *facts = evaluate(webView, @(opts->page_facts));
@@ -823,9 +883,10 @@ int wk_render_png(const char *url,
                   const WkRequests *requests,
                   const WkAppearance *appearance,
                   unsigned char **out_data, size_t *out_len,
-                  char **out_script_errors) {
+                  char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
+        *out_answer = (WkAnswer){ 0, NULL };
         *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
@@ -861,7 +922,7 @@ int wk_render_png(const char *url,
         webView.navigationDelegate = delegate;
 
         rc = load_url(webView, delegate, url, scripts, requests, appearance,
-                      out_script_errors);
+                      out_script_errors, out_answer);
         if (rc != WK_OK) return rc;
 
         /* They would take room from the page. */

@@ -2736,6 +2736,8 @@ fn image_options_without_effect_are_reported() {
             "--encoding",
             "--height",
             "--javascript-delay",
+            "--load-error-handling",
+            "--load-error-handling",
             "--minimum-font-size",
             "--no-images",
             "--post",
@@ -3510,6 +3512,261 @@ fn a_page_is_posted_to_once() {
 // ---------------------------------------------------------------------------
 // Local files
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Pages that do not load
+// ---------------------------------------------------------------------------
+
+/// A server that answers `/404` and so on with that status and a page that says so, and
+/// `/empty404` with nothing but the status.  `/cut` promises more than it sends.
+fn serve_errors() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // Browsers open connections that they do not use.
+            std::thread::spawn(move || {
+                let Some(request) = Request::read(&stream) else {
+                    return;
+                };
+                let path = request.path.trim_start_matches('/');
+                let path = path.split('?').next().unwrap_or_default();
+                let (start, body, length) = match path.strip_prefix("empty") {
+                    _ if path == "cut" => ("200 OK".into(), "<p>Cut".into(), 1000),
+                    _ if path == "to404" => {
+                        ("302 Found\r\nLocation: /404".into(), String::new(), 0)
+                    }
+                    Some(status) => (format!("{status} Error"), String::new(), 0),
+                    None => {
+                        let body = format!("<!DOCTYPE html><body style='margin:0'><p>Error{path}");
+                        let length = body.len();
+                        (format!("{path} Error"), body, length)
+                    }
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {start}\r\nContent-Type: text/html\r\nContent-Length: {length}\r\n\
+                     Connection: close\r\n\r\n{body}"
+                );
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// The program fails, and says this at last.
+fn assert_ends_with(output: &Output, message: &str, what: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{what}: {stderr}");
+    assert_eq!(
+        stderr.trim_end().lines().last(),
+        Some(message),
+        "{what}: {stderr}"
+    );
+}
+
+const NOT_FOUND: &str = "Exit with code 1 due to network error: ContentNotFoundError";
+
+#[test]
+fn a_page_that_says_there_was_an_error_is_converted_and_is_an_error() {
+    let server = serve_errors();
+    for backend in backends() {
+        for (path, last) in [
+            ("/404", NOT_FOUND),
+            ("/to404", NOT_FOUND),
+            (
+                "/500",
+                "Exit with code 1 due to network error: UnknownContentError",
+            ),
+        ] {
+            // As in the original, whatever the option says.
+            for handling in ["abort", "skip", "ignore"] {
+                let what = format!("{backend} {path} {handling}");
+                let pages = Pages::new();
+                let page = pages.add("page.html", "<p>Here</p>");
+                let url = format!("{server}{path}");
+                let out = pages.output("out.pdf");
+                let options = ["--backend", &backend, "--load-error-handling", handling];
+                let args = [&options[..], &[&url]].concat();
+                let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+                assert_ends_with(&output, last, &what);
+                let status = if path == "/500" { "500" } else { "404" };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let error = format!("Failed to load {server}/{status}, with network status code");
+                assert!(stderr.contains(&error), "{what}: {stderr}");
+                let doc = Document::load(&out).expect("a PDF");
+                assert_eq!(doc.get_pages().len(), 2, "{what}");
+                assert_eq!(text(&doc, 1), format!("Error{status}"), "{what}");
+                assert_eq!(text(&doc, 2), "Here", "{what}");
+            }
+        }
+
+        let pages = Pages::new();
+        let out = pages.output("out.png");
+        let url = format!("{server}/404");
+        let args = ["--backend", &backend, "--quiet", &url];
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltoimage"), &args, &[&out]);
+        // The last line is there in any case, as in the original, and ours are not.
+        // GTK and Qt have some of their own.
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Failed to load"), "{backend}: {stderr}");
+        let picture = image::open(&out).expect("a picture");
+        assert!(picture.height() > 10, "{backend}");
+    }
+}
+
+#[test]
+fn a_page_can_go_to_one_that_says_there_was_an_error() {
+    let server = serve_errors();
+    for backend in backends() {
+        let pages = Pages::new();
+        let script = format!("<p>Before<script>location = '{server}/404'</script>");
+        let page = pages.add("page.html", &script);
+        let out = pages.output("out.pdf");
+        let args = ["--backend", &backend, "--javascript-delay", "1000"];
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        assert_eq!(text(&Document::load(&out).expect("a PDF"), 1), "Error404");
+    }
+}
+
+#[test]
+fn a_page_that_does_not_load_is_handled_as_asked() {
+    let server = serve_errors();
+    for backend in backends() {
+        let pages = Pages::new();
+        let first = pages.add("1.html", "<p>First</p>");
+        let last = pages.add("3.html", "<p>Last</p>");
+        let missing_file = pages.output("missing.html");
+        let missing_url = format!("{server}/empty404");
+        for missing in [Path::new(&missing_url), &missing_file] {
+            for (handling, expected) in [
+                ("abort", None),
+                ("skip", Some(&["First", "Last"][..])),
+                ("ignore", Some(&["First", "", "Last"])),
+            ] {
+                let what = format!("{backend} {} {handling}", missing.display());
+                let out = pages.output(&format!("{handling}.pdf"));
+                let args = [
+                    "--backend",
+                    &backend,
+                    "--load-error-handling",
+                    handling,
+                    "--header-left",
+                    "[page] of [topage]",
+                ];
+                let files = [&first, missing, &last, &out];
+                let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &files);
+                assert_ends_with(&output, NOT_FOUND, &what);
+                let Some(expected) = expected else {
+                    assert!(!out.exists(), "{what}");
+                    continue;
+                };
+                let doc = Document::load(&out).expect("a PDF");
+                std::fs::remove_file(&out).expect("remove it");
+                assert_eq!(doc.get_pages().len(), expected.len(), "{what}");
+                for (number, expected) in (1..).zip(expected) {
+                    let band = format!("{number}of{}", doc.get_pages().len());
+                    assert_eq!(bands(&doc, number), [band], "{what}");
+                    assert!(text(&doc, number).starts_with(expected), "{what}");
+                }
+            }
+        }
+
+        // As in the original, there is a page when all of them are left out, and a
+        // picture as high as an empty page.
+        let args = ["--backend", &backend, "--load-error-handling", "skip"];
+        let out = pages.output("empty.pdf");
+        let output = run(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &args,
+            &[&missing_file, &out],
+        );
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        let doc = Document::load(&out).expect("a PDF");
+        assert_eq!(doc.get_pages().len(), 1, "{backend}");
+        assert_eq!(text(&doc, 1), "", "{backend}");
+        let out = pages.output("empty.png");
+        let output = run(
+            env!("CARGO_BIN_EXE_wkhtmltoimage"),
+            &args,
+            &[&missing_file, &out],
+        );
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        let picture = image::open(&out).expect("a picture");
+        assert_eq!((picture.width(), picture.height()), (1024, 10), "{backend}");
+    }
+}
+
+#[test]
+fn a_header_that_does_not_load_is_handled_as_asked() {
+    let server = serve_errors();
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Page</p>");
+        let header = format!("{server}/empty404");
+        for handling in ["abort", "skip", "ignore"] {
+            let what = format!("{backend} {handling}");
+            let out = pages.output(&format!("{handling}.pdf"));
+            let args = [
+                "--backend",
+                &backend,
+                "--load-error-handling",
+                handling,
+                "--header-html",
+                &header,
+            ];
+            let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&page, &out]);
+            assert_ends_with(&output, NOT_FOUND, &what);
+            assert_eq!(out.exists(), handling != "abort", "{what}");
+            if out.exists() {
+                let doc = Document::load(&out).expect("a PDF");
+                assert!(text(&doc, 1).starts_with("Page"), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_without_its_end_is_an_error() {
+    let server = serve_errors();
+    for backend in backends() {
+        let pages = Pages::new();
+        let out = pages.output("out.pdf");
+        let url = format!("{server}/cut");
+        let args = ["--backend", &backend, &url];
+        let start = Instant::now();
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&out]);
+        // Without waiting for the end that does not come.
+        assert!(start.elapsed() < Duration::from_secs(50), "{backend}");
+        let last = "Exit with code 1 due to network error: UnknownNetworkError";
+        assert_ends_with(&output, last, &backend);
+        assert!(!out.exists(), "{backend}");
+    }
+}
+
+#[test]
+fn an_error_page_does_not_end_the_command_lines_on_stdin() {
+    let server = serve_errors();
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>Page</p>");
+        let outputs = ["1.pdf", "2.pdf"].map(|name| pages.output(name));
+        let lines = format!(
+            "{server}/404 {}\n{} {}\n",
+            quoted(&outputs[0]),
+            quoted(&page),
+            quoted(&outputs[1])
+        );
+        let binary = env!("CARGO_BIN_EXE_wkhtmltopdf");
+        let args = ["--backend", &backend, "--read-args-from-stdin"];
+        let (output, _) = pipe(binary, &args, &lines);
+        assert_ends_with(&output, NOT_FOUND, &backend);
+        assert!(outputs.iter().all(|output| output.exists()), "{backend}");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Proxies

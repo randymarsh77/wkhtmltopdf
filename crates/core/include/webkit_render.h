@@ -171,6 +171,17 @@ typedef struct {
     WkRequests requests;
 } WkPdfOptions;
 
+/* ── Answer ──────────────────────────────────────────────────────────────── */
+
+/* What a server answered for the page. */
+typedef struct {
+    /* Of HTTP, such as 404, or 0 if there is none. */
+    int    status;
+    /* The URL that it is for, as a malloc'd string to free with wk_free(), or
+     * NULL. */
+    char  *url;
+} WkAnswer;
+
 /* ── Functions ───────────────────────────────────────────────────────────── */
 
 /**
@@ -192,6 +203,9 @@ typedef struct {
  * @param out_script_errors Receives NULL or a malloc'd string to free with
  *                   wk_free(), whatever is returned: a line for each of the
  *                   run_scripts that failed.
+ * @param out_answer Receives what the server answered, whatever is returned.  A
+ *                   page that says that there was an error is printed like any
+ *                   other, but one with nothing in it is a WK_ERR_LOAD.
  * @return           WK_OK on success; a negative WK_ERR_* code on failure.
  *                   Call wk_last_error() for a human-readable message.
  */
@@ -202,7 +216,8 @@ int wk_render_pdf(const char *url,
                   int *out_is_wide,
                   char **out_facts,
                   char **out_unread,
-                  char **out_script_errors);
+                  char **out_script_errors,
+                  WkAnswer *out_answer);
 
 /**
  * Take a PNG picture of an HTML page via WebKit.
@@ -219,6 +234,7 @@ int wk_render_pdf(const char *url,
  * @param out_data         On success, receives malloc'd PNG bytes.
  * @param out_len          On success, receives the length of *out_data.
  * @param out_script_errors  The same as for wk_render_pdf.
+ * @param out_answer       The same as for wk_render_pdf.
  * @return                 WK_OK on success; negative WK_ERR_* on failure.
  */
 int wk_render_png(const char *url,
@@ -231,7 +247,8 @@ int wk_render_png(const char *url,
                   const WkAppearance *appearance,
                   unsigned char **out_data,
                   size_t *out_len,
-                  char **out_script_errors);
+                  char **out_script_errors,
+                  WkAnswer *out_answer);
 
 /**
  * Return a human-readable error message from the last failed call.
