@@ -392,26 +392,29 @@ pub struct Cli {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
-    if let Err(message) = run(&args) {
+    if let Ok(Some(message)) | Err(message) = run(&args) {
         eprintln!("{message}");
         std::process::exit(1);
     }
 }
 
-fn run(args: &[OsString]) -> Result<(), String> {
+/// Gives a message when there are documents and something is wrong with one: see
+/// [`wkhtmltopdf_cli::convert`].
+fn run(args: &[OsString]) -> Result<Option<String>, String> {
     let cli = parse(args);
     if !cli.read_args_from_stdin {
         return convert(args, &cli);
     }
     // One document after the other, so that whoever writes the lines can wait
     // for each.  As in the original, the first one that fails is the last.
+    let mut last_message = None;
     let mut line = String::new();
     loop {
         line.clear();
         // This leaves stdin unlocked, for a page that is read from there.
         let length = std::io::stdin().read_line(&mut line);
         if length.map_err(|e| format!("error reading stdin: {e}"))? == 0 {
-            return Ok(());
+            return Ok(last_message);
         }
         let more = stdin_args::split_line(&line);
         let args: Vec<_> = args
@@ -419,7 +422,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             .cloned()
             .chain(more.into_iter().map(OsString::from))
             .collect();
-        convert(&args, &parse(&args))?;
+        last_message = convert(&args, &parse(&args))?.or(last_message);
     }
 }
 
@@ -439,7 +442,7 @@ fn parse(args: &[OsString]) -> Cli {
 }
 
 /// Make the document that a command line asks for.
-fn convert(args: &[OsString], cli: &Cli) -> Result<(), String> {
+fn convert(args: &[OsString], cli: &Cli) -> Result<Option<String>, String> {
     let objects = objects::parse_objects(args).unwrap_or_else(|e| wkhtmltopdf_cli::exit(&e));
     let backend = cli.common.backend();
     let mut converter = wkhtmltopdf_pdf::PdfConverter::with_backend(build_global(cli), backend);

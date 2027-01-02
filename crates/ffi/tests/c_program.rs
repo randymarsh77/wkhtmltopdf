@@ -526,3 +526,79 @@ fn a_table_of_contents_is_an_object_without_a_page() {
         assert_eq!(String::from_iter(characters), "1IIddeennxx", "{backend}");
     }
 }
+
+/// Answer every request with this, as long as the test runs, and give the address.
+fn serve(response: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("its address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            // Browsers open connections that they do not use.
+            std::thread::spawn(move || {
+                let lines = BufReader::new(&stream).lines();
+                // Closing with a part of it unread would lose the response.
+                let ends = lines.map_while(Result::ok).any(|line| line.is_empty());
+                if ends {
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+        }
+    });
+    format!("http://{address}/")
+}
+
+#[test]
+fn errors_of_servers_have_the_numbers_of_the_original() {
+    let missing = serve(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 10\r\n\
+         Connection: close\r\n\r\n<p>Missing",
+    );
+    let empty = serve(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    for backend in browsers() {
+        for (kind, page, handling) in [
+            ("pdf", "object.page", "object.load.loadErrorHandling"),
+            ("image", "in", "loadPage.loadErrorHandling"),
+        ] {
+            let files = Files::new();
+            let convert = |url: &str, how: &str| {
+                let settings = [
+                    ("backend", &*backend),
+                    (page, url),
+                    (handling, how),
+                    ("fmt", "png"),
+                ];
+                // The setting for the format is one of pictures.
+                let settings = &settings[..if kind == "pdf" { 3 } else { 4 }];
+                let output = run(kind, Path::new(""), &files.path("output"), settings);
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let is_empty = files.read("output").is_empty();
+                (output.status.code(), is_empty, stderr)
+            };
+
+            // There is a document, so this is not a failure.
+            let (code, is_empty, stderr) = convert(&missing, "abort");
+            assert_eq!((code, is_empty), (Some(0), false), "{backend}: {stderr}");
+            assert!(stderr.contains("HTTP error code: 1203"), "{stderr}");
+            let error = format!("Error: Failed to load {missing}, with network status code 203");
+            assert!(stderr.contains(&error), "{backend}: {stderr}");
+
+            let (code, is_empty, stderr) = convert(&empty, "abort");
+            assert_eq!((code, is_empty), (Some(1), true), "{backend}: {stderr}");
+            assert!(stderr.contains("HTTP error code: 1301"), "{stderr}");
+            let error = format!("Error: Failed loading page {empty} (sometimes");
+            assert!(stderr.contains(&error), "{backend}: {stderr}");
+
+            let (code, is_empty, stderr) = convert(&empty, "ignore");
+            assert_eq!((code, is_empty), (Some(0), false), "{backend}: {stderr}");
+            assert!(stderr.contains("HTTP error code: 1301"), "{stderr}");
+            let warning = format!("Warning: Failed loading page {empty} (ignored)");
+            assert!(stderr.contains(&warning), "{backend}: {stderr}");
+        }
+    }
+}

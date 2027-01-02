@@ -37,6 +37,7 @@
 #include <QVariantList>
 #include <QWebEngineCookieStore>
 #include <QWebEngineHttpRequest>
+#include <QWebEngineLoadingInfo>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineScript>
@@ -270,6 +271,19 @@ bool allows(const FileGuard &files, const QUrl &url) {
         rust::Str(text.constData(), static_cast<std::size_t>(text.size())));
 }
 
+/// The page is not there.
+class NotLoaded : public std::runtime_error {
+  public:
+    /// `status` is that of HTTP, or 0 if the server did not answer with an error.
+    NotLoaded(int status, const std::string &message)
+        : std::runtime_error(message), status_(status) {}
+
+    int status() const { return status_; }
+
+  private:
+    int status_;
+};
+
 QByteArray to_bytes(const rust::String &s) {
     return QByteArray(s.data(), static_cast<int>(s.size()));
 }
@@ -418,6 +432,7 @@ class Login {
             return;
         }
         if (is_ours || is_page) {
+            status_ = 401;
             error_ = (url.toString(QUrl::RemoveUserInfo) + QLatin1Char(' '))
                          .toStdString() +
                      (is_ours ? WK_REFUSED_PASSWORD : WK_WANTS_PASSWORD);
@@ -438,6 +453,7 @@ class Login {
         }
         if (requests_.has_proxy) {
             // Nothing would load.
+            status_ = 407;
             error_ = std::string(proxy.has_login ? proxy.refused_password
                                                  : proxy.wants_password);
         }
@@ -447,7 +463,7 @@ class Login {
     /// Throws when a server wants another one.
     void check() const {
         if (!error_.empty()) {
-            throw std::runtime_error(error_);
+            throw NotLoaded(status_, error_);
         }
     }
 
@@ -456,6 +472,7 @@ class Login {
     const QtRequests &requests_;
     QList<QUrl> asked_;
     QList<QUrl> asked_by_proxy_;
+    int status_ = 0;
     std::string error_;
 };
 
@@ -479,6 +496,32 @@ class Page : public QWebEnginePage {
                 });
         connect(this, &QWebEnginePage::renderProcessTerminated, this,
                 [this] { crashed_ = true; });
+        connect(this, &QWebEnginePage::loadingChanged, this,
+                [this](const QWebEngineLoadingInfo &info) {
+                    const auto status = info.status();
+                    if (status == QWebEngineLoadingInfo::LoadStartedStatus) {
+                        return;
+                    }
+                    const bool has_failed =
+                        status == QWebEngineLoadingInfo::LoadFailedStatus;
+                    const bool is_answer =
+                        has_failed &&
+                        info.errorDomain() ==
+                            QWebEngineLoadingInfo::HttpStatusCodeDomain;
+                    status_ = is_answer ? info.errorCode() : 0;
+                    answered_ = info.url();
+                    error_ = has_failed ? info.errorString() : QString();
+                });
+    }
+
+    /// What the server answered for the page, if that is an error.  The page can have
+    /// gone elsewhere since it was loaded.
+    QtAnswer answer() const {
+        QtAnswer answer;
+        answer.is_missing = false;
+        answer.status = status_;
+        answer.url = answered_.toEncoded().toStdString();
+        return answer;
     }
 
     void load_and_wait(const QtPageRequest &request) {
@@ -501,10 +544,12 @@ class Page : public QWebEnginePage {
         disconnect(connection);
         interceptor_.page_has_loaded();
         login_.check();
-        // A page that is not let go to a file is shown as far as it got.
-        if (!ok && !interceptor_.stopped_page()) {
-            throw std::runtime_error("page load failed: " +
-                                     std::string(request.url));
+        // A page that is not let go to a file is shown as far as it got, and the
+        // one that says that there was an error is a page too.
+        if (!ok && !interceptor_.stopped_page() &&
+            (status_ < 400 || is_empty())) {
+            throw NotLoaded(status_, status_ >= 400 ? std::string()
+                                                    : error_.toStdString());
         }
 
         // The original's order: scripts, window.status, delay.
@@ -592,6 +637,14 @@ class Page : public QWebEnginePage {
     }
 
   private:
+    /// Whether the page has nothing in it.
+    bool is_empty() {
+        return evaluate(QStringLiteral("document.documentElement.outerHTML"),
+                        QWebEngineScript::ApplicationWorld)
+                   .toString() ==
+               QLatin1String("<html><head></head><body></body></html>");
+    }
+
     /// Make Chromium know that the proxy takes the password.
     void log_in_to_proxy(const QString &url) {
         QWebEnginePage page(profile());
@@ -666,7 +719,25 @@ class Page : public QWebEnginePage {
     Login &login_;
     bool debug_javascript_;
     bool crashed_ = false;
+    /// How the last load of a page ended: the status of HTTP if that is an error,
+    /// where the page is, and what Chromium says went wrong.
+    int status_ = 0;
+    QUrl answered_;
+    QString error_;
 };
+
+/// Load the page, and say in `answer` when it is not there.
+bool load(Page &page, const QtPageRequest &request, QtAnswer &answer) {
+    try {
+        page.load_and_wait(request);
+        return true;
+    } catch (const NotLoaded &error) {
+        answer.is_missing = true;
+        answer.status = error.status();
+        answer.message = error.what();
+        return false;
+    }
+}
 
 void apply_settings(Page &page, const QtPageRequest &request) {
     QWebEngineSettings &settings = *page.settings();
@@ -854,11 +925,11 @@ QStringList use_screen_styles(Page &page, const QString &script,
 
 } // namespace
 
-rust::Vec<uint8_t> render_png(const QtPageRequest &request,
-                              const QtImageGeometry &geometry,
-                              const FileGuard &files,
-                              const Requests &requests) {
-    return render_on_qt_thread(request.sandbox, [&] {
+QtPicture render_png(const QtPageRequest &request,
+                     const QtImageGeometry &geometry, const FileGuard &files,
+                     const Requests &requests) {
+    QtPicture picture;
+    picture.png = render_on_qt_thread(request.sandbox, [&] {
         // These outlive what uses them.
         const ProxyInUse proxy(request.requests);
         Interceptor interceptor(files, requests, request.requests);
@@ -873,7 +944,9 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
         view.setAttribute(Qt::WA_DontShowOnScreen);
         view.resize(geometry.width, geometry.height > 0 ? geometry.height : 10);
         view.show();
-        page.load_and_wait(request);
+        if (!load(page, request, picture.answer)) {
+            return QByteArray();
+        }
 
         QSize size = view.size();
         resize(view, page, size);
@@ -894,8 +967,10 @@ rust::Vec<uint8_t> render_png(const QtPageRequest &request,
             throw std::runtime_error(
                 "Qt WebEngine: could not take a picture of the page");
         }
+        picture.answer = page.answer();
         return png;
     });
+    return picture;
 }
 
 QtPrintedPage render_pdf(const QtPageRequest &request,
@@ -924,7 +999,9 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         view.setAttribute(Qt::WA_DontShowOnScreen);
         view.resize(options.view_width, options.view_height);
         view.show();
-        page.load_and_wait(request);
+        if (!load(page, request, printed.answer)) {
+            return QByteArray();
+        }
 
         if (!screen_styles.empty()) {
             const QString script = QString::fromUtf8(
@@ -989,6 +1066,7 @@ QtPrintedPage render_pdf(const QtPageRequest &request,
         if ((*pdf)->isEmpty()) {
             throw std::runtime_error("Qt WebEngine: could not print the page");
         }
+        printed.answer = page.answer();
         return **pdf;
     });
     return printed;

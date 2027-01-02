@@ -563,6 +563,7 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
     let conv = &mut *converter;
 
     conv.output = None;
+    conv.http_error_code = 0;
     conv.current_phase = 0;
     fire_phase_changed(conv);
 
@@ -576,12 +577,7 @@ pub unsafe extern "C" fn wkhtmltopdf_convert(converter: *mut wkhtmltopdf_convert
             1
         }
         Err(e) => {
-            let msg = CString::new(e.to_string())
-                .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
-            let error_cb = conv.error_cb;
-            if let Some(cb) = error_cb.filter(|_| conv.global.log_level >= LogLevel::Error) {
-                cb(converter, msg.as_ptr());
-            }
+            fire_error(conv, &e.to_string());
             fire_finished(conv, 0);
             0
         }
@@ -638,7 +634,10 @@ pub unsafe extern "C" fn wkhtmltopdf_progress_string(
     (*converter).progress_str.as_ptr()
 }
 
-/// Return the HTTP error code from the last conversion (0 = no error).
+/// Return the worst error that came with a page of the last conversion (0 = no error).
+///
+/// As in the original, these are the numbers of Qt's network errors and 1000 more, such
+/// as 1203 for a page that was not found.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltopdf_http_error_code(
     converter: *mut wkhtmltopdf_converter,
@@ -690,9 +689,26 @@ unsafe fn convert_pdf(conv: &mut wkhtmltopdf_converter) -> Result<Option<Vec<u8>
         pdf.add_object(object);
     }
     fire_warnings(conv, pdf.warnings());
-    let document = convert_to(&pdf, conv.global.output.as_deref())?;
-    fire_warnings(conv, pdf.page_warnings());
-    Ok(document)
+    let document = convert_to(&pdf, conv.global.output.as_deref());
+    // Also when there is no document.
+    for error in pdf.load_errors() {
+        conv.http_error_code = conv.http_error_code.max(error.code());
+        fire_error(conv, &error.to_string());
+    }
+    if document.is_ok() {
+        fire_warnings(conv, pdf.page_warnings());
+    }
+    document
+}
+
+unsafe fn fire_error(conv: &mut wkhtmltopdf_converter, message: &str) {
+    let raw: *mut wkhtmltopdf_converter = conv;
+    let error_cb = conv.error_cb;
+    if let Some(cb) = error_cb.filter(|_| conv.global.log_level >= LogLevel::Error) {
+        let msg = CString::new(message)
+            .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
+        cb(raw, msg.as_ptr());
+    }
 }
 
 unsafe fn fire_warnings(conv: &mut wkhtmltopdf_converter, warnings: Vec<String>) {
@@ -936,6 +952,7 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
     let conv = &mut *converter;
 
     conv.output = None;
+    conv.http_error_code = 0;
     conv.current_phase = 0;
     fire_image_phase_changed(conv);
 
@@ -949,12 +966,7 @@ pub unsafe extern "C" fn wkhtmltoimage_convert(converter: *mut wkhtmltoimage_con
             1
         }
         Err(e) => {
-            let msg = CString::new(e.to_string())
-                .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
-            let error_cb = conv.error_cb;
-            if let Some(cb) = error_cb.filter(|_| conv.settings.log_level >= LogLevel::Error) {
-                cb(converter, msg.as_ptr());
-            }
+            fire_image_error(conv, &e.to_string());
             fire_image_finished(conv, 0);
             0
         }
@@ -1011,7 +1023,8 @@ pub unsafe extern "C" fn wkhtmltoimage_progress_string(
     (*converter).progress_str.as_ptr()
 }
 
-/// Return the HTTP error code from the last image conversion (0 = no error).
+/// Return the error that came with the page of the last image conversion (0 = no error).
+/// See [`wkhtmltopdf_http_error_code`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wkhtmltoimage_http_error_code(
     converter: *mut wkhtmltoimage_converter,
@@ -1059,9 +1072,26 @@ unsafe fn convert_image(
     };
     let image = ImageConverter::with_backend(settings, conv.backend);
     fire_image_warnings(conv, image.warnings());
-    let picture = convert_to(&image, conv.settings.output.as_deref())?;
-    fire_image_warnings(conv, image.page_warnings());
-    Ok(picture)
+    let picture = convert_to(&image, conv.settings.output.as_deref());
+    // Also when there is no picture.
+    for error in image.load_errors() {
+        conv.http_error_code = conv.http_error_code.max(error.code());
+        fire_image_error(conv, &error.to_string());
+    }
+    if picture.is_ok() {
+        fire_image_warnings(conv, image.page_warnings());
+    }
+    picture
+}
+
+unsafe fn fire_image_error(conv: &mut wkhtmltoimage_converter, message: &str) {
+    let raw: *mut wkhtmltoimage_converter = conv;
+    let error_cb = conv.error_cb;
+    if let Some(cb) = error_cb.filter(|_| conv.settings.log_level >= LogLevel::Error) {
+        let msg = CString::new(message)
+            .unwrap_or_else(|_| CString::new("<error message contains null bytes>").unwrap());
+        cb(raw, msg.as_ptr());
+    }
 }
 
 unsafe fn fire_image_warnings(conv: &mut wkhtmltoimage_converter, warnings: Vec<String>) {

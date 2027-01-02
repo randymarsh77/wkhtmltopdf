@@ -116,6 +116,30 @@ server can exist.  It makes the engine log in, which it does not do for pictures
 
 Without `--proxy` the engines use the one of the system, if it has one.
 
+### Pages that do not load
+
+As in the original, a page that a server answers with an error, such as 404, counts as
+an error in two ways:
+
+| What the server sent | The document | The exit code |
+|---|---|---|
+| The error and a page that says so | has that page | 1 |
+| The error and nothing else, or no answer | is what `--load-error-handling` says | 1 |
+
+`--load-error-handling` works with the browser engines, also for HTML headers and
+footers: `abort`, the default, writes no document, `skip` leaves the page out, and
+`ignore` has an empty one in its place.  It is the same for a local file that is not
+there, a server that wants another password, and a page whose end does not come.
+`webkit` on Linux misses the last when the server did not say how long the page is.
+
+The last line on stderr is that of the original, such as
+`Exit with code 1 due to network error: ContentNotFoundError`, and
+`wkhtmltopdf_http_error_code` gives its number, 1203.  They say `UnknownNetworkError`
+and 1099 when no server answered, where the original can tell more.
+
+What the page loads is another matter: pictures, style sheets and frames that do not
+load are not reported.
+
 ### Scripts
 
 Once a page has loaded, the browser engines do the following in this order, as the
@@ -389,7 +413,8 @@ are given, and makes a document.  Quotes and backslashes work in them as in a
 shell, so a path of Windows needs two backslashes for one.  The first document
 that fails ends the program.
 
-The exit code is 0 when all documents are written, and 1 otherwise.
+The exit code is 0 when all documents are written and all pages have loaded, and 1
+otherwise.
 
 ### wkhtmltoimage
 

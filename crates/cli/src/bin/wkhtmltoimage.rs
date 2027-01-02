@@ -115,7 +115,8 @@ fn main() {
     let settings = build_settings(&cli);
     let output = settings.output.clone().expect("clap asks for it");
     let converter = ImageConverter::with_backend(settings, cli.common.backend());
-    if let Err(message) = wkhtmltopdf_cli::convert(&converter, cli.common.log_level(), &output) {
+    let done = wkhtmltopdf_cli::convert(&converter, cli.common.log_level(), &output);
+    if let Ok(Some(message)) | Err(message) = done {
         eprintln!("{message}");
         std::process::exit(1);
     }

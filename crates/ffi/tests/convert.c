@@ -101,6 +101,7 @@ static int convert_pdf(const char *html, const char *output, char **settings) {
 	wkhtmltopdf_set_finished_callback(c, pdf_finished);
 	wkhtmltopdf_add_object(c, object, html);
 	ok = wkhtmltopdf_convert(c);
+	fprintf(stderr, "HTTP error code: %d\n", wkhtmltopdf_http_error_code(c));
 	size = wkhtmltopdf_get_output(c, &data);
 	write_file(output, data, size);
 	wkhtmltopdf_destroy_converter(c);
@@ -126,6 +127,7 @@ static int convert_image(const char *html, const char *output, char **settings) 
 	wkhtmltoimage_set_warning_callback(c, image_warning);
 	wkhtmltoimage_set_finished_callback(c, image_finished);
 	ok = wkhtmltoimage_convert(c);
+	fprintf(stderr, "HTTP error code: %d\n", wkhtmltoimage_http_error_code(c));
 	size = wkhtmltoimage_get_output(c, &data);
 	write_file(output, data, size);
 	wkhtmltoimage_destroy_converter(c);

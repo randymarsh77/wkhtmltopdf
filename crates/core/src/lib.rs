@@ -11,6 +11,7 @@ mod devtools;
 pub mod file_access;
 pub mod http;
 pub mod io;
+pub mod load_error;
 pub mod options;
 pub mod proxy;
 pub mod renderer;
@@ -21,6 +22,7 @@ pub mod webkit;
 pub use appearance::Appearance;
 pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use file_access::FileAccess;
+pub use load_error::{LoadError, LoadErrors};
 pub use proxy::ProxyServer;
 pub use renderer::{
     HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
@@ -45,6 +47,12 @@ pub enum ConvertError {
     Render(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// In the words of the original, which people look for.
+    #[error(
+        "Failed loading page {} (sometimes it will work just to ignore this error with \
+         --load-error-handling ignore)", .0.url
+    )]
+    Load(LoadError),
 }
 
 /// Progress information emitted during a conversion.
@@ -73,6 +81,12 @@ pub trait Converter {
     /// Unlike [`Converter::warnings`], which tells what is known before, these
     /// depend on the pages.
     fn page_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The pages of the last conversion that did not load, or that a server answered
+    /// with an error, whether or not there is a document.
+    fn load_errors(&self) -> Vec<LoadError> {
         Vec::new()
     }
 }

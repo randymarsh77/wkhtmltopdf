@@ -268,6 +268,7 @@ mod tests {
             scale: 0.5,
             facts: None,
             warnings: Vec::new(),
+            load_error: None,
         };
         let mut sheet = Sheet::load(&printed).expect("a PDF");
         assert_eq!(sheet.page_count(), 1);

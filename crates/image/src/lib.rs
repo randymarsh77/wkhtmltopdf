@@ -14,16 +14,17 @@ use std::path::Path;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use thiserror::Error;
-use wkhtmltopdf_core::io::PageSource;
+use wkhtmltopdf_core::io::{temporary_page, PageSource};
+use wkhtmltopdf_core::load_error::{for_empty_page, EMPTY_PAGE};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
 };
 use wkhtmltopdf_core::ChromeRenderer;
 use wkhtmltopdf_core::{
-    Appearance, ConvertError, Converter, FileAccess, HeadlessRenderer, PageRequests, PageWarnings,
-    Renderer, UserStyles,
+    Appearance, ConvertError, Converter, FileAccess, HeadlessRenderer, HtmlInput, LoadError,
+    LoadErrors, PageRequests, PageWarnings, RenderError, RenderedPage, Renderer, UserStyles,
 };
-use wkhtmltopdf_settings::{ImageGlobal, RenderBackend};
+use wkhtmltopdf_settings::{ImageGlobal, LoadPage, RenderBackend};
 
 // ---------------------------------------------------------------------------
 // Public error type
@@ -45,6 +46,7 @@ pub struct ImageConverter {
     settings: ImageGlobal,
     backend: RenderBackend,
     page_warnings: PageWarnings,
+    load_errors: LoadErrors,
     user_styles: UserStyles,
 }
 
@@ -55,6 +57,7 @@ impl ImageConverter {
             settings,
             backend: RenderBackend::default(),
             page_warnings: PageWarnings::default(),
+            load_errors: LoadErrors::default(),
             user_styles: UserStyles::default(),
         }
     }
@@ -65,6 +68,7 @@ impl ImageConverter {
             settings,
             backend,
             page_warnings: PageWarnings::default(),
+            load_errors: LoadErrors::default(),
             user_styles: UserStyles::default(),
         }
     }
@@ -75,6 +79,58 @@ impl ImageConverter {
         match self.backend {
             RenderBackend::Printpdf => RenderBackend::Qt,
             backend => backend,
+        }
+    }
+
+    /// Take a picture of a page.  A height of 0 takes all of it.
+    fn render(
+        &self,
+        input: &HtmlInput,
+        load: &LoadPage,
+        (width, height): (i32, i32),
+    ) -> Result<RenderedPage, RenderError> {
+        let web = &self.settings.web;
+        let files = FileAccess::from_settings(load);
+        let requests = PageRequests::from_settings(load);
+        let appearance = Appearance::from_settings(web, load, &self.user_styles);
+        self.page_warnings.add_new(&appearance.warnings);
+        match self.engine() {
+            RenderBackend::Chrome => {
+                let mut renderer = ChromeRenderer::new();
+                renderer.files = files;
+                renderer.requests = requests;
+                renderer.appearance = appearance;
+                renderer.enable_javascript = web.enable_javascript;
+                renderer.run_scripts = load.run_script.clone();
+                renderer.window_status = load.window_status.clone();
+                renderer.js_delay = load.js_delay;
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
+                renderer.smart_width = self.settings.smart_width;
+                renderer.render(input)
+            }
+            RenderBackend::Webkit => {
+                let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
+                renderer.files = files;
+                renderer.requests = requests;
+                renderer.appearance = appearance;
+                renderer.enable_javascript = web.enable_javascript;
+                renderer.run_scripts = load.run_script.clone();
+                renderer.window_status = load.window_status.clone();
+                renderer.js_delay = load.js_delay;
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
+                renderer.smart_width = self.settings.smart_width;
+                renderer.render(input)
+            }
+            RenderBackend::Qt | RenderBackend::Printpdf => {
+                let mut renderer = HeadlessRenderer::from_settings(web, load)?;
+                renderer.appearance = appearance;
+                renderer.viewport_width = width;
+                renderer.viewport_height = height;
+                renderer.smart_width = self.settings.smart_width;
+                renderer.render(input)
+            }
         }
     }
 
@@ -104,6 +160,7 @@ impl Converter for ImageConverter {
         })?;
 
         self.page_warnings.clear();
+        self.load_errors.clear();
         self.user_styles.clear();
 
         // Render the HTML to a PNG screenshot via the headless browser,
@@ -114,57 +171,23 @@ impl Converter for ImageConverter {
         let given = |side: Option<i32>| side.filter(|side| *side > 0);
         let width = given(self.settings.screen_width).unwrap_or(1024);
         let height = given(self.settings.screen_height).unwrap_or(0);
-        let (web, load) = (&self.settings.web, &self.settings.load_page);
-        let files = FileAccess::from_settings(load);
-        let requests = PageRequests::from_settings(load);
-        let appearance = Appearance::from_settings(web, load, &self.user_styles);
-        self.page_warnings.add(&appearance.warnings);
-        let rendered = match self.engine() {
-            RenderBackend::Chrome => {
-                let mut renderer = ChromeRenderer::new();
-                renderer.files = files;
-                renderer.requests = requests;
-                renderer.appearance = appearance;
-                renderer.enable_javascript = web.enable_javascript;
-                renderer.run_scripts = load.run_script.clone();
-                renderer.window_status = load.window_status.clone();
-                renderer.js_delay = load.js_delay;
-                renderer.viewport_width = width;
-                renderer.viewport_height = height;
-                renderer.smart_width = self.settings.smart_width;
-                renderer
-                    .render(page.input())
-                    .map_err(|e| ConvertError::Render(e.to_string()))?
+        let load = &self.settings.load_page;
+        let rendered = match self.render(page.input(), load, (width, height)) {
+            Err(RenderError::LoadFailed(error)) => {
+                // There is a picture, whether the page is skipped or ignored.
+                let handling = load.load_error_handling;
+                self.load_errors
+                    .handle(&error, handling, &self.page_warnings)?;
+                let file = temporary_page(&mut EMPTY_PAGE.as_bytes())?;
+                let input = HtmlInput::File(file.to_path_buf());
+                self.render(&input, &for_empty_page(load), (width, height))
             }
-            RenderBackend::Webkit => {
-                let mut renderer = wkhtmltopdf_core::WebkitRenderer::new();
-                renderer.files = files;
-                renderer.requests = requests;
-                renderer.appearance = appearance;
-                renderer.enable_javascript = web.enable_javascript;
-                renderer.run_scripts = load.run_script.clone();
-                renderer.window_status = load.window_status.clone();
-                renderer.js_delay = load.js_delay;
-                renderer.viewport_width = width;
-                renderer.viewport_height = height;
-                renderer.smart_width = self.settings.smart_width;
-                renderer
-                    .render(page.input())
-                    .map_err(|e| ConvertError::Render(e.to_string()))?
-            }
-            RenderBackend::Qt | RenderBackend::Printpdf => {
-                let mut renderer = HeadlessRenderer::from_settings(web, load)
-                    .map_err(|e| ConvertError::Render(e.to_string()))?;
-                renderer.appearance = appearance;
-                renderer.viewport_width = width;
-                renderer.viewport_height = height;
-                renderer.smart_width = self.settings.smart_width;
-                renderer
-                    .render(page.input())
-                    .map_err(|e| ConvertError::Render(e.to_string()))?
-            }
+            rendered => rendered,
         };
-
+        let rendered = rendered.map_err(|e| ConvertError::Render(e.to_string()))?;
+        if let Some(error) = &rendered.load_error {
+            self.load_errors.add(error);
+        }
         self.page_warnings.add(&rendered.warnings);
 
         // Decode the PNG bytes returned by the renderer.
@@ -190,6 +213,10 @@ impl Converter for ImageConverter {
 
     fn page_warnings(&self) -> Vec<String> {
         self.page_warnings.to_vec()
+    }
+
+    fn load_errors(&self) -> Vec<LoadError> {
+        self.load_errors.to_vec()
     }
 }
 

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::appearance::Appearance;
 use crate::file_access::FileGuard;
+use crate::load_error::LoadError;
 use crate::proxy::{ProxyServer, LOGIN_URL};
 use crate::renderer::{AfterLoad, RenderError, PAGE_SIZE_SCRIPT};
 use crate::requests::Requests;
@@ -60,8 +61,15 @@ pub(crate) struct ChromePage<'a> {
     main_frame: Value,
     /// The main frame's document that is not there any more, or not yet.
     blank_document: Value,
+    /// What was asked for.
+    url: String,
     /// The page has fired its load event.
     is_loaded: bool,
+    /// The request that the page came with, its URL and what the server answered: 200
+    /// for a file.  Null before that.
+    answer: Value,
+    /// Why the rest of the page does not come, if it does not.
+    interruption: Option<String>,
     has_crashed: bool,
     enable_javascript: bool,
     appearance: &'a Appearance,
@@ -175,7 +183,10 @@ impl<'a> ChromePage<'a> {
             frame_sessions: Vec::new(),
             main_frame: Value::Null,
             blank_document: Value::Null,
+            url: String::new(),
             is_loaded: false,
+            answer: Value::Null,
+            interruption: None,
             has_crashed: false,
             enable_javascript,
             appearance,
@@ -195,6 +206,9 @@ impl<'a> ChromePage<'a> {
         page.session = session["sessionId"].as_str().map(String::from);
         page.call("Page.enable", json!({}))?;
         page.call("Inspector.enable", json!({}))?;
+        // To know what the server answers.  Nobody asks for what it sent.
+        let nothing = json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0 });
+        page.call("Network.enable", nothing)?;
         let frames = page.call("Page.getFrameTree", json!({}))?;
         let frame = &frames["frameTree"]["frame"];
         page.main_frame = frame["id"].clone();
@@ -212,6 +226,32 @@ impl<'a> ChromePage<'a> {
         [requests, self.files.warnings(), self.script_errors.clone()].concat()
     }
 
+    /// The error that the page is there for, if the server sent one.  The page can have
+    /// gone elsewhere since it was loaded.
+    pub(crate) fn load_error(&self) -> Option<LoadError> {
+        let url = self.answer["url"].as_str().unwrap_or(&self.url);
+        LoadError::of_answer(url, self.answer["status"].as_i64()?)
+    }
+
+    /// The error for a page that is not there.
+    fn not_loaded(&self, message: impl Into<String>) -> RenderError {
+        let answered = self.load_error();
+        RenderError::LoadFailed(LoadError {
+            status: answered.and_then(|error| error.status),
+            url: self.url.clone(),
+            message: message.into(),
+        })
+    }
+
+    /// The same when a server or a proxy wants another password.
+    fn no_login(&self, message: String, from_proxy: bool) -> RenderError {
+        RenderError::LoadFailed(LoadError {
+            status: Some(if from_proxy { 407 } else { 401 }),
+            url: self.url.clone(),
+            message,
+        })
+    }
+
     /// Choose whose styles apply, `screen` or `print`, also when it prints.
     pub(crate) fn set_media_type(&mut self, media: &str) -> Result<(), RenderError> {
         self.call("Emulation.setEmulatedMedia", json!({ "media": media }))?;
@@ -220,6 +260,7 @@ impl<'a> ChromePage<'a> {
 
     /// Load a page, and do `then` in it.
     pub(crate) fn load(&mut self, url: &str, then: &AfterLoad) -> Result<(), RenderError> {
+        self.url = url.into();
         if !self.sends_cookies_itself() {
             self.add_cookies(url)?;
         }
@@ -230,17 +271,22 @@ impl<'a> ChromePage<'a> {
             self.call_with_timeout("Page.navigate", json!({ "url": url }), LOAD_TIMEOUT)?;
         if let Some(error) = result["errorText"].as_str() {
             if error == "net::ERR_INVALID_AUTH_CREDENTIALS" {
-                return Err(failed(Requests::login_failed(url, false)));
+                return Err(self.no_login(Requests::login_failed(url, false), false));
             }
-            return Err(failed(format!("could not load {url}: {error}")));
+            if error == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
+                // That is when the server sent nothing to show.
+                return Err(self.not_loaded(""));
+            }
+            return Err(self.not_loaded(error));
         }
         let deadline = Instant::now() + LOAD_TIMEOUT;
         while !self.is_loaded {
+            if let Some(error) = self.interruption.take() {
+                return Err(self.not_loaded(error));
+            }
             if self.next_message(deadline)?.is_none() {
-                return Err(failed(format!(
-                    "{url} did not load in {} seconds",
-                    LOAD_TIMEOUT.as_secs()
-                )));
+                let seconds = LOAD_TIMEOUT.as_secs();
+                return Err(self.not_loaded(format!("it took longer than {seconds} seconds")));
             }
         }
         for script in then.run_scripts {
@@ -539,6 +585,25 @@ impl<'a> ChromePage<'a> {
             {
                 self.is_loaded = true;
             }
+            Some("Network.responseReceived")
+                if parameters["type"] == "Document"
+                    && parameters["frameId"] == self.main_frame =>
+            {
+                let response = &parameters["response"];
+                self.answer = json!({
+                    "request": parameters["requestId"],
+                    "url": response["url"],
+                    "status": response["status"],
+                });
+            }
+            // It is canceled when the page goes elsewhere.
+            Some("Network.loadingFailed")
+                if parameters["requestId"] == self.answer["request"]
+                    && parameters["canceled"] != true =>
+            {
+                let error = parameters["errorText"].as_str().unwrap_or_default();
+                self.interruption = Some(error.into());
+            }
             // Nobody is there to answer, so accept what the page suggests.
             Some("Page.javascriptDialogOpening") => {
                 let answer = json!({ "accept": true, "promptText": parameters["defaultPrompt"] });
@@ -680,14 +745,14 @@ impl<'a> ChromePage<'a> {
         let Some((username, password)) = login else {
             if proxy.is_some() {
                 // Nothing would load.
-                return Err(failed(login_failed(false)));
+                return Err(self.no_login(login_failed(false), from_proxy));
             }
             return Ok(json!({ "response": "Default" }));
         };
         // A server behind a proxy can want one too.
         let id = (session.clone(), parameters["requestId"].clone(), from_proxy);
         if self.logins.contains(&id) {
-            return Err(failed(login_failed(true)));
+            return Err(self.no_login(login_failed(true), from_proxy));
         }
         self.logins.push(id);
         Ok(json!({
