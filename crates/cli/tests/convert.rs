@@ -4226,6 +4226,57 @@ fn a_proxy_gets_its_password() {
     }
 }
 
+/// WebKit looks at the SDK that a program was built with.  With an older one, as the flake
+/// has, it does not ask the program for the password of a proxy.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_proxy_gets_its_password_whatever_the_sdk() {
+    if !backends().iter().any(|backend| backend == "webkit") {
+        return;
+    }
+    let pages = Pages::new();
+    let binary = pages.output("wkhtmltopdf");
+    let mut system_tool = Command::new("/usr/bin/vtool");
+    // The SDK of the flake would be the wrong one for the tools of Xcode.
+    system_tool
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT");
+    let marked = system_tool
+        .args(["-set-build-version", "macos", "14.0", "14.4", "-replace"])
+        .arg("-output")
+        .args([&binary, Path::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))])
+        .status()
+        .expect("run vtool");
+    assert!(marked.success());
+    // It is another program now, which needs another signature.
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&binary)
+        .status()
+        .expect("run codesign");
+    assert!(signed.success());
+
+    let proxy = TestProxy::new(true);
+    let local = pages.add("page.html", "<p>Text</p><img src='http://a.example/a.svg'>");
+    let local = local.to_str().expect("a path");
+    for page in [THE_PAGE, local] {
+        for (login, problem) in [
+            ("me:secret@", None),
+            ("me:wrong@", Some("refused the username")),
+            ("", Some("wants a username")),
+        ] {
+            let address = format!("{login}{}", proxy.address);
+            let args = ["--backend", "webkit", "--proxy", &address, page];
+            let binary = binary.to_str().expect("a path");
+            let output = run(binary, &args, &[&pages.output("out.pdf")]);
+            let messages = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), problem.is_none(), "{messages}");
+            assert!(messages.contains(problem.unwrap_or("")), "{messages}");
+            assert_eq!(proxy.take().is_empty(), problem.is_some(), "{page}");
+        }
+    }
+}
+
 #[test]
 fn hosts_can_be_asked_without_the_proxy() {
     let proxy = TestProxy::new(false);
