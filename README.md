@@ -290,8 +290,9 @@ pages in frames.  This differs from the original, which blocks them by default.
   the others.  It can be given more than once.
 * `--enable-local-file-access` allows every file, also with `--allow`.
 
-`chrome` and `qt` name the files that they block, on stderr.  `webkit` cannot.
-It also follows a symbolic link in an allowed folder to a file outside of it,
+`chrome` and `qt` name the files that they block, on stderr.  `webkit` names them on
+macOS, except for those that style sheets and scripts ask for, and on Linux it cannot.
+`webkit` also follows a symbolic link in an allowed folder to a file outside of it,
 which `chrome`, `qt` and the original do not.
 
 With `qt`, the scripts of a local page can also read the files that it can use,
