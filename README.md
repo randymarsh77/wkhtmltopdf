@@ -108,6 +108,7 @@ is not given.
 | What is on `localhost` never comes through the proxy | `webkit` on macOS, `qt` |
 | Pages of `http` need a proxy that allows `CONNECT` to their port, which many allow for `https` only | `webkit` on macOS |
 | `--proxy` needs macOS 14 | `webkit` on macOS |
+| It can take a minute to say that a proxy refuses the password, in a program built with an SDK older than that of macOS 15 | `webkit` on macOS |
 | A local page is printed without its pictures when the proxy wants a password and none is given, and each is named as one that did not load | `chrome`, `qt` |
 
 `chrome` and `qt` ask a proxy with a password for `http://wkhtmltopdf.invalid/` before

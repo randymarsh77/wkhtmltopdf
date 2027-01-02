@@ -514,9 +514,9 @@ fn extra_scripts_run_before_the_delay() {
     // So what they start can finish.
     let args = [
         "--run-script",
-        "const words = ['Extra']; setTimeout(() => p.textContent = words.join(''), 100)",
+        "const words = ['Extra']; d.style.background = '#0f0'",
         "--run-script",
-        "words.push('Words'); d.style.background = '#0f0'",
+        "words.push('Words'); setTimeout(() => p.textContent = words.join(''), 100)",
         "--javascript-delay",
         "1000",
     ];
@@ -4223,6 +4223,57 @@ fn a_proxy_gets_its_password() {
         let message = format!("the proxy {} wants a username", proxy.address);
         assert!(messages.contains(&message), "{backend}: {messages}");
         assert!(proxy.take().is_empty(), "{backend}");
+    }
+}
+
+/// WebKit looks at the SDK that a program was built with.  With one before macOS 15, as
+/// the flake has, it does not ask the program for the password of a proxy.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_proxy_gets_its_password_whatever_the_sdk() {
+    if !backends().iter().any(|backend| backend == "webkit") {
+        return;
+    }
+    let pages = Pages::new();
+    let binary = pages.output("wkhtmltopdf");
+    let mut system_tool = Command::new("/usr/bin/vtool");
+    // The SDK of the flake would be the wrong one for the tools of Xcode.
+    system_tool
+        .env_remove("DEVELOPER_DIR")
+        .env_remove("SDKROOT");
+    let marked = system_tool
+        .args(["-set-build-version", "macos", "14.0", "14.4", "-replace"])
+        .arg("-output")
+        .args([&binary, Path::new(env!("CARGO_BIN_EXE_wkhtmltopdf"))])
+        .status()
+        .expect("run vtool");
+    assert!(marked.success());
+    // It is another program now, which needs another signature.
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&binary)
+        .status()
+        .expect("run codesign");
+    assert!(signed.success());
+
+    let proxy = TestProxy::new(true);
+    let local = pages.add("page.html", "<p>Text</p><img src='http://a.example/a.svg'>");
+    let local = local.to_str().expect("a path");
+    // The last two can take a minute each.
+    for (page, login, problem) in [
+        (THE_PAGE, "me:secret@", None),
+        (local, "me:secret@", None),
+        (THE_PAGE, "me:wrong@", Some("refused the username")),
+        (local, "", Some("wants a username")),
+    ] {
+        let address = format!("{login}{}", proxy.address);
+        let args = ["--backend", "webkit", "--proxy", &address, page];
+        let binary = binary.to_str().expect("a path");
+        let output = run(binary, &args, &[&pages.output("out.pdf")]);
+        let messages = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), problem.is_none(), "{messages}");
+        assert!(messages.contains(problem.unwrap_or("")), "{messages}");
+        assert_eq!(proxy.take().is_empty(), problem.is_some(), "{page}");
     }
 }
 

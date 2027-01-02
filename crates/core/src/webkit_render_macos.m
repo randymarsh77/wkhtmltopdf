@@ -83,6 +83,18 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
     return NO;
 }
 
+/* Whether a proxy wants another password, or one at all.  WebKit says so in an error
+ * when it does not ask the delegate. */
+static BOOL is_refused_by_proxy(NSError *error) {
+    for (; error; error = error.userInfo[NSUnderlyingErrorKey]) {
+        if ([error.domain isEqualToString:NSPOSIXErrorDomain] &&
+            error.code == EAUTH) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @implementation WKRenderDelegate
 {
     /* Make ivars package-visible so spin_runloop_until can
@@ -96,6 +108,22 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
     self.missingParts = [NSMutableString string];
     self.missingUrls  = [NSMutableSet set];
     return self;
+}
+
+/* Without the proxy nothing would load. */
+- (void)failForProxy {
+    const WkProxy *proxy = &self.requests->proxy;
+    self.loginError = @(proxy->username ? proxy->refused_password
+                                        : proxy->wants_password);
+    self.status     = 407;
+    self.loadFailed = YES;
+    self.loadDone   = YES;
+}
+
+- (BOOL)endsAtProxy:(NSError *)error {
+    BOOL isRefused = self.requests->proxy.url && is_refused_by_proxy(error);
+    if (isRefused) [self failForProxy];
+    return isRefused;
 }
 
 - (void)addMissing:(NSString *)url
@@ -150,6 +178,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
             resourceLoad:(NSObject *)load
     didCompleteWithError:(NSError *)error
                 response:(NSURLResponse *)response {
+    if ([self endsAtProxy:error]) return;
     /* Errors of other domains are for what WebKit does not let the page use, such
      * as a script that is for the pages of another server only. */
     if (![error.domain isEqualToString:NSURLErrorDomain] ||
@@ -220,6 +249,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
 - (void)webView:(WKWebView *)webView
     didFailNavigation:(WKNavigation *)navigation
             withError:(NSError *)error {
+    if ([self endsAtProxy:error]) return;
     self.loadError = error;
     self.loadFailed = YES;
     self.loadDone = YES;
@@ -228,6 +258,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
 - (void)webView:(WKWebView *)webView
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
+    if ([self endsAtProxy:error]) return;
     self.loadError = error;
     self.loadFailed = YES;
     self.loadDone = YES;
@@ -254,12 +285,7 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
                               persistence:NSURLCredentialPersistenceForSession]);
             return;
         }
-        /* Nothing would load. */
-        self.loginError = @(proxy->username ? proxy->refused_password
-                                            : proxy->wants_password);
-        self.status     = 407;
-        self.loadFailed = YES;
-        self.loadDone = YES;
+        [self failForProxy];
         answer(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
         return;
     }
@@ -408,8 +434,9 @@ static int set_proxy(WKWebsiteDataStore *store, const WkProxy *proxy) {
         nw_proxy_config_t config =
             proxy->is_socks ? nw_proxy_config_create_socksv5(endpoint)
                             : nw_proxy_config_create_http_connect(endpoint, NULL);
-        if (proxy->is_socks && proxy->username) {
-            /* Nobody asks for it later.  One of HTTP does: see the delegate. */
+        if (proxy->username) {
+            /* Nobody asks for it later with SOCKS.  With HTTP, WebKit asks the delegate
+             * only in programs that were built with the SDK of macOS 15 or newer. */
             nw_proxy_config_set_username_and_password(config, proxy->username,
                                                       proxy->password);
         }
@@ -656,6 +683,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     give_answer(delegate, out_answer);
 
     if (!delegate.loadDone) {
+        out_answer->timed_out = 1;
         snprintf(wk_err_buf, sizeof(wk_err_buf),
                  "it took longer than 60 seconds");
         return WK_ERR_LOAD;
@@ -742,7 +770,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
         *out_is_wide = 0;
         *out_facts = NULL;
         *out_unread = NULL;
@@ -1003,7 +1031,7 @@ int wk_render_png(const char *url,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
         *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 

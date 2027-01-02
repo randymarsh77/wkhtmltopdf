@@ -188,6 +188,8 @@ typedef struct {
      * rendered: a line for each, with what the server answered as above, the URL and
      * what else there is to say about it, and tabs between them.  Freed like url. */
     char  *missing_parts;
+    /* On macOS, whether the page did not load in time.  0 elsewhere. */
+    int    timed_out;
 } WkAnswer;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */

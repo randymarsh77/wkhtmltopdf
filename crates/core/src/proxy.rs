@@ -75,6 +75,61 @@ impl ProxyServer {
         others.map(warning).collect()
     }
 
+    /// Whether it wants another password, or one at all, for a URL or for what a page
+    /// without a server loads.  One of SOCKS is not asked.
+    ///
+    /// This is for when an engine only waits: see `webkit::check`.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn refuses_login(&self, url: &str) -> bool {
+        !self.is_socks
+            && self.ask_for_tunnel(url).is_ok_and(|answer| {
+                let answer = answer.to_ascii_lowercase();
+                let is_refused = answer.split(' ').nth(1) == Some("407");
+                // There are other ways to give it a password, which an engine may know.
+                is_refused
+                    && (self.login.is_none() || answer.contains("\nproxy-authenticate: basic"))
+            })
+    }
+
+    /// What it answers, without a body.
+    #[cfg(any(test, target_os = "macos"))]
+    fn ask_for_tunnel(&self, url: &str) -> std::io::Result<String> {
+        use std::io::{BufRead, BufReader, Error, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::Duration;
+
+        use base64::Engine as _;
+
+        let read = |url| {
+            let url = url::Url::parse(url).ok()?;
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        };
+        let server = read(url).or_else(|| read(LOGIN_URL)).unwrap_or_default();
+        let mut request = format!("CONNECT {server} HTTP/1.1\r\nHost: {server}\r\n");
+        if let Some((username, password)) = &self.login {
+            let login = format!("{username}:{password}");
+            let login = base64::engine::general_purpose::STANDARD.encode(login);
+            request += &format!("Proxy-Authorization: Basic {login}\r\n");
+        }
+        request += "\r\n";
+
+        let patience = Duration::from_secs(5);
+        let mut addresses = (self.host.as_str(), self.port).to_socket_addrs()?;
+        let connections = addresses.find_map(|ip| TcpStream::connect_timeout(&ip, patience).ok());
+        let mut stream = connections.ok_or_else(|| Error::other("no connection"))?;
+        stream.set_read_timeout(Some(patience))?;
+        stream.write_all(request.as_bytes())?;
+        let lines = BufReader::new(stream).lines();
+        let lines = lines
+            .take(100)
+            .take_while(|line| !matches!(line, Ok(line) if line.is_empty()));
+        Ok(lines.collect::<Result<Vec<_>, _>>()?.join("\n"))
+    }
+
     /// For the user, when it wants another password, or one at all.
     pub(crate) fn login_failed(&self, is_refused: bool) -> String {
         Requests::login_failed(&format!("the proxy {}", self.address()), is_refused)
@@ -147,5 +202,41 @@ mod tests {
         assert_eq!(proxy.bypassed_hosts(), names);
         assert_eq!(proxy.warnings().len(), hosts.len() - names.len());
         assert!(proxy.warnings()[0].contains("*.example.com"));
+    }
+
+    #[test]
+    fn a_proxy_says_whether_it_takes_the_password() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // It wants `me:secret`, in the way that it is told.
+        let refuses = |login: &str, scheme: &'static str, url: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            let address = listener.local_addr().expect("its address");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                let lines = BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.expect("a line"));
+                let lines: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+                let login = "Proxy-Authorization: Basic bWU6c2VjcmV0";
+                let answer = if lines.iter().any(|line| line == login) {
+                    "HTTP/1.1 200 OK\r\n\r\n".into()
+                } else {
+                    format!("HTTP/1.1 407 No\r\nProxy-Authenticate: {scheme} realm=x\r\n\r\n")
+                };
+                stream.write_all(answer.as_bytes()).expect("an answer");
+                lines[0].clone()
+            });
+            let proxy = proxy(&format!("{login}{address}"), &[]).expect("a proxy");
+            (proxy.refuses_login(url), server.join().expect("a request"))
+        };
+
+        let page = "https://[::1]/a";
+        let asked = "CONNECT [::1]:443 HTTP/1.1".to_owned();
+        assert_eq!(refuses("me:secret@", "Basic", page), (false, asked.clone()));
+        assert_eq!(refuses("me:wrong@", "Basic", page), (true, asked.clone()));
+        assert_eq!(refuses("me:wrong@", "Digest", page), (false, asked));
+        let asked = "CONNECT wkhtmltopdf.invalid:80 HTTP/1.1".to_owned();
+        assert_eq!(refuses("", "Digest", "file:///a.html"), (true, asked));
     }
 }
