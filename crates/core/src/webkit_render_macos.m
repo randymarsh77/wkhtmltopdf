@@ -591,6 +591,23 @@ static int after_load(WKWebView *webView, WKRenderDelegate *delegate,
     return delegate.crashed ? page_crashed() : WK_OK;
 }
 
+/* ── The window of a page ────────────────────────────────────────────────── */
+
+/* It is never on the screen, and says that it is.  WebKit takes a page for hidden
+ * otherwise: no animation gets past its first frame, requestAnimationFrame never
+ * calls back, and timers run about five times a second. */
+@interface WKPageWindow : NSWindow
+@end
+
+@implementation WKPageWindow
+- (BOOL)isVisible {
+    return YES;
+}
+- (NSWindowOcclusionState)occlusionState {
+    return NSWindowOcclusionStateVisible;
+}
+@end
+
 /* ── Load a URL into a WKWebView and wait for it to finish ───────────────  */
 
 static int add_cookies(WKWebView *webView, const WkRequests *requests) {
@@ -850,8 +867,7 @@ int wk_open_pdf(const char *url, const WkPdfOptions *options,
          * own, and would cover the page.  There is no public name for this. */
         [webView setValue:@NO forKey:@"drawsBackground"];
 
-        /* Hidden window so the compositing layer is active. */
-        NSWindow *window = [[NSWindow alloc]
+        NSWindow *window = [[WKPageWindow alloc]
             initWithContentRect:frame
                       styleMask:NSWindowStyleMaskBorderless
                         backing:NSBackingStoreBuffered
@@ -1011,7 +1027,7 @@ int wk_print_pdf(WkPdfPage *handle,
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 /* Pictures have one pixel for each CSS pixel, whatever the screen has. */
-@interface WKPictureWindow : NSWindow
+@interface WKPictureWindow : WKPageWindow
 @end
 
 @implementation WKPictureWindow

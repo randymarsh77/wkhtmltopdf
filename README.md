@@ -172,6 +172,10 @@ original does:
 Headers, footers and the table of contents only get the last step.  With
 `--disable-javascript`, no scripts run at all, and only the last step is left.
 
+Animations run until then, and the document shows how far they came.  If a chart is
+drawn only in part, or something has not faded in yet, give it more time with
+`--javascript-delay`.
+
 ### Appearance
 
 These work with the browser engines, also for HTML headers and footers and the table of

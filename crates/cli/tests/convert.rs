@@ -346,6 +346,39 @@ fn scripts_of_the_page_run() {
     }
 }
 
+/// An engine that takes the page for hidden leaves animations at their start, where
+/// much of a page that fades in cannot be seen.
+#[test]
+fn animations_run() {
+    let body = "<style>\
+         @keyframes turn { from { background: #f00 } to { background: #00f } }\
+         div { height: 100px; background: #f00 }\
+         #css { animation: turn .3s forwards }\
+         </style><div id=css></div><div id=script></div><p id=p></p><script>\
+         const say = (word) => p.append(word + ' ');\
+         say(document.visibilityState);\
+         css.onanimationend = () => say('turned');\
+         let frames = 0;\
+         const draw = () => {\
+           if (++frames < 10) return requestAnimationFrame(draw);\
+           script.style.background = '#00f';\
+           say('drawn');\
+         };\
+         draw()</script>";
+    let args = ["--javascript-delay", "2000"];
+    for backend in backends() {
+        let text = text(&page_pdf(&backend, &args, body), 1);
+        for word in ["visible", "turned", "drawn"] {
+            assert!(text.contains(word), "{backend}: {word} is not in {text}");
+        }
+        let picture = page_png(&backend, &args, body);
+        for y in [58, 158] {
+            let colour = picture.get_pixel(100, y);
+            assert!(is_near(colour, [0, 0, 255]), "{backend}: {colour:?} at {y}");
+        }
+    }
+}
+
 #[test]
 fn a_picture_shows_the_page() {
     for backend in backends() {
@@ -1538,8 +1571,7 @@ fn html_headers_and_footers_get_the_names_in_their_url() {
 fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
     const PAGES: u32 = 12;
     const DELAY: Duration = Duration::from_secs(3);
-    // Every one of them has to get its time, whichever is printed first.  A page
-    // that the engine takes for hidden runs no animations.
+    // Every one of them has to get its time, whichever is printed first.
     let script = |name: &str| {
         format!(
             "<p id=p></p><script>\
@@ -1547,14 +1579,12 @@ fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
              let frames = 0;\
              const count = () => {{ frames += 1; requestAnimationFrame(count) }};\
              count();\
-             setTimeout(() => p.textContent = '{name}' + page + (frames > 1 ? 'ok' : 'hidden'),\
+             const isShown = () => frames > 1 && !document.hidden;\
+             setTimeout(() => p.textContent = '{name}' + page + (isShown() ? 'ok' : 'hidden'),\
                         2500)</script>"
         )
     };
     for backend in backends() {
-        // On macOS, webkit does not run them in any page.
-        let runs_animations = backend != "webkit" || cfg!(not(target_os = "macos"));
-        let end = if runs_animations { "ok" } else { "hidden" };
         let pages = Pages::new();
         let style = "<style>p { break-after: page } p:last-child { break-after: auto }</style>";
         let body: String = (1..=PAGES).map(|page| format!("<p>P{page}</p>")).collect();
@@ -1599,10 +1629,10 @@ fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
         assert_eq!(doc.get_pages().len(), PAGES as usize + 1, "{backend}");
         for page in 1..=PAGES {
             assert_eq!(text(&doc, page), format!("P{page}"), "{backend}");
-            let expected = ["H", "F"].map(|name| format!("{name}{page}{end}"));
+            let expected = ["H", "F"].map(|name| format!("{name}{page}ok"));
             assert_eq!(bands(&doc, page), expected, "{backend}");
         }
-        let expected = [format!("H{}{end}", PAGES + 1)];
+        let expected = [format!("H{}ok", PAGES + 1)];
         assert_eq!(bands(&doc, PAGES + 1), expected, "{backend}");
 
         // Less than one after the other would take.
