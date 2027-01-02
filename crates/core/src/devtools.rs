@@ -1,4 +1,4 @@
-//! A page in headless Chrome, driven through the DevTools protocol.
+//! Pages in headless Chrome, driven through the DevTools protocol.
 //!
 //! Chrome's command line can print a page but not say how.  The protocol can:
 //! <https://chromedevtools.github.io/devtools-protocol/>.
@@ -12,7 +12,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -47,15 +48,208 @@ fn failed(message: impl Into<String>) -> RenderError {
     RenderError::RenderFailed(message.into())
 }
 
-/// A running Chrome with one page.  It ends when this is dropped.
-pub(crate) struct ChromePage<'a> {
-    chrome: Child,
-    /// To Chrome.  `None` once the pipe is closed.
-    commands: Option<Box<dyn Write>>,
-    /// From Chrome, read by a thread because a pipe has no timeouts.
-    messages: Receiver<Value>,
+/// A lock for what is whole whatever happened to another thread.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A running Chrome.  It ends when this is dropped.
+struct Chrome {
+    process: Child,
+    commands: Mutex<Commands>,
+    routes: Arc<Mutex<Routes>>,
+    /// Whether it knows that the proxy takes the password.
+    is_logged_in: Mutex<bool>,
+    /// Chrome's profile and its messages.  Removed after Chrome has ended.
+    directory: tempfile::TempDir,
+}
+
+/// What is sent to Chrome.
+struct Commands {
+    /// `None` once it is closed.
+    pipe: Option<Box<dyn Write + Send>>,
     last_id: u64,
+}
+
+/// Which page gets a message from Chrome.  Pages have numbers.
+#[derive(Default)]
+struct Routes {
+    /// What each page reads.  Chrome's pipe is read by a thread of its own.
+    pages: HashMap<u64, Sender<Value>>,
+    last_page: u64,
+    /// Who waits for the answer to a command, by its id.
+    commands: HashMap<u64, u64>,
+    /// Whose sessions they are, with those of the frames.
+    sessions: HashMap<String, u64>,
+    /// Who has opened a target.
+    targets: HashMap<String, u64>,
+    /// Nothing comes any more.
+    has_ended: bool,
+}
+
+impl Routes {
+    /// Hand a message to the page it is for.
+    fn pass_on(&mut self, message: Value) {
+        let parameters = &message["params"];
+        let of_session = |session: &Value| self.sessions.get(session.as_str()?).copied();
+        let page = match message["id"].as_u64() {
+            Some(id) => self.commands.remove(&id),
+            // What is about a session and comes from the browser does not belong to one.
+            None => of_session(&message["sessionId"]).or_else(|| {
+                let target = parameters["targetInfo"]["targetId"].as_str();
+                let of_target = target.and_then(|target| self.targets.get(target).copied());
+                of_session(&parameters["sessionId"]).or(of_target)
+            }),
+        };
+        let Some(page) = page else { return };
+        if let Some(session) = parameters["sessionId"].as_str() {
+            match message["method"].as_str() {
+                Some("Target.attachedToTarget") => {
+                    self.sessions.insert(session.to_owned(), page);
+                }
+                Some("Target.detachedFromTarget") => {
+                    self.sessions.remove(session);
+                }
+                _ => {}
+            }
+        }
+        if let Some(sender) = self.pages.get(&page) {
+            // It may be closing.
+            let _ = sender.send(message);
+        }
+    }
+
+    fn add_page(&mut self) -> (u64, Receiver<Value>) {
+        let (sender, messages) = channel();
+        self.last_page += 1;
+        if !self.has_ended {
+            self.pages.insert(self.last_page, sender);
+        }
+        (self.last_page, messages)
+    }
+
+    fn remove_page(&mut self, page: u64) {
+        self.pages.remove(&page);
+        self.commands.retain(|_, other| *other != page);
+        self.sessions.retain(|_, other| *other != page);
+        self.targets.retain(|_, other| *other != page);
+    }
+}
+
+impl Chrome {
+    fn start(
+        path: &Path,
+        no_sandbox: bool,
+        enable_javascript: bool,
+        appearance: &Appearance,
+        proxy: Option<&ProxyServer>,
+    ) -> Result<Self, RenderError> {
+        let directory = tempfile::tempdir()?;
+        let mut args = vec![
+            "--headless=new".to_string(),
+            "--disable-gpu".into(),
+            "--hide-scrollbars".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            // Do not ask for the user's keychain.
+            "--password-store=basic".into(),
+            "--use-mock-keychain".into(),
+            "--remote-debugging-pipe".into(),
+            format!("--user-data-dir={}", directory.path().display()),
+        ];
+        if no_sandbox {
+            args.push("--no-sandbox".into());
+        }
+        if let Some(proxy) = proxy {
+            args.extend(proxy_arguments(proxy)?);
+        }
+        if let Some(settings) = blink_settings(appearance, enable_javascript) {
+            write_preferences(&directory.path().join("Default"), appearance)?;
+            args.push(settings);
+        }
+        let stderr = File::create(directory.path().join("stderr"))?;
+        let (process, commands, responses) = spawn(path, &args, stderr).map_err(|e| {
+            RenderError::BackendUnavailable(format!(
+                "failed to run Chrome at '{}': {e}",
+                path.display()
+            ))
+        })?;
+
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let reader = Arc::clone(&routes);
+        std::thread::spawn(move || {
+            for message in BufReader::new(responses).split(0) {
+                let Ok(message) = message else { break };
+                let Ok(message) = serde_json::from_slice(&message) else {
+                    break;
+                };
+                lock(&reader).pass_on(message);
+            }
+            let mut routes = lock(&reader);
+            routes.has_ended = true;
+            routes.pages.clear();
+        });
+        Ok(Self {
+            process,
+            commands: Mutex::new(Commands {
+                pipe: Some(commands),
+                last_id: 0,
+            }),
+            routes,
+            is_logged_in: Mutex::new(false),
+            directory,
+        })
+    }
+
+    /// Send a command to a session, or to the browser if that is null.  `page` gets the
+    /// answer, which has the id that this returns.
+    fn send(
+        &self,
+        page: u64,
+        session: Value,
+        method: &str,
+        parameters: Value,
+    ) -> Result<u64, RenderError> {
+        let mut commands = lock(&self.commands);
+        commands.last_id += 1;
+        let id = commands.last_id;
+        let mut message = json!({ "id": id, "method": method, "params": parameters });
+        if !session.is_null() {
+            message["sessionId"] = session;
+        }
+        let mut message = message.to_string().into_bytes();
+        message.push(0);
+        lock(&self.routes).commands.insert(id, page);
+        let sent = match &mut commands.pipe {
+            Some(pipe) => pipe.write_all(&message).and_then(|()| pipe.flush()),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        };
+        sent.map(|()| id).map_err(|_| self.has_ended())
+    }
+
+    /// The error for a Chrome that is gone, with the last it had to say.
+    fn has_ended(&self) -> RenderError {
+        let mut stderr = Vec::new();
+        if let Ok(mut file) = File::open(self.directory.path().join("stderr")) {
+            // What was read counts, even when the rest cannot be.
+            let _ = file.read_to_end(&mut stderr);
+        }
+        let stderr = String::from_utf8_lossy(&stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let last = lines[lines.len().saturating_sub(10)..].join("\n");
+        failed(format!("Chrome ended unexpectedly: {last}"))
+    }
+}
+
+/// A page in a Chrome, which others can share.  It is closed when this is dropped, and
+/// Chrome ends with its last page.
+pub(crate) struct ChromePage<'a> {
+    chrome: Arc<Chrome>,
+    /// Which one this is: see [`Routes`].
+    number: u64,
+    messages: Receiver<Value>,
     step_timeout: Duration,
+    target: Value,
     session: Option<String>,
     /// Those of the frames with a process of their own.
     frame_sessions: Vec<Value>,
@@ -88,8 +282,6 @@ pub(crate) struct ChromePage<'a> {
     missing_parts: Vec<LoadError>,
     /// The scripts that failed, for the user.
     script_errors: Vec<String>,
-    /// Chrome's profile and its messages.  Removed after Chrome has ended.
-    directory: tempfile::TempDir,
 }
 
 impl<'a> ChromePage<'a> {
@@ -106,9 +298,11 @@ impl<'a> ChromePage<'a> {
         files: impl Fn() -> FileGuard,
     ) -> Result<Self, RenderError> {
         let start = |timeout| {
-            Self::start(
+            let proxy = requests.proxy.as_ref();
+            let chrome = Chrome::start(chrome, no_sandbox, enable_javascript, appearance, proxy)?;
+            let chrome = Arc::new(chrome);
+            Self::new(
                 chrome,
-                no_sandbox,
                 enable_javascript,
                 appearance,
                 requests,
@@ -124,65 +318,43 @@ impl<'a> ChromePage<'a> {
         Ok(page)
     }
 
-    fn start(
-        chrome: &Path,
-        no_sandbox: bool,
+    /// Open another empty page in the same Chrome.  Everything but these two is the same
+    /// for both.
+    pub(crate) fn opener<'b>(
+        &self,
+    ) -> impl Fn(&'b Requests, FileGuard) -> Result<ChromePage<'b>, RenderError> + Send + Sync
+    where
+        'a: 'b,
+    {
+        let (chrome, appearance) = (Arc::clone(&self.chrome), self.appearance);
+        let enable_javascript = self.enable_javascript;
+        move |requests, files| {
+            ChromePage::new(
+                Arc::clone(&chrome),
+                enable_javascript,
+                appearance,
+                requests,
+                files,
+                STEP_TIMEOUT,
+            )
+        }
+    }
+
+    fn new(
+        chrome: Arc<Chrome>,
         enable_javascript: bool,
         appearance: &'a Appearance,
         requests: &'a Requests,
         files: FileGuard,
         step_timeout: Duration,
     ) -> Result<Self, RenderError> {
-        let directory = tempfile::tempdir()?;
-        let mut args = vec![
-            "--headless=new".to_string(),
-            "--disable-gpu".into(),
-            "--hide-scrollbars".into(),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            // Do not ask for the user's keychain.
-            "--password-store=basic".into(),
-            "--use-mock-keychain".into(),
-            "--remote-debugging-pipe".into(),
-            format!("--user-data-dir={}", directory.path().display()),
-        ];
-        if no_sandbox {
-            args.push("--no-sandbox".into());
-        }
-        if let Some(proxy) = &requests.proxy {
-            args.extend(proxy_arguments(proxy)?);
-        }
-        if let Some(settings) = blink_settings(appearance, enable_javascript) {
-            write_preferences(&directory.path().join("Default"), appearance)?;
-            args.push(settings);
-        }
-        let stderr = File::create(directory.path().join("stderr"))?;
-        let (child, commands, responses) = spawn(chrome, &args, stderr).map_err(|e| {
-            RenderError::BackendUnavailable(format!(
-                "failed to run Chrome at '{}': {e}",
-                chrome.display()
-            ))
-        })?;
-
-        let (sender, messages) = channel();
-        std::thread::spawn(move || {
-            for message in BufReader::new(responses).split(0) {
-                let Ok(message) = message else { break };
-                let Ok(message) = serde_json::from_slice(&message) else {
-                    break;
-                };
-                if sender.send(message).is_err() {
-                    break;
-                }
-            }
-        });
-
+        let (number, messages) = lock(&chrome.routes).add_page();
         let mut page = Self {
-            chrome: child,
-            commands: Some(commands),
+            chrome,
+            number,
             messages,
-            last_id: 0,
             step_timeout,
+            target: Value::Null,
             session: None,
             frame_sessions: Vec::new(),
             main_frame: Value::Null,
@@ -202,14 +374,10 @@ impl<'a> ChromePage<'a> {
             asked: HashMap::new(),
             missing_parts: Vec::new(),
             script_errors: Vec::new(),
-            directory,
         };
-        let target = page.call("Target.createTarget", json!({ "url": "about:blank" }))?;
-        let session = page.call(
-            "Target.attachToTarget",
-            json!({ "targetId": target["targetId"], "flatten": true }),
-        )?;
-        page.session = session["sessionId"].as_str().map(String::from);
+        let (target, session) = page.open_target()?;
+        page.target = target;
+        page.session = session.as_str().map(String::from);
         page.call("Page.enable", json!({}))?;
         page.call("Inspector.enable", json!({}))?;
         let frames = page.call("Page.getFrameTree", json!({}))?;
@@ -221,6 +389,21 @@ impl<'a> ChromePage<'a> {
             page.call(method, parameters)?;
         }
         Ok(page)
+    }
+
+    /// Open an empty page, and give the ids of its target and of a session for it.
+    fn open_target(&mut self) -> Result<(Value, Value), RenderError> {
+        // In a window of its own.  Otherwise it would be hidden behind the next one, and
+        // Chrome slows down what nobody can see.
+        let target = json!({ "url": "about:blank", "newWindow": true });
+        let target = self.call_browser("Target.createTarget", target)?["targetId"].take();
+        if let Some(target) = target.as_str() {
+            let mut routes = lock(&self.chrome.routes);
+            routes.targets.insert(target.to_owned(), self.number);
+        }
+        let attach = json!({ "targetId": target, "flatten": true });
+        let session = self.call_browser("Target.attachToTarget", attach)?["sessionId"].take();
+        Ok((target, session))
     }
 
     /// What it was not allowed to do, for the user.
@@ -370,12 +553,12 @@ impl<'a> ChromePage<'a> {
 
     /// Make Chrome know that the proxy takes the password, in a page of its own.
     fn log_in_to_proxy(&mut self) -> Result<(), RenderError> {
-        let target = json!({ "url": "about:blank" });
-        let mut target = self.ask_in(Value::Null, "Target.createTarget", target, STEP_TIMEOUT)?;
-        let target = target["result"]["targetId"].take();
-        let attach = json!({ "targetId": target, "flatten": true });
-        let answer = self.ask_in(Value::Null, "Target.attachToTarget", attach, STEP_TIMEOUT)?;
-        let session = answer["result"]["sessionId"].clone();
+        let chrome = Arc::clone(&self.chrome);
+        let mut is_logged_in = lock(&chrome.is_logged_in);
+        if *is_logged_in {
+            return Ok(());
+        }
+        let (target, session) = self.open_target()?;
         // The event for it has come before the answer, and with it all that
         // `Self::login_to` needs: see `Self::next_message`.
         let id = self.send_to(session, "Page.navigate", json!({ "url": LOGIN_URL }))?;
@@ -388,6 +571,7 @@ impl<'a> ChromePage<'a> {
         }
         let close = json!({ "targetId": target });
         self.ask_in(Value::Null, "Target.closeTarget", close, STEP_TIMEOUT)?;
+        *is_logged_in = true;
         Ok(())
     }
 
@@ -552,6 +736,12 @@ impl<'a> ChromePage<'a> {
         self.call_with_timeout(method, parameters, self.step_timeout)
     }
 
+    /// The same for the browser and not for the page.
+    fn call_browser(&mut self, method: &str, parameters: Value) -> Result<Value, RenderError> {
+        let answer = self.ask_in(Value::Null, method, parameters, self.step_timeout)?;
+        Self::result_of(method, answer)
+    }
+
     /// Send a command and wait for its result.
     fn call_with_timeout(
         &mut self,
@@ -559,7 +749,11 @@ impl<'a> ChromePage<'a> {
         parameters: Value,
         timeout: Duration,
     ) -> Result<Value, RenderError> {
-        let mut answer = self.ask(method, parameters, timeout)?;
+        let answer = self.ask(method, parameters, timeout)?;
+        Self::result_of(method, answer)
+    }
+
+    fn result_of(method: &str, mut answer: Value) -> Result<Value, RenderError> {
         if let Some(error) = answer["error"]["message"].as_str() {
             return Err(failed(format!("Chrome refused {method}: {error}")));
         }
@@ -613,21 +807,7 @@ impl<'a> ChromePage<'a> {
         method: &str,
         parameters: Value,
     ) -> Result<u64, RenderError> {
-        self.last_id += 1;
-        let mut message = json!({ "id": self.last_id, "method": method, "params": parameters });
-        if !session.is_null() {
-            message["sessionId"] = session;
-        }
-        let mut message = message.to_string().into_bytes();
-        message.push(0);
-        let sent = match &mut self.commands {
-            Some(commands) => commands.write_all(&message).and_then(|()| commands.flush()),
-            None => Err(std::io::ErrorKind::BrokenPipe.into()),
-        };
-        match sent {
-            Ok(()) => Ok(self.last_id),
-            Err(_) => Err(self.has_ended()),
-        }
+        self.chrome.send(self.number, session, method, parameters)
     }
 
     /// The next message, after doing what it asks for; `None` at the deadline.
@@ -636,7 +816,7 @@ impl<'a> ChromePage<'a> {
         let message = match self.messages.recv_timeout(left) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => return Err(self.has_ended()),
+            Err(RecvTimeoutError::Disconnected) => return Err(self.chrome.has_ended()),
         };
         let parameters = &message["params"];
         if let Some(
@@ -877,19 +1057,6 @@ impl<'a> ChromePage<'a> {
         ));
         commands
     }
-
-    /// The error for a Chrome that is gone, with the last it had to say.
-    fn has_ended(&mut self) -> RenderError {
-        let mut stderr = Vec::new();
-        if let Ok(mut file) = File::open(self.directory.path().join("stderr")) {
-            // What was read counts, even when the rest cannot be.
-            let _ = file.read_to_end(&mut stderr);
-        }
-        let stderr = String::from_utf8_lossy(&stderr);
-        let lines: Vec<&str> = stderr.lines().collect();
-        let last = lines[lines.len().saturating_sub(10)..].join("\n");
-        failed(format!("Chrome ended unexpectedly: {last}"))
-    }
 }
 
 /// The ids of all frames in an answer of `Page.getFrameTree`.
@@ -972,15 +1139,26 @@ fn thrown(result: &Value) -> Option<String> {
 
 impl Drop for ChromePage<'_> {
     fn drop(&mut self) {
-        self.session = None;
-        // Errors mean that Chrome is ending already.
-        let _ = self.send("Browser.close", json!({}));
-        self.commands = None;
+        // The last one ends with Chrome.
+        if lock(&self.chrome.routes).pages.len() > 1 {
+            // Errors mean that Chrome is ending already.
+            let close = json!({ "targetId": self.target });
+            let _ = self.send_to(Value::Null, "Target.closeTarget", close);
+        }
+        lock(&self.chrome.routes).remove_page(self.number);
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        // Errors mean that it is ending already.
+        let _ = self.send(0, Value::Null, "Browser.close", json!({}));
+        lock(&self.commands).pipe = None;
         let deadline = Instant::now() + CLOSE_TIMEOUT;
-        while matches!(self.chrome.try_wait(), Ok(None)) {
+        while matches!(self.process.try_wait(), Ok(None)) {
             if Instant::now() > deadline {
-                let _ = self.chrome.kill();
-                let _ = self.chrome.wait();
+                let _ = self.process.kill();
+                let _ = self.process.wait();
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -988,7 +1166,7 @@ impl Drop for ChromePage<'_> {
     }
 }
 
-type Pipes = (Child, Box<dyn Write>, Box<dyn Read + Send>);
+type Pipes = (Child, Box<dyn Write + Send>, Box<dyn Read + Send>);
 
 /// Start Chrome.  It reads commands from file descriptor 3, and writes to 4.
 #[cfg(unix)]
@@ -1066,4 +1244,53 @@ fn make_inheritable(file: &File) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_page_gets_its_own_messages() {
+        let mut routes = Routes::default();
+        let (first, first_messages) = routes.add_page();
+        let (second, second_messages) = routes.add_page();
+        for (page, name) in [(first, "one"), (second, "two")] {
+            routes.targets.insert(name.into(), page);
+            // The browser says so, and then each page says it of its frames.
+            let attached = json!({ "sessionId": name, "targetInfo": { "targetId": name } });
+            let attached = json!({ "method": "Target.attachedToTarget", "params": attached });
+            routes.pass_on(attached);
+            let frame = json!({ "sessionId": format!("{name}/frame") });
+            let frame = json!({
+                "method": "Target.attachedToTarget",
+                "sessionId": name,
+                "params": frame,
+            });
+            routes.pass_on(frame);
+        }
+        routes.commands.insert(7, first);
+        for message in [
+            json!({ "id": 7 }),
+            // Nobody waits for it any more.
+            json!({ "id": 7 }),
+            json!({ "method": "A", "sessionId": "two" }),
+            json!({ "method": "B", "sessionId": "one/frame" }),
+            json!({ "method": "C", "sessionId": "three" }),
+            json!({ "method": "D" }),
+        ] {
+            routes.pass_on(message);
+        }
+        let got = |messages: &Receiver<Value>| {
+            let messages = messages.try_iter().skip(2);
+            let name = |message: Value| message["method"].as_str().unwrap_or("answer").to_owned();
+            messages.map(name).collect::<Vec<_>>()
+        };
+        assert_eq!(got(&first_messages), ["answer", "B"]);
+        assert_eq!(got(&second_messages), ["A"]);
+
+        routes.remove_page(first);
+        routes.pass_on(json!({ "method": "B", "sessionId": "one/frame" }));
+        assert!(first_messages.try_recv().is_err());
+    }
 }

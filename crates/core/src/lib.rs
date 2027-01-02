@@ -20,18 +20,18 @@ pub mod scale;
 pub mod user_style;
 pub mod webkit;
 pub use appearance::Appearance;
-pub use chrome::{chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
+pub use chrome::{chrome_print_all_to_pdf, chrome_print_to_pdf, ChromePdfOptions, ChromeRenderer};
 pub use file_access::FileAccess;
 pub use load_error::{LoadError, LoadErrors};
 pub use proxy::ProxyServer;
 pub use renderer::{
-    HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, RenderError, RenderedPage,
-    Renderer,
+    HeadlessRenderer, HtmlInput, PageFacts, PageGeometry, PrintedPage, PrintedPages, RenderError,
+    RenderedPage, Renderer,
 };
 pub use requests::PageRequests;
 pub use scale::PrintScale;
 pub use user_style::UserStyles;
-pub use webkit::{webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
+pub use webkit::{webkit_print_all_to_pdf, webkit_print_to_pdf, WebkitPdfOptions, WebkitRenderer};
 
 #[cfg(feature = "qt-webkit")]
 pub(crate) mod qt_webkit;

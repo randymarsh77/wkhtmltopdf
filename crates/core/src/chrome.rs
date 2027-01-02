@@ -8,6 +8,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use serde_json::json;
 
@@ -15,8 +17,8 @@ use crate::appearance::Appearance;
 use crate::devtools::ChromePage;
 use crate::file_access::FileAccess;
 use crate::renderer::{
-    page_facts_script, AfterLoad, HtmlInput, Marks, PageFacts, PageGeometry, PrintedPage,
-    RenderError, RenderedPage, Renderer, SCREEN_HEIGHT,
+    page_facts_script, the_only_page, AfterLoad, HtmlInput, Marks, PageFacts, PageGeometry,
+    PrintedPage, PrintedPages, RenderError, RenderedPage, Renderer, OPEN_PAGES, SCREEN_HEIGHT,
 };
 use crate::requests::PageRequests;
 use crate::scale::{EngineScale, PrintScale};
@@ -262,15 +264,96 @@ pub fn chrome_print_to_pdf(
     input: &HtmlInput,
     opts: &ChromePdfOptions,
 ) -> Result<PrintedPage, RenderError> {
-    let requests = opts.requests.for_page(input)?;
-    let mut page = ChromePage::open(
+    the_only_page(chrome_print_all_to_pdf(
+        std::slice::from_ref(input),
+        opts,
+        true,
+    )?)
+}
+
+/// Print several pages, each to a PDF of its own: see [`PrintedPages`].
+///
+/// They share one Chrome, and with it what servers store there, such as cookies.
+pub fn chrome_print_all_to_pdf(
+    inputs: &[HtmlInput],
+    opts: &ChromePdfOptions,
+    stop_at_error: bool,
+) -> Result<PrintedPages, RenderError> {
+    let requests = inputs.iter().map(|input| opts.requests.for_page(input));
+    let requests = requests.collect::<Result<Vec<_>, _>>()?;
+    let (Some(first_input), Some(first_requests)) = (inputs.first(), requests.first()) else {
+        return Ok(PrintedPages::new());
+    };
+    let first = ChromePage::open(
         &find_chrome()?,
         opts.no_sandbox,
         opts.enable_javascript,
         &opts.appearance,
-        &requests,
-        || opts.files.guard(input),
+        first_requests,
+        || opts.files.guard(first_input),
     )?;
+    let open = first.opener();
+    let first = Mutex::new(Some(first));
+
+    // Each thread prints one page after another.
+    let next = AtomicUsize::new(0);
+    let stops = AtomicBool::new(false);
+    let printed: Vec<_> = inputs.iter().map(|_| OnceLock::new()).collect();
+    let work = || {
+        while !stops.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(input) = inputs.get(index) else {
+                break;
+            };
+            let page = if index == 0 {
+                let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
+                first.take().map(Ok)
+            } else {
+                None
+            };
+            let page = page.unwrap_or_else(|| open(&requests[index], opts.files.guard(input)));
+            let result = page.and_then(|page| print_page(page, input, opts));
+            let is_last = match &result {
+                Ok(_) => false,
+                Err(RenderError::LoadFailed(_)) => stop_at_error,
+                Err(_) => true,
+            };
+            if is_last {
+                stops.store(true, Ordering::Relaxed);
+            }
+            let _ = printed[index].set(result);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..inputs.len().min(OPEN_PAGES) {
+            scope.spawn(work);
+        }
+        work();
+    });
+
+    // They were begun in this order, so none is missing before the error that ended it.
+    let mut pages = PrintedPages::new();
+    for page in printed.into_iter().filter_map(OnceLock::into_inner) {
+        let page = match page {
+            Ok(page) => Ok(page),
+            Err(RenderError::LoadFailed(error)) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let has_failed = page.is_err();
+        pages.push(page);
+        if has_failed && stop_at_error {
+            break;
+        }
+    }
+    Ok(pages)
+}
+
+/// Print a page that is open and empty so far.
+fn print_page(
+    mut page: ChromePage,
+    input: &HtmlInput,
+    opts: &ChromePdfOptions,
+) -> Result<PrintedPage, RenderError> {
     // Before it loads, because its scripts can ask.
     page.set_media_type(if opts.print_media_type {
         "print"

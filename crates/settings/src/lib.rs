@@ -166,7 +166,7 @@ pub struct UnitReal {
 // ---------------------------------------------------------------------------
 
 /// HTTP/SOCKS proxy configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Proxy {
     pub proxy_type: ProxyType,
     pub host: Option<String>,
@@ -176,7 +176,7 @@ pub struct Proxy {
 }
 
 /// A single HTTP POST field (name/value pair or file upload).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PostItem {
     pub name: String,
     pub value: String,
@@ -189,7 +189,7 @@ pub struct PostItem {
 // ---------------------------------------------------------------------------
 
 /// Browser rendering settings shared across page objects.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Web {
     /// Render page background images.
     pub background: bool,
@@ -236,7 +236,7 @@ pub struct LoadGlobal {
 }
 
 /// Per-page network/load settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadPage {
     /// Username for HTTP basic authentication.
     pub username: Option<String>,

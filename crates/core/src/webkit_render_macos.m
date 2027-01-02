@@ -42,6 +42,8 @@ static BOOL on_main_thread(void) {
 
 @interface WKRenderDelegate : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
 @property (atomic) BOOL loadDone;
+/* When that was, as NSProcessInfo.systemUptime says it.  0 before. */
+@property (atomic) NSTimeInterval loadedAt;
 @property (atomic) BOOL loadFailed;
 /* The process that runs the page has ended.  Nothing will happen any more. */
 @property (atomic) BOOL crashed;
@@ -243,6 +245,7 @@ static BOOL is_refused_by_proxy(NSError *error) {
 
 - (void)webView:(WKWebView *)webView
     didFinishNavigation:(WKNavigation *)navigation {
+    if (!self.loadDone) self.loadedAt = NSProcessInfo.processInfo.systemUptime;
     self.loadDone = YES;
 }
 
@@ -455,6 +458,11 @@ static WKWebViewConfiguration *new_configuration(int enable_javascript) {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     /* Otherwise cookies and passwords would still be there for the next page. */
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    /* That is all that separates them.  A pool of its own for each page would have
+     * to find the fonts of the user again, which takes longer than to print it. */
+    static WKProcessPool *pool;
+    if (!pool) pool = [[WKProcessPool alloc] init];
+    config.processPool = pool;
     if (@available(macOS 11.0, *)) {
         config.defaultWebpagePreferences.allowsContentJavaScript =
             enable_javascript != 0;
@@ -517,9 +525,9 @@ static int add_style(WKWebView *webView, NSString *css) {
 
 /* ── What happens in a page once it has loaded ──────────────────────────── */
 
-static void pause_for(int milliseconds) {
+static void pause_for(NSTimeInterval seconds) {
     BOOL never = NO;
-    spin_runloop_until(&never, milliseconds / 1000.0);
+    spin_runloop_until(&never, seconds);
 }
 
 static int page_crashed(void) {
@@ -561,6 +569,9 @@ static int run_user_script(WKWebView *webView, WKRenderDelegate *delegate,
 
 static int after_load(WKWebView *webView, WKRenderDelegate *delegate,
                       const WkScripts *scripts, NSMutableString *errors) {
+    /* Another page may have been printed since this one was loaded. */
+    NSTimeInterval readyAt = delegate.loadedAt;
+    if (*scripts->run_scripts || scripts->window_status) readyAt = 0;
     for (const char *const *script = scripts->run_scripts; *script; script++) {
         int rc = run_user_script(webView, delegate, @(*script), errors);
         if (rc != WK_OK) return rc;
@@ -570,11 +581,13 @@ static int after_load(WKWebView *webView, WKRenderDelegate *delegate,
         NSString *expected = @(scripts->window_status);
         while (![evaluate(webView, @"window.status") isEqualToString:expected]) {
             if (delegate.crashed) return page_crashed();
-            pause_for(50);
+            pause_for(0.05);
         }
     }
     /* Pump the run loop so timers / async scripts fire. */
-    pause_for(scripts->js_delay_ms);
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (readyAt == 0) readyAt = now;
+    pause_for(readyAt + scripts->js_delay_ms / 1000.0 - now);
     return delegate.crashed ? page_crashed() : WK_OK;
 }
 
@@ -651,11 +664,12 @@ static BOOL is_empty(WKWebView *webView) {
         isEqualToString:@"<html><head></head><body></body></html>"];
 }
 
-static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
-                    const char *url, const WkScripts *scripts,
-                    const WkRequests *requests,
-                    const WkAppearance *appearance, char **out_script_errors,
-                    WkAnswer *out_answer) {
+/* How long a page may take to load, in seconds. */
+static const NSTimeInterval kLoadTimeout = 60.0;
+
+static int start_load(WKWebView *webView, WKRenderDelegate *delegate,
+                      const char *url, const WkScripts *scripts,
+                      const WkRequests *requests) {
     NSURL *nsUrl = url_from_c_string(url);
     if (!nsUrl) {
         snprintf(wk_err_buf, sizeof(wk_err_buf), "it is not a URL");
@@ -677,9 +691,16 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
                                           length:requests->body_len];
     }
     [webView loadRequest:request];
+    return WK_OK;
+}
 
-    /* Wait up to 60 s for load to complete. */
-    spin_runloop_until(&delegate->_loadDone, 60.0);
+/* Wait for the page that start_load has asked for, which has as many seconds left,
+ * and for its scripts. */
+static int finish_load(WKWebView *webView, WKRenderDelegate *delegate,
+                       NSTimeInterval seconds, const WkScripts *scripts,
+                       const WkAppearance *appearance,
+                       char **out_script_errors, WkAnswer *out_answer) {
+    spin_runloop_until(&delegate->_loadDone, seconds);
     give_answer(delegate, out_answer);
 
     if (!delegate.loadDone) {
@@ -700,7 +721,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     if (delegate.status >= 400 && is_empty(webView)) return WK_ERR_LOAD;
 
     NSMutableString *errors = [NSMutableString string];
-    rc = after_load(webView, delegate, scripts, errors);
+    int rc = after_load(webView, delegate, scripts, errors);
     give_answer(delegate, out_answer);
     if (rc == WK_OK && delegate.loginError) rc = login_failed(delegate);
     if (rc == WK_OK && errors.length > 0) {
@@ -755,7 +776,7 @@ static int content_size(WKWebView *webView, int *width, int *height) {
 @end
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * wk_render_pdf — HTML → PDF via WKWebView's NSPrintOperation
+ * wk_open_pdf, wk_print_pdf — HTML → PDF via WKWebView's NSPrintOperation
  *
  * Printing splits the document into pages of the paper's size.  The other API,
  * createPDFWithConfiguration, exports the view as one page however tall it is.
@@ -764,17 +785,28 @@ static int content_size(WKWebView *webView, int *width, int *height) {
  * to lay out the pages.  runOperationModalForWindow does not.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-int wk_render_pdf(const char *url, const WkPdfOptions *opts,
-                  unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_facts, char **out_unread,
-                  char **out_script_errors, WkAnswer *out_answer) {
+/* What a WkPdfPage is. */
+@interface WKPdfPage : NSObject
+@end
+
+@implementation WKPdfPage
+{
+    @public WkPdfOptions _opts;
+    @public WKWebView *_webView;
+    @public NSWindow *_window;
+    @public WKRenderDelegate *_delegate;
+    /* When it began to load, as NSProcessInfo.systemUptime says it. */
+    @public NSTimeInterval _openedAt;
+}
+@end
+
+int wk_open_pdf(const char *url, const WkPdfOptions *options,
+                const WkPdfPage *beside, WkPdfPage **out_page) {
     @autoreleasepool {
+        /* They start fast: see new_configuration. */
+        (void)beside;
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
-        *out_is_wide = 0;
-        *out_facts = NULL;
-        *out_unread = NULL;
-        *out_script_errors = NULL;
+        *out_page = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
         if (@available(macOS 11.0, *)) {
@@ -790,6 +822,10 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         }
+
+        WKPdfPage *page = [[WKPdfPage alloc] init];
+        page->_opts = *options;
+        const WkPdfOptions *opts = &page->_opts;
 
         /* On screen the page is as wide as it will be on paper. */
         NSRect frame = NSMakeRect(0, 0, opts->view_width, opts->view_height);
@@ -826,9 +862,50 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        rc = load_url(webView, delegate, url, &opts->scripts,
-                      &opts->requests, &opts->appearance, out_script_errors,
-                      out_answer);
+        page->_webView  = webView;
+        page->_window   = window;
+        page->_delegate = delegate;
+        page->_openedAt = NSProcessInfo.processInfo.systemUptime;
+        rc = start_load(webView, delegate, url, &opts->scripts,
+                        &opts->requests);
+        if (rc != WK_OK) return rc;
+
+        *out_page = (WkPdfPage *)CFBridgingRetain(page);
+        return WK_OK;
+    }
+}
+
+void wk_close_pdf(WkPdfPage *handle) {
+    @autoreleasepool {
+        WKPdfPage *page = CFBridgingRelease(handle);
+        /* The options are gone soon, and nobody waits for the page. */
+        page->_webView.navigationDelegate = nil;
+        [page->_webView stopLoading];
+    }
+}
+
+int wk_print_pdf(WkPdfPage *handle,
+                 unsigned char **out_data, size_t *out_len,
+                 int *out_is_wide, char **out_facts, char **out_unread,
+                 char **out_script_errors, WkAnswer *out_answer) {
+    @autoreleasepool {
+        wk_err_buf[0] = '\0';
+        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
+        *out_is_wide = 0;
+        *out_facts = NULL;
+        *out_unread = NULL;
+        *out_script_errors = NULL;
+
+        WKPdfPage *page = (__bridge WKPdfPage *)handle;
+        const WkPdfOptions *opts = &page->_opts;
+        WKWebView *webView = page->_webView;
+        NSWindow *window = page->_window;
+        WKRenderDelegate *delegate = page->_delegate;
+
+        NSTimeInterval isOpenFor = NSProcessInfo.processInfo.systemUptime - page->_openedAt;
+        int rc = finish_load(webView, delegate, kLoadTimeout - isOpenFor,
+                             &opts->scripts, &opts->appearance,
+                             out_script_errors, out_answer);
         if (rc != WK_OK) return rc;
 
         NSString *facts = evaluate(webView, @(opts->page_facts));
@@ -1066,8 +1143,10 @@ int wk_render_png(const char *url,
         WKRenderDelegate *delegate = [[WKRenderDelegate alloc] init];
         webView.navigationDelegate = delegate;
 
-        rc = load_url(webView, delegate, url, scripts, requests, appearance,
-                      out_script_errors, out_answer);
+        rc = start_load(webView, delegate, url, scripts, requests);
+        if (rc != WK_OK) return rc;
+        rc = finish_load(webView, delegate, kLoadTimeout, scripts, appearance,
+                         out_script_errors, out_answer);
         if (rc != WK_OK) return rc;
 
         /* They would take room from the page. */

@@ -3,7 +3,9 @@
 //! An engine prints them as pages of their own, which are then put on the pages
 //! of the document.  Those with text are all in one print, on paper of the same
 //! size.  An HTML document is printed for each page, because it gets the page
-//! number and the others in the query of its URL, for its scripts.
+//! number and the others in the query of its URL, for its scripts.  As in the
+//! original, the engine loads many of them at the same time: each waits for its
+//! scripts, and that takes much longer than printing it.
 
 use std::fmt::Write;
 
@@ -63,7 +65,7 @@ struct HtmlBand {
     source: PageSource,
     /// It is the same on every page.
     is_constant: bool,
-    /// Printed once, if that is enough.
+    /// It was printed once already, to measure it, and that is enough.
     printed: Option<PrintedPage>,
 }
 
@@ -140,36 +142,71 @@ fn is_constant(html: &[u8]) -> bool {
     !has_handler && !parts.iter().any(|part| html.contains(part))
 }
 
-impl HtmlBand {
-    /// Print it for a page of the document.  Without `names` it is only measured.
+/// Headers and footers to print.  Those of objects with the same settings are printed
+/// together.
+#[derive(Default)]
+struct Queue(Vec<(PdfObject, Vec<HtmlInput>)>);
+
+/// Where one of a [`Queue`] is: which settings it has, and which one of those it is.
+type Ticket = (usize, usize);
+
+/// What came of a [`Queue`], by [`Ticket`].  Each is taken once.
+struct PrintedBands(Vec<Vec<Option<PrintedPage>>>);
+
+impl Queue {
+    /// Add the header or footer of an object.
+    fn add(&mut self, object: &PdfObject, input: HtmlInput) -> Ticket {
+        let object = beside_page(object);
+        let is_same =
+            |(other, _): &(PdfObject, _)| other.web == object.web && other.load == object.load;
+        let run = self.0.iter().position(is_same).unwrap_or_else(|| {
+            self.0.push((object, Vec::new()));
+            self.0.len() - 1
+        });
+        let inputs = &mut self.0[run].1;
+        inputs.push(input);
+        (run, inputs.len() - 1)
+    }
+
     fn print(
-        &mut self,
+        self,
         converter: &PdfConverter,
-        object: &PdfObject,
         geometry: &PageGeometry,
-        names: Option<&Names>,
-    ) -> Result<PrintedPage, ConvertError> {
-        if let Some(printed) = &self.printed {
-            return Ok(printed.clone());
-        }
-        let input = match names {
-            Some(names) if !self.is_constant => &self.source.input().with_query(&names.query()),
-            _ => self.source.input(),
-        };
-        // As in the original it can be as high as the paper, and as wide as the
+    ) -> Result<PrintedBands, ConvertError> {
+        // As in the original they can be as high as the paper, and as wide as the
         // page.
         let geometry = PageGeometry {
             margin_top_mm: 0.0,
             margin_bottom_mm: 0.0,
             ..*geometry
         };
-        let printed =
-            converter.print_in_place(input, &beside_page(object), geometry, Find::default())?;
-        if self.is_constant {
-            self.printed = Some(printed.clone());
+        let mut printed = Vec::new();
+        for (object, inputs) in &self.0 {
+            let run = converter.print_all_in_place(inputs, object, geometry)?;
+            printed.push(run.into_iter().map(Some).collect());
         }
-        Ok(printed)
+        Ok(PrintedBands(printed))
     }
+}
+
+impl PrintedBands {
+    fn take(&mut self, (run, index): Ticket) -> Result<PrintedPage, ConvertError> {
+        let printed = self.0.get_mut(run).and_then(|run| run.get_mut(index));
+        printed.and_then(Option::take).ok_or_else(|| {
+            ConvertError::Render("the engine did not print every header and footer".into())
+        })
+    }
+}
+
+/// A header or a footer to put on a page.
+struct Wanted {
+    page: usize,
+    /// The index of its object.
+    at: usize,
+    /// 0 for the header, and 1 for the footer.
+    side: usize,
+    /// `None` if it is the same as one before, or as [`HtmlBand::printed`].
+    ticket: Option<Ticket>,
 }
 
 fn height(printed: &PrintedPage) -> Result<f64, ConvertError> {
@@ -243,24 +280,41 @@ impl PdfConverter {
         if !bands.iter().any(is_unknown) {
             return Ok(geometry);
         }
-        for (side, given) in given.into_iter().enumerate() {
+        // Without names, because those are not known before the document is there.
+        let mut queue = Queue::default();
+        let mut tickets = Vec::new();
+        for (at, (object, bands)) in objects.iter().zip(&*bands).enumerate() {
+            for (side, band) in bands.0.iter().enumerate() {
+                if let Some(band) = band.as_ref().filter(|_| !given[side]) {
+                    let ticket = queue.add(object, band.source.input().clone());
+                    tickets.push((at, side, ticket));
+                }
+            }
+        }
+        let mut printed = queue.print(self, &geometry)?;
+        let mut heights = vec![[None; 2]; objects.len()];
+        for (at, side, ticket) in tickets {
+            let printed = printed.take(ticket)?;
+            heights[at][side] = Some(height(&printed)? * ROOM);
+            if let Some(band) = bands[at].0[side].as_mut().filter(|band| band.is_constant) {
+                band.printed = Some(printed);
+            }
+        }
+
+        for (side, room) in room.iter_mut().enumerate() {
             let mut needed: Option<f64> = None;
-            for (object, bands) in objects.iter().zip(&mut *bands) {
-                let Some(band) = &mut bands.0[side] else {
+            for (at, object) in objects.iter().enumerate() {
+                if bands[at].0[side].is_none() {
                     continue;
-                };
+                }
                 // The original adds the spacing to a margin that was given as
                 // well, but only when it has to find out the other one.
-                let height = if given {
-                    room[side]
-                } else {
-                    height(&band.print(self, object, &geometry, None)?)? * ROOM
-                };
+                let height = heights[at][side].unwrap_or(*room);
                 let spacing = f64::from([&object.header, &object.footer][side].spacing);
                 needed = Some(needed.unwrap_or(0.0).max(height + spacing));
             }
             if let Some(needed) = needed {
-                room[side] = needed;
+                *room = needed;
             }
         }
         let [margin_top_mm, margin_bottom_mm] = room;
@@ -294,37 +348,73 @@ impl PdfConverter {
             }
         }
 
-        let mut constant: Vec<[Option<Sheet>; 2]> = bands.iter().map(|_| [None, None]).collect();
+        let mut queue = Queue::default();
+        let mut wanted = Vec::new();
+        let mut is_known: Vec<[bool; 2]> = bands.iter().map(|_| [false; 2]).collect();
         self.each_page(objects, sections, |page, at, names| {
             let object = objects[at].object;
-            if !object.pages_count {
-                return Ok(());
-            }
-            for (side, band) in bands[at].0.iter_mut().enumerate() {
-                let Some(band) = band else { continue };
-                let printed = band.print(self, object, geometry, Some(names))?;
-                let place = if side == 0 {
-                    let spacing = f64::from(object.header.spacing);
-                    geometry.margin_top_mm - spacing - height(&printed)?
+            for (side, band) in bands[at].0.iter().enumerate() {
+                let Some(band) = band.as_ref().filter(|_| object.pages_count) else {
+                    continue;
+                };
+                let input = band.source.input();
+                let ticket = if !band.is_constant {
+                    Some(queue.add(object, input.with_query(&names.query())))
+                } else if band.printed.is_none() && !is_known[at][side] {
+                    Some(queue.add(object, input.clone()))
                 } else {
-                    let spacing = f64::from(object.footer.spacing);
-                    geometry.page_height_mm - geometry.margin_bottom_mm + spacing
+                    None
                 };
-                let mut sheet = match constant[at][side].take() {
-                    Some(sheet) => sheet,
-                    None => {
-                        self.page_warnings.add_new(&printed.warnings);
-                        Sheet::load(&printed).map_err(failed)?
-                    }
-                };
-                let stamp = sheet.stamp(0, doc).map_err(failed)?;
-                stamps[page].push((stamp, points(place)));
-                if band.is_constant {
-                    constant[at][side] = Some(sheet);
-                }
+                is_known[at][side] = true;
+                wanted.push(Wanted {
+                    page,
+                    at,
+                    side,
+                    ticket,
+                });
             }
             Ok(())
         })?;
+        let mut printed = queue.print(self, geometry)?;
+
+        // What is the same on every page, and where its top is.
+        let mut constant: Vec<[Option<(Sheet, f64)>; 2]> =
+            bands.iter().map(|_| [None, None]).collect();
+        for Wanted {
+            page,
+            at,
+            side,
+            ticket,
+        } in wanted
+        {
+            let (mut sheet, top) = match constant[at][side].take() {
+                Some(known) => known,
+                None => {
+                    let band = bands[at].0[side].as_mut();
+                    let printed = match (ticket, band.and_then(|band| band.printed.take())) {
+                        (Some(ticket), _) => printed.take(ticket)?,
+                        (None, Some(printed)) => printed,
+                        (None, None) => unreachable!("it was printed before"),
+                    };
+                    self.page_warnings.add_new(&printed.warnings);
+                    let object = objects[at].object;
+                    let top = if side == 0 {
+                        let spacing = f64::from(object.header.spacing);
+                        geometry.margin_top_mm - spacing - height(&printed)?
+                    } else {
+                        let spacing = f64::from(object.footer.spacing);
+                        geometry.page_height_mm - geometry.margin_bottom_mm + spacing
+                    };
+                    (Sheet::load(&printed).map_err(failed)?, top)
+                }
+            };
+            let stamp = sheet.stamp(0, doc).map_err(failed)?;
+            stamps[page].push((stamp, points(top)));
+            let band = bands[at].0[side].as_ref();
+            if band.is_some_and(|band| band.is_constant) {
+                constant[at][side] = Some((sheet, top));
+            }
+        }
 
         for (page, stamps) in pages.into_iter().zip(&stamps) {
             if !stamps.is_empty() {
@@ -570,6 +660,25 @@ mod tests {
         ] {
             assert!(!is_constant(html.as_bytes()), "{html}");
         }
+    }
+
+    #[test]
+    fn objects_with_the_same_settings_are_printed_together() {
+        let object = |zoom, status: &str| PdfObject {
+            load: LoadPage {
+                zoom,
+                // That is for the page only.
+                window_status: Some(status.into()),
+                ..LoadPage::default()
+            },
+            ..PdfObject::default()
+        };
+        let mut queue = Queue::default();
+        let input = || HtmlInput::File("a.html".into());
+        let mut add = |zoom, status| queue.add(&object(zoom, status), input());
+        assert_eq!(add(1.0, "a"), (0, 0));
+        assert_eq!(add(2.0, "a"), (1, 0));
+        assert_eq!(add(1.0, "b"), (0, 1));
     }
 
     #[test]

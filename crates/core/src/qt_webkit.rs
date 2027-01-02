@@ -25,6 +25,13 @@ mod ffi {
         /// Whether the host of this URL may get the cookies, the password and the
         /// headers.
         fn trusts(self: &Requests, url: &str) -> bool;
+
+        type QtPages;
+
+        fn count(self: &QtPages) -> usize;
+        fn request(self: &QtPages, index: usize) -> &QtPageRequest;
+        fn files(self: &QtPages, index: usize) -> &FileGuard;
+        fn requests(self: &QtPages, index: usize) -> &Requests;
     }
 
     /// A cookie or a header.
@@ -133,6 +140,10 @@ mod ffi {
         /// The view to load the page in, in CSS pixels.
         view_width: i32,
         view_height: i32,
+        /// How many pages to have open at the same time.
+        open_pages: usize,
+        /// Whether to print no more pages once one is not there.
+        stop_at_error: bool,
     }
 
     /// A part of the page that may not have loaded.
@@ -182,24 +193,54 @@ mod ffi {
             requests: &Requests,
         ) -> Result<QtPicture>;
 
+        /// Gives what came of each page, in their order.
+        ///
         /// `screen_styles` is the script that makes the page print with its
         /// screen styles, or empty to print it with its print styles.
         /// `page_facts` is a script that is evaluated before the page prints.
-        fn render_pdf(
-            request: &QtPageRequest,
+        fn render_pdfs(
+            pages: &QtPages,
             options: &QtPrintOptions,
             screen_styles: &str,
             page_facts: &str,
-            files: &FileGuard,
-            requests: &Requests,
-        ) -> Result<QtPrintedPage>;
+        ) -> Result<Vec<QtPrintedPage>>;
     }
 }
 
 pub use ffi::{
-    render_pdf, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions, QtProxy,
-    QtRequests,
+    render_pdfs, render_png, QtImageGeometry, QtPageRequest, QtPdfGeometry, QtPrintOptions,
+    QtProxy, QtRequests,
 };
+
+/// A page to print.
+pub struct QtPage {
+    pub(crate) request: QtPageRequest,
+    /// Which local files it may load.
+    pub(crate) files: FileGuard,
+    /// Who may get the cookies, the password and the headers.
+    pub(crate) requests: Requests,
+}
+
+/// The pages to print.
+pub struct QtPages(pub(crate) Vec<QtPage>);
+
+impl QtPages {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn request(&self, index: usize) -> &QtPageRequest {
+        &self.0[index].request
+    }
+
+    fn files(&self, index: usize) -> &FileGuard {
+        &self.0[index].files
+    }
+
+    fn requests(&self, index: usize) -> &Requests {
+        &self.0[index].requests
+    }
+}
 
 impl ffi::QtAnswer {
     /// What is wrong with the page that was asked for with this URL: an error if it is

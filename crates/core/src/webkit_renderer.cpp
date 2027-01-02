@@ -54,6 +54,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -239,15 +240,13 @@ void on_qt_thread(bool sandbox, const std::function<void()> &work) {
 
 #endif
 
-/// Run `render` on the Qt thread and hand its result or exception back.
-rust::Vec<uint8_t> render_on_qt_thread(bool sandbox,
-                                       const std::function<QByteArray()> &render) {
-    QByteArray bytes;
+/// Run `render` on the Qt thread and hand its exception back.
+void render_on_qt_thread(bool sandbox, const std::function<void()> &render) {
     std::exception_ptr error;
     on_qt_thread(sandbox, [&] {
         // An exception must not travel through Qt's event loop.
         try {
-            bytes = render();
+            render();
         } catch (...) {
             error = std::current_exception();
         }
@@ -255,6 +254,9 @@ rust::Vec<uint8_t> render_on_qt_thread(bool sandbox,
     if (error) {
         std::rethrow_exception(error);
     }
+}
+
+rust::Vec<uint8_t> to_rust(const QByteArray &bytes) {
     rust::Vec<uint8_t> result;
     result.reserve(static_cast<std::size_t>(bytes.size()));
     for (const char byte : bytes) {
@@ -551,36 +553,47 @@ class Page : public QWebEnginePage {
         return answer;
     }
 
-    void load_and_wait(const QtPageRequest &request) {
-        bool loaded = false;
-        bool ok = false;
-        const auto connection =
-            connect(this, &QWebEnginePage::loadFinished, this, [&](bool result) {
-                loaded = true;
-                ok = result;
-            });
+    /// Ask for the page.  `finish_load` waits for it, and others can be waited for
+    /// before.
+    void start_load(const QtPageRequest &request) {
         add_cookies(request);
         if (!request.requests.proxy.login_url.empty()) {
             log_in_to_proxy(to_qstring(request.requests.proxy.login_url));
         }
+        connect(this, &QWebEnginePage::loadFinished, this, [this](bool ok) {
+            // Where the page goes later is not what the user asked for.
+            if (!loaded_) {
+                loaded_ = true;
+                ok_ = ok;
+                since_load_.start();
+                interceptor_.page_has_loaded();
+            }
+        });
         load(http_request(request));
         // Nobody sees it, but Chromium slows down the timers of hidden pages.
         // It has to be told after there is something to show.
         setVisible(true);
-        wait_until([&] { return loaded; });
-        disconnect(connection);
-        interceptor_.page_has_loaded();
+    }
+
+    /// Wait for the page, and for its scripts.
+    void finish_load(const QtPageRequest &request) {
+        wait_until([&] { return loaded_; });
         login_.check();
         // A page that is not let go to a file is shown as far as it got, and the
         // one that says that there was an error is a page too.
-        if (!ok && !interceptor_.stopped_page() &&
+        if (!ok_ && !interceptor_.stopped_page() &&
             (status_ < 400 || is_empty())) {
             throw NotLoaded(status_, status_ >= 400 ? std::string()
                                                     : error_.toStdString());
         }
 
-        // The original's order: scripts, window.status, delay.
+        // The original's order: scripts, window.status, delay.  Another page may have
+        // been printed since this one was loaded.
+        qint64 waited = since_load_.elapsed();
         if (request.enable_javascript) {
+            if (!request.run_scripts.empty() || !request.window_status.empty()) {
+                waited = 0;
+            }
             for (const rust::String &script : request.run_scripts) {
                 evaluate(to_qstring(script), QWebEngineScript::MainWorld);
             }
@@ -592,7 +605,7 @@ class Page : public QWebEnginePage {
                 pause(50);
             }
         }
-        pause(static_cast<int>(request.js_delay_ms));
+        pause(static_cast<qint64>(request.js_delay_ms) - waited);
         login_.check();
         if (!request.style_script.empty()) {
             // The page may have thrown it away.
@@ -638,7 +651,7 @@ class Page : public QWebEnginePage {
         }
     }
 
-    void pause(int milliseconds) {
+    void pause(qint64 milliseconds) {
         QElapsedTimer timer;
         timer.start();
         wait_until([&] { return timer.elapsed() >= milliseconds; });
@@ -766,25 +779,16 @@ class Page : public QWebEnginePage {
     /// The status of each part that did not load, by URL.
     QMap<QString, int> missing_;
     bool crashed_ = false;
+    /// Whether the page that was asked for has loaded, how, and since when.
+    bool loaded_ = false;
+    bool ok_ = false;
+    QElapsedTimer since_load_;
     /// How the last load of a page ended: the status of HTTP if that is an error,
     /// where the page is, and what Chromium says went wrong.
     int status_ = 0;
     QUrl answered_;
     QString error_;
 };
-
-/// Load the page, and say in `answer` when it is not there.
-bool load(Page &page, const QtPageRequest &request, QtAnswer &answer) {
-    try {
-        page.load_and_wait(request);
-        return true;
-    } catch (const NotLoaded &error) {
-        answer.is_missing = true;
-        answer.status = error.status();
-        answer.message = error.what();
-        return false;
-    }
-}
 
 void apply_settings(Page &page, const QtPageRequest &request) {
     QWebEngineSettings &settings = *page.settings();
@@ -825,6 +829,64 @@ void apply_settings(Page &page, const QtPageRequest &request) {
     add_script(to_qstring(request.find_missing)
                    .replace(QLatin1String("TOKEN"), page.token()));
 }
+
+/// A page that loads in a view, with all that it needs.
+class OpenPage {
+  public:
+    /// `request` and the others have to outlive it.
+    OpenPage(const QtPageRequest &request, const FileGuard &files,
+             const Requests &requests, const QSize &size, const QColor &background)
+        : request_(request), interceptor_(files, requests, request.requests),
+          login_(requests, request.requests),
+          page_(&profile_, interceptor_, login_, request.debug_javascript) {
+        profile_.setUrlRequestInterceptor(&interceptor_);
+        apply_settings(page_, request);
+        page_.setBackgroundColor(background);
+        // Without a view its scripts see a width of 0.
+        view_.setPage(&page_);
+        view_.setAttribute(Qt::WA_DontShowOnScreen);
+        view_.resize(size);
+        view_.show();
+        try {
+            page_.start_load(request);
+        } catch (const NotLoaded &) {
+            // `finish_load` says so.
+            error_ = std::current_exception();
+        }
+    }
+
+    OpenPage(const OpenPage &) = delete;
+    OpenPage &operator=(const OpenPage &) = delete;
+
+    /// Wait for the page, and say in `answer` when it is not there.
+    bool finish_load(QtAnswer &answer) {
+        try {
+            if (error_) {
+                std::rethrow_exception(error_);
+            }
+            page_.finish_load(request_);
+            return true;
+        } catch (const NotLoaded &error) {
+            answer.is_missing = true;
+            answer.status = error.status();
+            answer.message = error.what();
+            return false;
+        }
+    }
+
+    Page &page() { return page_; }
+    QWebEngineView &view() { return view_; }
+
+  private:
+    const QtPageRequest &request_;
+    // Each outlives what uses it.
+    Interceptor interceptor_;
+    Login login_;
+    QWebEngineProfile profile_; // off the record
+    Page page_;
+    QWebEngineView view_;
+    std::exception_ptr error_;
+};
 
 /// Resize the view and wait until the page has been laid out for it.
 void resize(QWebEngineView &view, Page &page, const QSize &size) {
@@ -975,31 +1037,94 @@ QStringList use_screen_styles(Page &page, const QString &script,
     }
 }
 
+/// Print a page that has loaded.
+void print(Page &page, const QtPrintOptions &options, rust::Str screen_styles,
+           rust::Str page_facts, const FileGuard &files,
+           const Requests &requests, QtPrintedPage &printed) {
+    if (!screen_styles.empty()) {
+        const QString script = QString::fromUtf8(
+            screen_styles.data(), static_cast<int>(screen_styles.size()));
+        for (const QString &url : use_screen_styles(page, script, files, requests)) {
+            printed.unread.push_back(url.toStdString());
+        }
+    }
+
+    printed.facts =
+        page.evaluate(QString::fromUtf8(page_facts.data(),
+                                        static_cast<int>(page_facts.size())),
+                      QWebEngineScript::ApplicationWorld)
+            .toString()
+            .toStdString();
+
+    printed.is_wide = options.wide_from > 0 &&
+                      content_size(page).width() > options.wide_from;
+    const QtPdfGeometry &paper =
+        printed.is_wide ? options.wide_paper : options.paper;
+
+    // Chromium rounds down to whole points, and Qt replaces a size within
+    // half a point of one it knows, such as A4, by its own, which is a
+    // fraction less than that.  So stay more than half a point above.
+    const auto inches = [](double mm) {
+        return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
+    };
+    const QPageSize size(QSizeF(inches(paper.page_width_mm),
+                                inches(paper.page_height_mm)),
+                         QPageSize::Inch, QString(), QPageSize::ExactMatch);
+    const QMarginsF margins(paper.margin_left_mm, paper.margin_top_mm,
+                            paper.margin_right_mm, paper.margin_bottom_mm);
+    QPageLayout layout(size, QPageLayout::Portrait, QMarginsF(),
+                       QPageLayout::Millimeter);
+    if (!layout.isValid() || !layout.setMargins(margins) ||
+        layout.paintRect().isEmpty()) {
+        throw std::runtime_error("the margins leave no room on the page");
+    }
+
+    // Otherwise the page's own @page rules win over the options.  Not an
+    // element, which its content security policy could forbid.
+    page.evaluate(
+        QStringLiteral(
+            "{ const sheet = new CSSStyleSheet(); sheet.replaceSync('@page {"
+            "  size: %1in %2in !important;"
+            "  margin: %3mm %4mm %5mm %6mm !important }');"
+            "  document.adoptedStyleSheets ="
+            "    [...document.adoptedStyleSheets, sheet] }")
+            .arg(inches(paper.page_width_mm))
+            .arg(inches(paper.page_height_mm))
+            .arg(paper.margin_top_mm)
+            .arg(paper.margin_right_mm)
+            .arg(paper.margin_bottom_mm)
+            .arg(paper.margin_left_mm),
+        QWebEngineScript::ApplicationWorld);
+
+    // Shared for the same reason as in `evaluate`.
+    const auto pdf = std::make_shared<std::optional<QByteArray>>();
+    page.printToPdf([pdf](const QByteArray &bytes) { *pdf = bytes; },
+                    layout);
+    page.wait_until([&] { return pdf->has_value(); });
+    if ((*pdf)->isEmpty()) {
+        throw std::runtime_error("Qt WebEngine: could not print the page");
+    }
+    printed.answer = page.answer();
+    printed.pdf = to_rust(**pdf);
+}
+
 } // namespace
 
 QtPicture render_png(const QtPageRequest &request,
                      const QtImageGeometry &geometry, const FileGuard &files,
                      const Requests &requests) {
     QtPicture picture;
-    picture.png = render_on_qt_thread(request.sandbox, [&] {
-        // These outlive what uses them.
+    render_on_qt_thread(request.sandbox, [&] {
         const ProxyInUse proxy(request.requests);
-        Interceptor interceptor(files, requests, request.requests);
-        Login login(requests, request.requests);
-        QWebEngineProfile profile;      // off the record
-        profile.setUrlRequestInterceptor(&interceptor);
-        Page page(&profile, interceptor, login, request.debug_javascript);
-        apply_settings(page, request);
-
-        QWebEngineView view;
-        view.setPage(&page);
-        view.setAttribute(Qt::WA_DontShowOnScreen);
-        view.resize(geometry.width, geometry.height > 0 ? geometry.height : 10);
-        view.show();
-        if (!load(page, request, picture.answer)) {
-            return QByteArray();
+        const QSize first_size(geometry.width,
+                               geometry.height > 0 ? geometry.height : 10);
+        OpenPage open(request, files, requests, first_size, Qt::white);
+        if (!open.finish_load(picture.answer)) {
+            return;
         }
 
+        Page &page = open.page();
+        QWebEngineView &view = open.view();
         QSize size = view.size();
         resize(view, page, size);
         if (geometry.smart_width && content_size(page).width() > size.width()) {
@@ -1020,106 +1145,48 @@ QtPicture render_png(const QtPageRequest &request,
                 "Qt WebEngine: could not take a picture of the page");
         }
         picture.answer = page.answer();
-        return png;
+        picture.png = to_rust(png);
     });
     return picture;
 }
 
-QtPrintedPage render_pdf(const QtPageRequest &request,
-                         const QtPrintOptions &options,
-                         rust::Str screen_styles, rust::Str page_facts,
-                         const FileGuard &files, const Requests &requests) {
-    QtPrintedPage printed;
-    printed.is_wide = false;
-    printed.pdf = render_on_qt_thread(request.sandbox, [&] {
-        // These outlive what uses them.
-        const ProxyInUse proxy(request.requests);
-        Interceptor interceptor(files, requests, request.requests);
-        Login login(requests, request.requests);
-        QWebEngineProfile profile;      // off the record
-        profile.setUrlRequestInterceptor(&interceptor);
-        Page page(&profile, interceptor, login, request.debug_javascript);
-        apply_settings(page, request);
-        // The paper is white already.  Headers and footers are printed on
-        // their own, and would cover the page.
-        page.setBackgroundColor(Qt::transparent);
-
-        // On screen the page is as wide as it will be on paper.  Without a view
-        // its scripts see a width of 0.
-        QWebEngineView view;
-        view.setPage(&page);
-        view.setAttribute(Qt::WA_DontShowOnScreen);
-        view.resize(options.view_width, options.view_height);
-        view.show();
-        if (!load(page, request, printed.answer)) {
-            return QByteArray();
-        }
-
-        if (!screen_styles.empty()) {
-            const QString script = QString::fromUtf8(
-                screen_styles.data(), static_cast<int>(screen_styles.size()));
-            for (const QString &url : use_screen_styles(page, script, files, requests)) {
-                printed.unread.push_back(url.toStdString());
+rust::Vec<QtPrintedPage> render_pdfs(const QtPages &pages,
+                                     const QtPrintOptions &options,
+                                     rust::Str screen_styles,
+                                     rust::Str page_facts) {
+    rust::Vec<QtPrintedPage> printed;
+    if (pages.count() == 0) {
+        return printed;
+    }
+    render_on_qt_thread(pages.request(0).sandbox, [&] {
+        // It is the same for all.
+        const ProxyInUse proxy(pages.request(0).requests);
+        std::deque<OpenPage> open;
+        for (std::size_t index = 0; index < pages.count(); ++index) {
+            // The next ones load while this one is printed.
+            for (std::size_t next = index + open.size();
+                 next < pages.count() && open.size() < options.open_pages; ++next) {
+                // On screen the page is as wide as it will be on paper.  That is
+                // white already.  Headers and footers are printed on their own, and
+                // would cover the page.
+                open.emplace_back(pages.request(next), pages.files(next),
+                                  pages.requests(next),
+                                  QSize(options.view_width, options.view_height),
+                                  Qt::transparent);
+            }
+            QtPrintedPage page;
+            page.is_wide = false;
+            const bool is_there = open.front().finish_load(page.answer);
+            if (is_there) {
+                print(open.front().page(), options, screen_styles, page_facts,
+                      pages.files(index), pages.requests(index), page);
+            }
+            open.pop_front();
+            printed.push_back(std::move(page));
+            if (!is_there && options.stop_at_error) {
+                break;
             }
         }
-
-        printed.facts =
-            page.evaluate(QString::fromUtf8(page_facts.data(),
-                                            static_cast<int>(page_facts.size())),
-                          QWebEngineScript::ApplicationWorld)
-                .toString()
-                .toStdString();
-
-        printed.is_wide = options.wide_from > 0 &&
-                          content_size(page).width() > options.wide_from;
-        const QtPdfGeometry &paper =
-            printed.is_wide ? options.wide_paper : options.paper;
-
-        // Chromium rounds down to whole points, and Qt replaces a size within
-        // half a point of one it knows, such as A4, by its own, which is a
-        // fraction less than that.  So stay more than half a point above.
-        const auto inches = [](double mm) {
-            return (qRound(mm * 72.0 / 25.4) + 0.6) / 72.0;
-        };
-        const QPageSize size(QSizeF(inches(paper.page_width_mm),
-                                    inches(paper.page_height_mm)),
-                             QPageSize::Inch, QString(), QPageSize::ExactMatch);
-        const QMarginsF margins(paper.margin_left_mm, paper.margin_top_mm,
-                                paper.margin_right_mm, paper.margin_bottom_mm);
-        QPageLayout layout(size, QPageLayout::Portrait, QMarginsF(),
-                           QPageLayout::Millimeter);
-        if (!layout.isValid() || !layout.setMargins(margins) ||
-            layout.paintRect().isEmpty()) {
-            throw std::runtime_error("the margins leave no room on the page");
-        }
-
-        // Otherwise the page's own @page rules win over the options.  Not an
-        // element, which its content security policy could forbid.
-        page.evaluate(
-            QStringLiteral(
-                "{ const sheet = new CSSStyleSheet(); sheet.replaceSync('@page {"
-                "  size: %1in %2in !important;"
-                "  margin: %3mm %4mm %5mm %6mm !important }');"
-                "  document.adoptedStyleSheets ="
-                "    [...document.adoptedStyleSheets, sheet] }")
-                .arg(inches(paper.page_width_mm))
-                .arg(inches(paper.page_height_mm))
-                .arg(paper.margin_top_mm)
-                .arg(paper.margin_right_mm)
-                .arg(paper.margin_bottom_mm)
-                .arg(paper.margin_left_mm),
-            QWebEngineScript::ApplicationWorld);
-
-        // Shared for the same reason as in `evaluate`.
-        const auto pdf = std::make_shared<std::optional<QByteArray>>();
-        page.printToPdf([pdf](const QByteArray &bytes) { *pdf = bytes; },
-                        layout);
-        page.wait_until([&] { return pdf->has_value(); });
-        if ((*pdf)->isEmpty()) {
-            throw std::runtime_error("Qt WebEngine: could not print the page");
-        }
-        printed.answer = page.answer();
-        return **pdf;
     });
     return printed;
 }

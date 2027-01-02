@@ -1534,6 +1534,83 @@ fn html_headers_and_footers_get_the_names_in_their_url() {
     }
 }
 
+#[test]
+fn html_headers_and_footers_wait_for_their_scripts_at_the_same_time() {
+    const PAGES: u32 = 12;
+    const DELAY: Duration = Duration::from_secs(3);
+    // Every one of them has to get its time, whichever is printed first.  A page
+    // that the engine takes for hidden runs no animations.
+    let script = |name: &str| {
+        format!(
+            "<p id=p></p><script>\
+             const [, page] = /[?&]page=([^&]*)/.exec(location.search);\
+             let frames = 0;\
+             const count = () => {{ frames += 1; requestAnimationFrame(count) }};\
+             count();\
+             setTimeout(() => p.textContent = '{name}' + page + (frames > 1 ? 'ok' : 'hidden'),\
+                        2500)</script>"
+        )
+    };
+    for backend in backends() {
+        // On macOS, webkit does not run them in any page.
+        let runs_animations = backend != "webkit" || cfg!(not(target_os = "macos"));
+        let end = if runs_animations { "ok" } else { "hidden" };
+        let pages = Pages::new();
+        let style = "<style>p { break-after: page } p:last-child { break-after: auto }</style>";
+        let body: String = (1..=PAGES).map(|page| format!("<p>P{page}</p>")).collect();
+        let page = pages.add("page.html", &(style.to_owned() + &body));
+        // Another input with other settings, whose headers are not printed with the rest.
+        let last = pages.add("last.html", "<p>Last</p>");
+        let header = pages.add("header.html", &script("H"));
+        let footer = pages.add("footer.html", &script("F"));
+        let out = pages.output("out.pdf");
+        let path = |path: &Path| path.to_str().expect("UTF-8").to_owned();
+        let (page, last, out) = (path(&page), path(&last), path(&out));
+        let (header, footer) = (path(&header), path(&footer));
+        let delay = DELAY.as_millis().to_string();
+        let args = [
+            "--backend",
+            &backend,
+            "--margin-top",
+            "20mm",
+            "--margin-bottom",
+            "20mm",
+            &page,
+            "--header-html",
+            &header,
+            "--footer-html",
+            &footer,
+            "--javascript-delay",
+            &delay,
+            &last,
+            "--header-html",
+            &header,
+            "--javascript-delay",
+            &delay,
+            "--zoom",
+            "1.5",
+            &out,
+        ];
+        let start = Instant::now();
+        succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[]);
+        let time = start.elapsed();
+
+        let doc = Document::load(&out).expect("a PDF");
+        assert_eq!(doc.get_pages().len(), PAGES as usize + 1, "{backend}");
+        for page in 1..=PAGES {
+            assert_eq!(text(&doc, page), format!("P{page}"), "{backend}");
+            let expected = ["H", "F"].map(|name| format!("{name}{page}{end}"));
+            assert_eq!(bands(&doc, page), expected, "{backend}");
+        }
+        let expected = [format!("H{}{end}", PAGES + 1)];
+        assert_eq!(bands(&doc, PAGES + 1), expected, "{backend}");
+
+        // Less than one after the other would take.
+        let one_by_one = DELAY * (2 * PAGES + 1);
+        assert!(time < one_by_one, "{backend}: it took {time:?}");
+    }
+}
+
 /// Convert a page with a green header or footer of 100 pixels.
 fn green_band(backend: &str, args: &[&str]) -> Document {
     println!("{backend} {args:?}");

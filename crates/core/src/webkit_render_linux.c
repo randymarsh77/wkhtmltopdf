@@ -69,13 +69,16 @@ typedef struct {
     gboolean    replaced;
     gboolean    done;
     gboolean    failed;
+    /* When it was done, as g_get_monotonic_time() says it. */
+    gint64      done_at;
+    /* Ends it when it takes too long.  0 once that has happened. */
+    guint       timer;
     char        msg[1024];
 } LoadCtx;
 
 /* Who wants to know that a server wants another password. */
 typedef struct {
     const WkRequests *requests;
-    /* NULL once the page has loaded. */
     LoadCtx          *load;
     gboolean          failed;
     /* 401, or 407 if it is the proxy. */
@@ -83,9 +86,17 @@ typedef struct {
     char              msg[1024];
 } LoginCtx;
 
+/* What happens after this is not what the user asked for. */
+static void end_load(LoadCtx *ctx) {
+    ctx->done    = TRUE;
+    ctx->done_at = g_get_monotonic_time();
+    g_main_loop_quit(ctx->loop);
+}
+
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event,
                              gpointer data) {
     LoadCtx *ctx = data;
+    if (ctx->done) return;
     if (event == WEBKIT_LOAD_COMMITTED) {
         ctx->committed = TRUE;
     } else if (event == WEBKIT_LOAD_FINISHED) {
@@ -94,8 +105,7 @@ static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event,
             ctx->replaced = FALSE;
             return;
         }
-        ctx->done = TRUE;
-        g_main_loop_quit(ctx->loop);
+        end_load(ctx);
     }
 }
 
@@ -103,6 +113,8 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
                                 const gchar *uri, GError *err,
                                 gpointer data) {
     LoadCtx *ctx = data;
+    /* Where the page goes later may fail.  WebKit would show a page about that. */
+    if (ctx->done) return TRUE;   /* handled */
     if (g_error_matches(err, WEBKIT_NETWORK_ERROR,
                         WEBKIT_NETWORK_ERROR_CANCELLED)) {
         ctx->replaced = TRUE;
@@ -114,15 +126,7 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
         snprintf(ctx->msg, sizeof(ctx->msg), "%s", err->message);
         ctx->failed = TRUE;
     }
-    ctx->done = TRUE;
-    g_main_loop_quit(ctx->loop);
-    return TRUE;   /* handled */
-}
-
-/* Where the page goes later may fail.  WebKit would show a page about that. */
-static gboolean on_later_load_failed(WebKitWebView *wv, WebKitLoadEvent event,
-                                     const gchar *uri, GError *err,
-                                     gpointer data) {
+    end_load(ctx);
     return TRUE;   /* handled */
 }
 
@@ -150,11 +154,10 @@ static void fail_login(LoginCtx *ctx, WebKitAuthenticationRequest *request,
     ctx->failed = TRUE;
     ctx->status = status;
     snprintf(ctx->msg, sizeof(ctx->msg), "%s", message);
-    if (ctx->load) {
+    if (!ctx->load->done) {
         snprintf(ctx->load->msg, sizeof(ctx->load->msg), "%s", ctx->msg);
         ctx->load->failed = TRUE;
-        ctx->load->done   = TRUE;
-        g_main_loop_quit(ctx->load->loop);
+        end_load(ctx->load);
     }
     webkit_authentication_request_cancel(request);
 }
@@ -199,7 +202,7 @@ static gboolean on_authenticate(WebKitWebView *wv,
         return TRUE;   /* handled */
     }
     gboolean is_ours = requests->username && is_trusted(requests, host);
-    if (!is_ours && ctx->load && !ctx->load->committed) {
+    if (!is_ours && !ctx->load->done && !ctx->load->committed) {
         /* That is for the page itself. */
         fail_server_login(ctx, request, WK_WANTS_PASSWORD);
     } else if (!is_ours) {
@@ -223,10 +226,12 @@ static gboolean on_later_authenticate(WebKitWebView *wv,
 
 static gboolean load_timeout(gpointer data) {
     LoadCtx *ctx = data;
-    snprintf(ctx->msg, sizeof(ctx->msg), "it took longer than 60 seconds");
-    ctx->failed = TRUE;
-    ctx->done   = TRUE;
-    g_main_loop_quit(ctx->loop);
+    ctx->timer = 0;
+    if (!ctx->done) {
+        snprintf(ctx->msg, sizeof(ctx->msg), "it took longer than 60 seconds");
+        ctx->failed = TRUE;
+        end_load(ctx);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -256,13 +261,6 @@ static gboolean js_delay_done(gpointer data) {
 }
 
 /* ── Common: create web view, load URL, wait ─────────────────────────────── */
-
-static void close_page(WebKitWebView *wv, GMainLoop *loop) {
-    GtkWidget *window = gtk_widget_get_toplevel(GTK_WIDGET(wv));
-    if (window != GTK_WIDGET(wv)) gtk_widget_destroy(window);
-    g_object_unref(wv);
-    g_main_loop_unref(loop);
-}
 
 /* Remember what the page loads, by the URL it asked for. */
 static void on_resource_load_started(WebKitWebView *wv,
@@ -437,10 +435,36 @@ static char *evaluate(WebKitWebView *wv, GMainLoop *loop, const char *script) {
 }
 #endif
 
+/* A page that loads, or has loaded. */
+typedef struct {
+    WebKitWebView *wv;
+    GMainLoop     *loop;
+    LoadCtx        load;
+    LoginCtx       login;
+    gulong         login_handler;
+    /* The process that runs the page has ended.  Nothing will happen any more. */
+    gboolean       crashed;
+} LoadingPage;
+
 static void on_process_terminated(WebKitWebView *wv,
                                   WebKitWebProcessTerminationReason reason,
                                   gpointer data) {
-    *(gboolean *)data = TRUE;
+    LoadingPage *page = data;
+    page->crashed = TRUE;
+    if (!page->load.done) end_load(&page->load);
+}
+
+/* Whether or not it has loaded. */
+static void close_page(LoadingPage *page) {
+    WebKitWebView *wv = page->wv;
+    if (page->load.timer) g_source_remove(page->load.timer);
+    g_signal_handlers_disconnect_by_data(wv, &page->load);
+    g_signal_handlers_disconnect_by_data(wv, &page->login);
+    g_signal_handlers_disconnect_by_data(wv, page);
+    GtkWidget *window = gtk_widget_get_toplevel(GTK_WIDGET(wv));
+    if (window != GTK_WIDGET(wv)) gtk_widget_destroy(window);
+    g_object_unref(wv);
+    g_main_loop_unref(page->loop);
 }
 
 static int page_crashed(void) {
@@ -455,11 +479,13 @@ static void pause_for(GMainLoop *loop, int milliseconds) {
     g_main_loop_run(loop);
 }
 
-/* Adds a line to `errors` for each script that failed.  `crashed` becomes TRUE
- * when nothing will happen any more. */
-static int after_load(WebKitWebView *wv, GMainLoop *loop,
-                      const WkScripts *scripts, const gboolean *crashed,
+/* Adds a line to `errors` for each script that failed. */
+static int after_load(LoadingPage *page, const WkScripts *scripts,
                       GString *errors) {
+    WebKitWebView *wv   = page->wv;
+    GMainLoop     *loop = page->loop;
+    /* Another page may have been printed since this one was loaded. */
+    gboolean is_ready_later = *scripts->run_scripts || scripts->window_status;
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
     for (const char *const *script = scripts->run_scripts; *script; script++) {
         char *error = NULL;
@@ -469,7 +495,7 @@ static int after_load(WebKitWebView *wv, GMainLoop *loop,
             g_string_append_printf(errors, "%s\n", error);
             g_free(error);
         }
-        if (*crashed) return page_crashed();
+        if (page->crashed) return page_crashed();
     }
     /* For as long as it takes, as in the original. */
     gboolean is_ready = scripts->window_status == NULL;
@@ -477,7 +503,7 @@ static int after_load(WebKitWebView *wv, GMainLoop *loop,
         char *status = evaluate_in(wv, loop, NULL, "window.status", NULL);
         is_ready = !g_strcmp0(status, scripts->window_status);
         g_free(status);
-        if (*crashed) return page_crashed();
+        if (page->crashed) return page_crashed();
         if (!is_ready) pause_for(loop, 50);
     }
 #else
@@ -487,8 +513,10 @@ static int after_load(WebKitWebView *wv, GMainLoop *loop,
         return WK_ERR_RENDER;
     }
 #endif
-    pause_for(loop, scripts->js_delay_ms);
-    return *crashed ? page_crashed() : WK_OK;
+    gint64 now      = g_get_monotonic_time();
+    gint64 ready_at = is_ready_later ? now : page->load.done_at;
+    pause_for(loop, scripts->js_delay_ms - (int)((now - ready_at) / 1000));
+    return page->crashed ? page_crashed() : WK_OK;
 }
 
 /* ── Local files ─────────────────────────────────────────────────────────── */
@@ -727,24 +755,24 @@ static void give_answer(WebKitWebView *wv, WkAnswer *out_answer) {
     out_answer->url    = strdup(webkit_uri_response_get_uri(response));
 }
 
-/* The view gets its size from an off-screen window.
+/* Start to load a page.  close_page has to close it, unless this fails.
+ *
+ * The view gets its size from an off-screen window.
  * is_transparent leaves out the white behind the page.
  * css is a style sheet to add to the page, or NULL.
  * content_rules is the one of WkPdfOptions.
- * requests and appearance are those of WkPdfOptions.
+ * requests and appearance are those of WkPdfOptions.  requests have to stay until the
+ * page is closed.
  * resources gets the WebKitWebResources of the page by URL, or is NULL.
- * out_script_errors and out_answer are those of wk_render_pdf. */
-static int load_page(const char *url, int width, int height,
-                     const WkScripts *scripts, gboolean is_transparent,
-                     const char *css,
-                     const char *content_rules,
-                     const WkRequests *requests,
-                     const WkAppearance *appearance,
-                     GHashTable *resources,
-                     char **out_script_errors,
-                     WkAnswer *out_answer,
-                     WebKitWebView **out_wv,
-                     GMainLoop **out_loop) {
+ * beside is a view with the same requests to share processes with, or NULL. */
+static int start_load(LoadingPage *page,
+                      const char *url, int width, int height,
+                      const WkScripts *scripts, gboolean is_transparent,
+                      const char *css,
+                      const char *content_rules,
+                      const WkRequests *requests,
+                      const WkAppearance *appearance,
+                      GHashTable *resources, WebKitWebView *beside) {
     int rc = ensure_gtk();
     if (rc != WK_OK) return rc;
 
@@ -760,14 +788,21 @@ static int load_page(const char *url, int width, int height,
             return rc;
         }
     }
-    /* A context of its own, so that no cookies and passwords are left for the
-     * next page. */
-    WebKitWebContext *context = webkit_web_context_new_ephemeral();
-    set_proxy(context, &requests->proxy);
-    WebKitWebView *wv = WEBKIT_WEB_VIEW(
-        g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context,
-                     "user-content-manager", content, NULL));
-    g_object_unref(context);
+    WebKitWebView *wv;
+    if (beside) {
+        wv = WEBKIT_WEB_VIEW(
+            g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view", beside,
+                         "user-content-manager", content, NULL));
+    } else {
+        /* A context of its own, so that no cookies and passwords are left for
+         * the next page. */
+        WebKitWebContext *context = webkit_web_context_new_ephemeral();
+        set_proxy(context, &requests->proxy);
+        wv = WEBKIT_WEB_VIEW(
+            g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context,
+                         "user-content-manager", content, NULL));
+        g_object_unref(context);
+    }
     g_object_unref(content);
     g_object_ref_sink(wv);
     WebKitSettings *settings = webkit_web_view_get_settings(wv);
@@ -793,26 +828,32 @@ static int load_page(const char *url, int width, int height,
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(wv));
     gtk_widget_show_all(window);
 
+    *page = (LoadingPage){ .wv = wv, .loop = loop };
     rc = add_cookies(wv, loop, requests);
     if (rc != WK_OK) {
-        close_page(wv, loop);
+        close_page(page);
         return rc;
     }
 
-    LoadCtx ctx = { .loop = loop, .blocks_files = content_rules != NULL };
+    LoadCtx *ctx = &page->load;
+    ctx->loop         = loop;
+    ctx->blocks_files = content_rules != NULL;
 
     g_signal_connect(wv, "load-changed",
-                     G_CALLBACK(on_load_changed), &ctx);
+                     G_CALLBACK(on_load_changed), ctx);
     g_signal_connect(wv, "load-failed",
-                     G_CALLBACK(on_load_failed), &ctx);
+                     G_CALLBACK(on_load_failed), ctx);
+    g_signal_connect(wv, "web-process-terminated",
+                     G_CALLBACK(on_process_terminated), page);
     g_signal_connect(wv, "script-dialog",
                      G_CALLBACK(on_script_dialog), NULL);
 
-    LoginCtx login = { .requests = requests, .load = &ctx };
-    gulong login_handler = g_signal_connect(
-        wv, "authenticate", G_CALLBACK(on_authenticate), &login);
+    page->login.requests = requests;
+    page->login.load     = ctx;
+    page->login_handler  = g_signal_connect(
+        wv, "authenticate", G_CALLBACK(on_authenticate), &page->login);
 
-    guint timer = g_timeout_add_seconds(60, load_timeout, &ctx);
+    ctx->timer = g_timeout_add_seconds(60, load_timeout, ctx);
 
     /* Normalise bare paths to file:// URLs. */
     if (strncmp(url, "http://", 7) != 0 &&
@@ -829,44 +870,44 @@ static int load_page(const char *url, int width, int height,
             webkit_web_view_load_uri(wv, file_url);
         }
     } else if (requests->form_script) {
-        post_form(wv, &ctx, url, requests->form_script);
+        post_form(wv, ctx, url, requests->form_script);
     } else {
         load_request(wv, url, requests);
     }
 
-    if (!ctx.done) g_main_loop_run(loop);
-    g_source_remove(timer);
-    login.load = NULL;
-    /* The context ends with this function, and the page can go elsewhere. */
-    g_signal_handlers_disconnect_by_data(wv, &ctx);
+    return WK_OK;
+}
+
+/* Wait for the page, and for its scripts.
+ *
+ * out_script_errors and out_answer are those of wk_print_pdf. */
+static int finish_load(LoadingPage *page, const WkScripts *scripts,
+                       const WkAppearance *appearance,
+                       char **out_script_errors, WkAnswer *out_answer) {
+    WebKitWebView *wv    = page->wv;
+    GMainLoop     *loop  = page->loop;
+    LoginCtx      *login = &page->login;
+
+    if (!page->load.done) g_main_loop_run(loop);
     give_answer(wv, out_answer);
-    g_signal_connect(wv, "load-failed", G_CALLBACK(on_later_load_failed), NULL);
 
-    if (ctx.failed) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", ctx.msg);
-        if (login.failed) out_answer->status = login.status;
-        close_page(wv, loop);
+    if (page->load.failed) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", page->load.msg);
+        if (login->failed) out_answer->status = login->status;
         return WK_ERR_LOAD;
     }
-    if (!is_complete(wv, loop)) {
-        close_page(wv, loop);
-        return WK_ERR_LOAD;
-    }
+    if (page->crashed) return page_crashed();
+    if (!is_complete(wv, loop)) return WK_ERR_LOAD;
 
-    gboolean crashed = FALSE;
-    gulong   handler = g_signal_connect(wv, "web-process-terminated",
-                                        G_CALLBACK(on_process_terminated),
-                                        &crashed);
     GString *errors = g_string_new(NULL);
-    rc = after_load(wv, loop, scripts, &crashed, errors);
-    g_signal_handler_disconnect(wv, handler);
-    g_signal_handler_disconnect(wv, login_handler);
+    int rc = after_load(page, scripts, errors);
+    g_signal_handler_disconnect(wv, page->login_handler);
     g_signal_connect(wv, "authenticate", G_CALLBACK(on_later_authenticate),
                      NULL);
     give_answer(wv, out_answer);
-    if (rc == WK_OK && login.failed) {
-        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", login.msg);
-        out_answer->status = login.status;
+    if (rc == WK_OK && login->failed) {
+        snprintf(wk_err_buf, sizeof(wk_err_buf), "%s", login->msg);
+        out_answer->status = login->status;
         rc = WK_ERR_LOAD;
     }
     if (rc == WK_OK && errors->len > 0) {
@@ -874,19 +915,12 @@ static int load_page(const char *url, int width, int height,
     }
     g_string_free(errors, TRUE);
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
-    if (rc == WK_OK && appearance->style_script && enable_javascript) {
+    if (rc == WK_OK && appearance->style_script && scripts->enable_javascript) {
         /* The page may have thrown it away. */
         g_free(evaluate(wv, loop, appearance->style_script));
     }
 #endif
-    if (rc != WK_OK) {
-        close_page(wv, loop);
-        return rc;
-    }
-
-    *out_wv   = wv;
-    *out_loop = loop;
-    return WK_OK;
+    return rc;
 }
 
 /* ── Screen styles ───────────────────────────────────────────────────────── */
@@ -1075,7 +1109,7 @@ static int page_size(WebKitWebView *wv, GMainLoop *loop,
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * wk_render_pdf — HTML → PDF via WebKitPrintOperation
+ * wk_open_pdf, wk_print_pdf — HTML → PDF via WebKitPrintOperation
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 typedef struct {
@@ -1111,10 +1145,52 @@ static gboolean print_timeout(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-int wk_render_pdf(const char *url, const WkPdfOptions *opts,
-                  unsigned char **out_data, size_t *out_len,
-                  int *out_is_wide, char **out_facts, char **out_unread,
-                  char **out_script_errors, WkAnswer *out_answer) {
+struct WkPdfPage {
+    WkPdfOptions opts;
+    LoadingPage  loading;
+    /* By URL: see use_screen_styles. */
+    GHashTable  *resources;
+};
+
+int wk_open_pdf(const char *url, const WkPdfOptions *opts,
+                const WkPdfPage *beside, WkPdfPage **out_page) {
+    wk_err_buf[0] = '\0';
+    *out_page = NULL;
+
+    WkPdfPage *page = g_new0(WkPdfPage, 1);
+    page->opts      = *opts;
+    page->resources =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    opts = &page->opts;
+    /* On screen the page is as wide as it will be on paper.  Its scripts and
+     * media queries look at that, the latter also when it prints. */
+    int rc = start_load(&page->loading, url, opts->view_width, opts->view_height,
+                        &opts->scripts,
+                        /* The paper is white already.  Headers and footers are
+                         * printed on their own, and would cover the page. */
+                        TRUE, opts->paper.css, opts->content_rules,
+                        &opts->requests, &opts->appearance, page->resources,
+                        beside ? beside->loading.wv : NULL);
+    if (rc != WK_OK) {
+        g_hash_table_unref(page->resources);
+        g_free(page);
+        return rc;
+    }
+    *out_page = page;
+    return WK_OK;
+}
+
+void wk_close_pdf(WkPdfPage *page) {
+    g_signal_handlers_disconnect_by_data(page->loading.wv, page->resources);
+    close_page(&page->loading);
+    g_hash_table_unref(page->resources);
+    g_free(page);
+}
+
+int wk_print_pdf(WkPdfPage *page,
+                 unsigned char **out_data, size_t *out_len,
+                 int *out_is_wide, char **out_facts, char **out_unread,
+                 char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
     *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
     *out_is_wide = 0;
@@ -1122,35 +1198,24 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     *out_unread = NULL;
     *out_script_errors = NULL;
 
-    WebKitWebView *wv   = NULL;
-    GMainLoop     *loop = NULL;
-    GHashTable    *resources =
-        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
-    /* On screen the page is as wide as it will be on paper.  Its scripts and
-     * media queries look at that, the latter also when it prints. */
-    int rc = load_page(url, opts->view_width, opts->view_height,
-                       &opts->scripts,
-                       /* The paper is white already.  Headers and footers are
-                        * printed on their own, and would cover the page. */
-                       TRUE, opts->paper.css, opts->content_rules,
-                       &opts->requests, &opts->appearance, resources,
-                       out_script_errors, out_answer, &wv, &loop);
-    char *unread = NULL;
-    char *facts  = NULL;
-    if (rc == WK_OK) {
-        /* Where scripts are disabled ours do not run either. */
-        WebKitSettings *settings = webkit_web_view_get_settings(wv);
-        webkit_settings_set_enable_javascript(settings, TRUE);
-        if (!opts->print_media_type) {
-            unread = use_screen_styles(wv, loop, resources, opts->screen_styles);
-        }
-        facts = read_facts(wv, loop, opts->page_facts);
-        webkit_settings_set_enable_javascript(settings,
-                                              opts->scripts.enable_javascript != 0);
-    }
-    if (wv) g_signal_handlers_disconnect_by_data(wv, resources);
-    g_hash_table_unref(resources);
+    const WkPdfOptions *opts = &page->opts;
+    WebKitWebView      *wv   = page->loading.wv;
+    GMainLoop          *loop = page->loading.loop;
+    int rc = finish_load(&page->loading, &opts->scripts, &opts->appearance,
+                         out_script_errors, out_answer);
     if (rc != WK_OK) return rc;
+
+    /* Where scripts are disabled ours do not run either. */
+    WebKitSettings *settings = webkit_web_view_get_settings(wv);
+    webkit_settings_set_enable_javascript(settings, TRUE);
+    char *unread = NULL;
+    if (!opts->print_media_type) {
+        unread = use_screen_styles(wv, loop, page->resources,
+                                   opts->screen_styles);
+    }
+    char *facts = read_facts(wv, loop, opts->page_facts);
+    webkit_settings_set_enable_javascript(settings,
+                                          opts->scripts.enable_javascript != 0);
 
     /* ── Paper ───────────────────────────────────────────────────────── */
     const WkPaper *paper = &opts->paper;
@@ -1160,7 +1225,6 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         if (rc != WK_OK) {
             free(facts);
             free(unread);
-            close_page(wv, loop);
             return rc;
         }
         if (page_width > opts->wide_from) {
@@ -1179,7 +1243,6 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         snprintf(wk_err_buf, sizeof(wk_err_buf), "mkstemp failed");
         free(facts);
         free(unread);
-        close_page(wv, loop);
         return WK_ERR_IO;
     }
     close(fd);
@@ -1268,7 +1331,6 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     g_object_unref(page_setup);
     g_object_unref(ps);
     if (result == WK_OK) out_answer->missing_parts = copy_missing_parts(wv);
-    close_page(wv, loop);
 
     if (result == WK_OK) {
         *out_facts  = facts;
@@ -1378,12 +1440,19 @@ int wk_render_png(const char *url,
     int width  = viewport_width;
     int height = viewport_height > 0 ? viewport_height : 10;
 
-    WebKitWebView *wv   = NULL;
-    GMainLoop     *loop = NULL;
-    int rc = load_page(url, width, height, scripts, FALSE,
-                       WK_HIDE_SCROLL_BARS, content_rules, requests, appearance,
-                       NULL, out_script_errors, out_answer, &wv, &loop);
+    LoadingPage loading;
+    int rc = start_load(&loading, url, width, height, scripts, FALSE,
+                        WK_HIDE_SCROLL_BARS, content_rules, requests, appearance,
+                        NULL, NULL);
     if (rc != WK_OK) return rc;
+    WebKitWebView *wv   = loading.wv;
+    GMainLoop     *loop = loading.loop;
+    rc = finish_load(&loading, scripts, appearance, out_script_errors,
+                     out_answer);
+    if (rc != WK_OK) {
+        close_page(&loading);
+        return rc;
+    }
 
     rc = fit_view(wv, loop, smart_width != 0, viewport_height <= 0,
                   &width, &height);
@@ -1393,7 +1462,7 @@ int wk_render_png(const char *url,
         if (!page) rc = WK_ERR_RENDER;
     }
     if (rc == WK_OK) out_answer->missing_parts = copy_missing_parts(wv);
-    close_page(wv, loop);
+    close_page(&loading);
     if (rc != WK_OK) return rc;
 
     /* The page can be larger than the picture. */

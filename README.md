@@ -208,8 +208,9 @@ URL, for its scripts.
 * Without `--margin-top`, an HTML header gets as much room as it needs, and the
   same goes for `--margin-bottom` and a footer.  The original often leaves too
   little.
-* An HTML header with scripts is printed anew for each page, which takes up to a
-  second a page.  One without scripts is printed once.
+* An HTML header with scripts is printed anew for each page, and one without scripts
+  once.  Up to eight are open at the same time, so that `--javascript-delay` counts
+  once for every eight.
 
 `printpdf` replaces only `[page]`, `[toPage]`, `[title]`, `[date]` and `[url]`.
 
