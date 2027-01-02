@@ -436,7 +436,7 @@ static int set_proxy(WKWebsiteDataStore *store, const WkProxy *proxy) {
                             : nw_proxy_config_create_http_connect(endpoint, NULL);
         if (proxy->username) {
             /* Nobody asks for it later with SOCKS.  With HTTP, WebKit asks the delegate
-             * only in programs that were built with the SDK of a newer macOS. */
+             * only in programs that were built with the SDK of macOS 15 or newer. */
             nw_proxy_config_set_username_and_password(config, proxy->username,
                                                       proxy->password);
         }
@@ -683,6 +683,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     give_answer(delegate, out_answer);
 
     if (!delegate.loadDone) {
+        out_answer->timed_out = 1;
         snprintf(wk_err_buf, sizeof(wk_err_buf),
                  "it took longer than 60 seconds");
         return WK_ERR_LOAD;
@@ -769,7 +770,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
         *out_is_wide = 0;
         *out_facts = NULL;
         *out_unread = NULL;
@@ -1030,7 +1031,7 @@ int wk_render_png(const char *url,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
         *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 

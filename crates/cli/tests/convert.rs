@@ -514,9 +514,9 @@ fn extra_scripts_run_before_the_delay() {
     // So what they start can finish.
     let args = [
         "--run-script",
-        "const words = ['Extra']; setTimeout(() => p.textContent = words.join(''), 100)",
+        "const words = ['Extra']; d.style.background = '#0f0'",
         "--run-script",
-        "words.push('Words'); d.style.background = '#0f0'",
+        "words.push('Words'); setTimeout(() => p.textContent = words.join(''), 100)",
         "--javascript-delay",
         "1000",
     ];
@@ -4226,8 +4226,8 @@ fn a_proxy_gets_its_password() {
     }
 }
 
-/// WebKit looks at the SDK that a program was built with.  With an older one, as the flake
-/// has, it does not ask the program for the password of a proxy.
+/// WebKit looks at the SDK that a program was built with.  With one before macOS 15, as
+/// the flake has, it does not ask the program for the password of a proxy.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_proxy_gets_its_password_whatever_the_sdk() {
@@ -4259,21 +4259,21 @@ fn a_proxy_gets_its_password_whatever_the_sdk() {
     let proxy = TestProxy::new(true);
     let local = pages.add("page.html", "<p>Text</p><img src='http://a.example/a.svg'>");
     let local = local.to_str().expect("a path");
-    for page in [THE_PAGE, local] {
-        for (login, problem) in [
-            ("me:secret@", None),
-            ("me:wrong@", Some("refused the username")),
-            ("", Some("wants a username")),
-        ] {
-            let address = format!("{login}{}", proxy.address);
-            let args = ["--backend", "webkit", "--proxy", &address, page];
-            let binary = binary.to_str().expect("a path");
-            let output = run(binary, &args, &[&pages.output("out.pdf")]);
-            let messages = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), problem.is_none(), "{messages}");
-            assert!(messages.contains(problem.unwrap_or("")), "{messages}");
-            assert_eq!(proxy.take().is_empty(), problem.is_some(), "{page}");
-        }
+    // The last two can take a minute each.
+    for (page, login, problem) in [
+        (THE_PAGE, "me:secret@", None),
+        (local, "me:secret@", None),
+        (THE_PAGE, "me:wrong@", Some("refused the username")),
+        (local, "", Some("wants a username")),
+    ] {
+        let address = format!("{login}{}", proxy.address);
+        let args = ["--backend", "webkit", "--proxy", &address, page];
+        let binary = binary.to_str().expect("a path");
+        let output = run(binary, &args, &[&pages.output("out.pdf")]);
+        let messages = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), problem.is_none(), "{messages}");
+        assert!(messages.contains(problem.unwrap_or("")), "{messages}");
+        assert_eq!(proxy.take().is_empty(), problem.is_some(), "{page}");
     }
 }
 

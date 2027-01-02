@@ -115,6 +115,7 @@ mod ffi {
         pub status: c_int,
         pub url: *mut c_char,
         pub missing_parts: *mut c_char,
+        pub timed_out: c_int,
     }
 
     extern "C" {
@@ -433,7 +434,28 @@ fn script_warnings(errors: *mut std::os::raw::c_char) -> Vec<String> {
 /// What is wrong with a page, from what the C side returned and the server answered:
 /// an error for one that is not there, and otherwise that it is the page of an error.
 #[cfg(has_webkit)]
-fn check(rc: i32, url: &str, answer: &ffi::WkAnswer) -> Result<Option<LoadError>, RenderError> {
+fn check(
+    rc: i32,
+    url: &str,
+    answer: &ffi::WkAnswer,
+    requests: &PageRequests,
+) -> Result<Option<LoadError>, RenderError> {
+    // In a program built with the SDK of macOS 14 or older, WebKit does not say that the
+    // proxy refuses the password.  Now and then it only waits, and on macOS 26 always.
+    #[cfg(target_os = "macos")]
+    if let (true, Some(proxy)) = (answer.timed_out != 0, &requests.proxy) {
+        if proxy.refuses_login(url) {
+            return Err(RenderError::LoadFailed(LoadError {
+                url: url.into(),
+                status: Some(407),
+                message: proxy.login_failed(proxy.login.is_some()),
+                ..LoadError::default()
+            }));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = requests;
+
     let answered = take_string(answer.url).unwrap_or_else(|| url.into());
     let error = LoadError::of_answer(&answered, answer.status.into());
     Err(match rc {
@@ -473,6 +495,7 @@ const NO_ANSWER: ffi::WkAnswer = ffi::WkAnswer {
     status: 0,
     url: std::ptr::null_mut(),
     missing_parts: std::ptr::null_mut(),
+    timed_out: 0,
 };
 
 #[cfg(has_webkit)]
@@ -641,7 +664,7 @@ pub fn webkit_print_to_pdf(
     let mut warnings = script_warnings(script_errors);
     warnings.extend(request_warnings);
 
-    let load_error = check(rc, &url_str, &answer)?;
+    let load_error = check(rc, &url_str, &answer, &opts.requests)?;
     let guard = opts.files.guard(input);
     let missing_parts = guard.missing(missing_parts(&answer));
     warnings.extend(guard.warnings());
@@ -780,7 +803,7 @@ impl Renderer for WebkitRenderer {
         let mut warnings = script_warnings(script_errors);
         warnings.extend(request_warnings);
 
-        let load_error = check(rc, &url_str, &answer)?;
+        let load_error = check(rc, &url_str, &answer, &self.requests)?;
         let guard = self.files.guard(input);
         let missing_parts = guard.missing(missing_parts(&answer));
         warnings.extend(guard.warnings());

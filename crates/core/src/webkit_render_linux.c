@@ -1116,7 +1116,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   int *out_is_wide, char **out_facts, char **out_unread,
                   char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
-    *out_answer = (WkAnswer){ 0, NULL, NULL };
+    *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
     *out_is_wide = 0;
     *out_facts = NULL;
     *out_unread = NULL;
@@ -1370,7 +1370,7 @@ int wk_render_png(const char *url,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
-    *out_answer = (WkAnswer){ 0, NULL, NULL };
+    *out_answer = (WkAnswer){ 0, NULL, NULL, 0 };
     *out_script_errors = NULL;
 
     /* Low at first, as the original does it: a page is not lower than its
