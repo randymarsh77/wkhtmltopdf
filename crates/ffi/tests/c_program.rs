@@ -496,11 +496,12 @@ fn local_files_can_be_blocked() {
             let is_near = pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) < 60);
             assert!(is_near, "{backend}, {blocks}: {pixel:?}");
 
-            // WebKit does not say what it blocks.
+            // WebKitGTK does not say what it blocks.
+            let is_silent = backend == "webkit" && cfg!(target_os = "linux");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
                 stderr.contains("Blocked access to file"),
-                blocks == "true" && backend != "webkit",
+                blocks == "true" && !is_silent,
                 "{backend}: {stderr}"
             );
         }

@@ -108,7 +108,7 @@ is not given.
 | What is on `localhost` never comes through the proxy | `webkit` on macOS, `qt` |
 | Pages of `http` need a proxy that allows `CONNECT` to their port, which many allow for `https` only | `webkit` on macOS |
 | `--proxy` needs macOS 14 | `webkit` on macOS |
-| A local page is printed without its pictures, and without a word, when the proxy wants a password and none is given | `chrome`, `qt` |
+| A local page is printed without its pictures when the proxy wants a password and none is given, and each is named as one that did not load | `chrome`, `qt` |
 
 `chrome` and `qt` ask a proxy with a password for `http://wkhtmltopdf.invalid/` before
 they load a page that does not come through it itself, such as a local one.  No such
@@ -137,8 +137,25 @@ The last line on stderr is that of the original, such as
 `wkhtmltopdf_http_error_code` gives its number, 1203.  They say `UnknownNetworkError`
 and 1099 when no server answered, where the original can tell more.
 
-What the page loads is another matter: pictures, style sheets and frames that do not
-load are not reported.
+What a page loads, such as pictures, style sheets, scripts, fonts and frames, can be
+missing too.  There is a document in any case, and as in the original the rest depends on
+the URL:
+
+| What does not load | What is said | The exit code |
+|---|---|---|
+| A URL that ends in `css`, `js`, `svg`, `png`, `jpg`, `jpeg` or `gif` | a warning | 0 |
+| The same with `--load-media-error-handling abort` | an error | 1 |
+| Any other URL, such as `picture.php`, `lib.min.js`, a font or a frame | an error | 1 |
+
+The engines do not all know what fails:
+
+| What is not as in the original | Where |
+|---|---|
+| Pictures and fonts that a local style sheet uses are missing without a word, and so are local files that scripts ask for | `webkit` on macOS |
+| The same for a style sheet from another server than the page, and for every style sheet from a server before Qt 6.5 | `qt` |
+| A picture that is broken can count as one that is missing, and a script from another server that the page may not use does | `qt` |
+| What the engine itself does not let the page use, such as a font that the server has for its own pages only, is missing without a word | everywhere |
+| Files that `--disable-local-file-access` blocks are a warning, and the exit code stays 0 | everywhere; `webkit` on Linux does not say what it blocks |
 
 ### Scripts
 
@@ -273,8 +290,9 @@ pages in frames.  This differs from the original, which blocks them by default.
   the others.  It can be given more than once.
 * `--enable-local-file-access` allows every file, also with `--allow`.
 
-`chrome` and `qt` name the files that they block, on stderr.  `webkit` cannot.
-It also follows a symbolic link in an allowed folder to a file outside of it,
+`chrome` and `qt` name the files that they block, on stderr.  `webkit` names them on
+macOS, except for those that style sheets and scripts ask for, and on Linux it cannot.
+`webkit` also follows a symbolic link in an allowed folder to a file outside of it,
 which `chrome`, `qt` and the original do not.
 
 With `qt`, the scripts of a local page can also read the files that it can use,

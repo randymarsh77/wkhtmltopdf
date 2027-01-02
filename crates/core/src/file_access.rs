@@ -16,6 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use percent_encoding::{percent_decode_str, AsciiSet};
 use wkhtmltopdf_settings::LoadPage;
 
+use crate::load_error::LoadError;
 use crate::renderer::{path_url, HtmlInput, NOT_IN_ANY_PATH, NOT_IN_A_PATH};
 
 /// The local files that pages may use besides themselves.
@@ -228,6 +229,20 @@ impl FileGuard {
         false
     }
 
+    /// Those of the parts of a page that an engine could not show that are not there.
+    /// Others are blocked, or are files that it could not read, such as broken pictures.
+    pub(crate) fn missing(&self, parts: Vec<LoadError>) -> Vec<LoadError> {
+        let is_missing = |part: &LoadError| {
+            let scheme = part.url.split(':').next().unwrap_or_default();
+            if ["about", "blob", "data"].contains(&scheme) || !self.allows(&part.url) {
+                return false;
+            }
+            let file = (scheme == "file").then(|| file_path(&part.url)).flatten();
+            !file.is_some_and(|file| std::fs::File::open(file).is_ok())
+        };
+        parts.into_iter().filter(is_missing).collect()
+    }
+
     /// A message for each file that was blocked.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let blocked = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
@@ -322,6 +337,37 @@ mod tests {
         assert!(!guard.allows(&upper), "{upper}");
         assert!(!guard.allows("file://server/share/a.png"));
         assert!(!guard.allows("file:"));
+    }
+
+    #[test]
+    fn only_what_is_not_there_is_missing() {
+        let site = site();
+        let url = |name: &str| file_url(&site.path().join(name));
+        let page = HtmlInput::File(site.path().join("in.html"));
+        let missing = |access: &FileAccess| {
+            let urls = [
+                url("assets/a b.png"),
+                url("none.png"),
+                "data:,x".into(),
+                "cid:1".into(),
+                "http://a/b".into(),
+            ];
+            let parts = urls.map(|url| LoadError {
+                url,
+                ..LoadError::default()
+            });
+            let guard = access.guard(&page);
+            let missing = guard.missing(parts.into()).into_iter();
+            (missing.map(|part| part.url).collect(), guard.warnings())
+        };
+        let elsewhere = ["cid:1".to_owned(), "http://a/b".to_owned()];
+        let (parts, warnings): (Vec<_>, _) = missing(&FileAccess::default());
+        assert_eq!(parts, [&[url("none.png")], &elsewhere[..]].concat());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Nobody is told whether it is there.
+        let (parts, warnings): (Vec<_>, _) = missing(&FileAccess::only([]));
+        assert_eq!(parts, elsewhere);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 
     #[test]

@@ -272,6 +272,74 @@ static void on_resource_load_started(WebKitWebView *wv,
                         g_object_ref(resource));
 }
 
+/* ── Parts of the page that do not load ──────────────────────────────────── */
+
+/* The view has WkAnswer.missing_parts under this name, as a GString. */
+static const char kMissingParts[] = "wkhtmltopdf-missing-parts";
+
+static void add_missing(WebKitWebView *wv, WebKitWebResource *resource,
+                        int status, const char *message) {
+    /* The page itself is not a part of it. */
+    if (g_object_get_data(G_OBJECT(resource), "is-page")) return;
+    char *line = g_strdup(message);
+    g_strdelimit(line, "\r\n", ' ');
+    g_string_append_printf(g_object_get_data(G_OBJECT(wv), kMissingParts),
+                           "%d\t%s\t%s\n", status,
+                           webkit_web_resource_get_uri(resource), line);
+    g_free(line);
+}
+
+static int status_of(WebKitWebResource *resource) {
+    WebKitURIResponse *response = webkit_web_resource_get_response(resource);
+    return response ? (int)webkit_uri_response_get_status_code(response) : 0;
+}
+
+static void on_part_finished(WebKitWebResource *resource, gpointer wv) {
+    int status = status_of(resource);
+    if (status >= 400) add_missing(wv, resource, status, "");
+}
+
+/* It finishes too, after this. */
+static void on_part_failed(WebKitWebResource *resource, GError *err,
+                           gpointer wv) {
+    /* Errors without a domain are for what WebKit does not let the page use, such
+     * as a script that is for the pages of another server only. */
+    if (status_of(resource) >= 400 || !*g_quark_to_string(err->domain) ||
+        g_error_matches(err, WEBKIT_NETWORK_ERROR,
+                        WEBKIT_NETWORK_ERROR_CANCELLED)) {
+        return;
+    }
+    add_missing(wv, resource, 0, err->message);
+}
+
+static void on_part_started(WebKitWebView *wv, WebKitWebResource *resource,
+                            WebKitURIRequest *request, gpointer data) {
+    if (resource == webkit_web_view_get_main_resource(wv)) {
+        g_object_set_data(G_OBJECT(resource), "is-page", GINT_TO_POINTER(1));
+    }
+    /* The view can be gone before the resource is. */
+    g_signal_connect_object(resource, "finished", G_CALLBACK(on_part_finished),
+                            wv, 0);
+    g_signal_connect_object(resource, "failed", G_CALLBACK(on_part_failed), wv,
+                            0);
+}
+
+static void free_string(gpointer string) {
+    g_string_free(string, TRUE);
+}
+
+static void follow_parts(WebKitWebView *wv) {
+    g_object_set_data_full(G_OBJECT(wv), kMissingParts, g_string_new(NULL),
+                           free_string);
+    g_signal_connect(wv, "resource-load-started", G_CALLBACK(on_part_started),
+                     NULL);
+}
+
+static char *copy_missing_parts(WebKitWebView *wv) {
+    GString *parts = g_object_get_data(G_OBJECT(wv), kMissingParts);
+    return strdup(parts->str);
+}
+
 /* Where scripts of ours run, so that the page cannot see them. */
 static const char *const kWorld = "wkhtmltopdf";
 
@@ -709,6 +777,7 @@ static int load_page(const char *url, int width, int height,
      * see use_screen_styles. */
     webkit_settings_set_enable_javascript_markup(settings, enable_javascript);
     apply_appearance(settings, content, appearance);
+    follow_parts(wv);
     if (resources) {
         g_signal_connect(wv, "resource-load-started",
                          G_CALLBACK(on_resource_load_started), resources);
@@ -1047,7 +1116,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   int *out_is_wide, char **out_facts, char **out_unread,
                   char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
-    *out_answer = (WkAnswer){ 0, NULL };
+    *out_answer = (WkAnswer){ 0, NULL, NULL };
     *out_is_wide = 0;
     *out_facts = NULL;
     *out_unread = NULL;
@@ -1198,6 +1267,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
     gtk_paper_size_free(paper_size);
     g_object_unref(page_setup);
     g_object_unref(ps);
+    if (result == WK_OK) out_answer->missing_parts = copy_missing_parts(wv);
     close_page(wv, loop);
 
     if (result == WK_OK) {
@@ -1300,7 +1370,7 @@ int wk_render_png(const char *url,
                   unsigned char **out_data, size_t *out_len,
                   char **out_script_errors, WkAnswer *out_answer) {
     wk_err_buf[0] = '\0';
-    *out_answer = (WkAnswer){ 0, NULL };
+    *out_answer = (WkAnswer){ 0, NULL, NULL };
     *out_script_errors = NULL;
 
     /* Low at first, as the original does it: a page is not lower than its
@@ -1322,6 +1392,7 @@ int wk_render_png(const char *url,
         page = take_snapshot(wv, loop, WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
         if (!page) rc = WK_ERR_RENDER;
     }
+    if (rc == WK_OK) out_answer->missing_parts = copy_missing_parts(wv);
     close_page(wv, loop);
     if (rc != WK_OK) return rc;
 

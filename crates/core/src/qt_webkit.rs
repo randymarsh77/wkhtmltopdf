@@ -89,6 +89,9 @@ mod ffi {
         default_encoding: String,
         /// The script that adds a style sheet to a page, or empty.
         style_script: String,
+        /// The script that finds the parts of the page that do not load.  It writes each
+        /// to the console after `TOKEN`, which is to be replaced.
+        find_missing: String,
         /// Evaluated in order as soon as the page has loaded.
         run_scripts: Vec<String>,
         /// When not empty, wait until `window.status` is this string.
@@ -132,6 +135,13 @@ mod ffi {
         view_height: i32,
     }
 
+    /// A part of the page that may not have loaded.
+    struct QtPart {
+        url: String,
+        /// Of HTTP, or 0 if it is not known.
+        status: i32,
+    }
+
     /// What came of the request for the page.
     #[derive(Default)]
     struct QtAnswer {
@@ -143,6 +153,7 @@ mod ffi {
         url: String,
         /// Why the page is missing, if there is more to say than the status.
         message: String,
+        parts: Vec<QtPart>,
     }
 
     struct QtPicture {
@@ -202,7 +213,15 @@ impl ffi::QtAnswer {
             url: url.into(),
             status: LoadError::of_answer(url, status).and_then(|error| error.status),
             message: self.message.clone(),
+            ..LoadError::default()
         }))
+    }
+
+    /// The parts of the page that did not load.
+    pub(crate) fn missing_parts(&self, files: &FileGuard) -> Vec<LoadError> {
+        let parts = self.parts.iter();
+        let parts = parts.map(|part| LoadError::of_part(&part.url, part.status.into(), ""));
+        files.missing(parts.collect())
     }
 }
 

@@ -62,6 +62,10 @@ typedef struct {
     const char *const *run_scripts;
     const char *window_status;
     int    js_delay_ms;
+    /* On macOS, a script that sends what it finds of the parts of a page that do
+     * not load to the message handler `wkhtmltopdf`: see missing_parts.js.  NULL
+     * elsewhere. */
+    const char        *find_missing;
 } WkScripts;
 
 /* ── Proxy ───────────────────────────────────────────────────────────────── */
@@ -180,6 +184,10 @@ typedef struct {
     /* The URL that it is for, as a malloc'd string to free with wk_free(), or
      * NULL. */
     char  *url;
+    /* The parts of the page that may not have loaded, such as pictures, once it is
+     * rendered: a line for each, with what the server answered as above, the URL and
+     * what else there is to say about it, and tabs between them.  Freed like url. */
+    char  *missing_parts;
 } WkAnswer;
 
 /* ── Functions ───────────────────────────────────────────────────────────── */

@@ -192,6 +192,7 @@ impl Renderer for ChromeRenderer {
             mime_type: "image/png".into(),
             warnings: page.warnings(),
             load_error: page.load_error(),
+            missing_parts: page.missing_parts(),
         })
     }
 }
@@ -326,7 +327,8 @@ pub fn chrome_print_to_pdf(
     }))?;
     Ok(PrintedPage::new(pdf, scale, facts, [])
         .with_warnings(page.warnings())
-        .with_load_error(page.load_error()))
+        .with_load_error(page.load_error())
+        .with_missing_parts(page.missing_parts()))
 }
 
 // ---------------------------------------------------------------------------
