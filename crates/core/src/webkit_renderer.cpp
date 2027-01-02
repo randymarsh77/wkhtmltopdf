@@ -119,6 +119,9 @@ QApplication *create_application(bool sandbox) {
 #endif
     arg("--webEngineArgs");
     arg("--disable-gpu");
+    // Nobody scrolls to what is further down.  Qt does not follow
+    // --disable-lazy-loading, which Chrome has for it.
+    arg("--blink-settings=lazyLoadEnabled=false");
     argc = static_cast<int>(argv.size());
     argv.push_back(nullptr);
 

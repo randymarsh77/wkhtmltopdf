@@ -384,6 +384,33 @@ static void apply_appearance(WebKitSettings *settings,
     }
 }
 
+/* Load pictures and frames with loading=lazy at once: nobody scrolls to them.
+ * Before WebKitGTK 2.42 there is no setting for it. */
+static void load_lazy(WebKitSettings *settings,
+                      WebKitUserContentManager *content,
+                      const WkScripts *scripts) {
+#if WEBKIT_CHECK_VERSION(2, 42, 0)
+    WebKitFeatureList *features = webkit_settings_get_all_features();
+    for (gsize i = 0; i < webkit_feature_list_get_length(features); i++) {
+        WebKitFeature *feature = webkit_feature_list_get(features, i);
+        const char *name = webkit_feature_get_identifier(feature);
+        if (!strcmp(name, "LazyImageLoading") ||
+            !strcmp(name, "LazyIframeLoading")) {
+            webkit_settings_set_feature_enabled(settings, feature, FALSE);
+        }
+    }
+    webkit_feature_list_unref(features);
+
+    /* It is for the scripts of the page. */
+    if (!scripts->enable_javascript) return;
+    WebKitUserScript *script = webkit_user_script_new(
+        scripts->loading_property, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(content, script);
+    webkit_user_script_unref(script);
+#endif
+}
+
 /* ── Scripts ─────────────────────────────────────────────────────────────── */
 
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
@@ -812,6 +839,7 @@ static int start_load(LoadingPage *page,
      * see use_screen_styles. */
     webkit_settings_set_enable_javascript_markup(settings, enable_javascript);
     apply_appearance(settings, content, appearance);
+    load_lazy(settings, content, scripts);
     follow_parts(wv);
     if (resources) {
         g_signal_connect(wv, "resource-load-started",

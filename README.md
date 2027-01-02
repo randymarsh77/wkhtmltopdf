@@ -148,6 +148,10 @@ the URL:
 | The same with `--load-media-error-handling abort` | an error | 1 |
 | Any other URL, such as `picture.php`, `lib.min.js`, a font or a frame | an error | 1 |
 
+Pictures and frames with `loading=lazy` are loaded like all others, and the page waits for
+them.  For `webkit` that takes macOS 13.3 or WebKitGTK 2.42; with older ones, those further
+down are missing.
+
 The engines do not all know what fails:
 
 | What is not as in the original | Where |

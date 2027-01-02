@@ -63,6 +63,7 @@ mod ffi {
         pub window_status: *const c_char,
         pub js_delay_ms: c_int,
         pub find_missing: *const c_char,
+        pub loading_property: *const c_char,
     }
 
     #[repr(C)]
@@ -227,6 +228,7 @@ struct CScripts {
     window_status: Option<std::ffi::CString>,
     js_delay_ms: std::os::raw::c_int,
     find_missing: Option<std::ffi::CString>,
+    loading_property: std::ffi::CString,
 }
 
 #[cfg(has_webkit)]
@@ -243,6 +245,7 @@ impl CScripts {
             ))?),
             #[cfg(not(target_os = "macos"))]
             find_missing: None,
+            loading_property: c_string(include_str!("loading_property.js"))?,
         })
     }
 
@@ -254,6 +257,7 @@ impl CScripts {
             window_status: pointer_or_null(&self.window_status),
             js_delay_ms: self.js_delay_ms,
             find_missing: pointer_or_null(&self.find_missing),
+            loading_property: self.loading_property.as_ptr(),
         }
     }
 }
