@@ -394,8 +394,8 @@ static void load_lazy(WebKitSettings *settings,
     for (gsize i = 0; i < webkit_feature_list_get_length(features); i++) {
         WebKitFeature *feature = webkit_feature_list_get(features, i);
         const char *name = webkit_feature_get_identifier(feature);
-        if (!strcmp(name, "LazyImageLoadingEnabled") ||
-            !strcmp(name, "LazyIframeLoadingEnabled")) {
+        if (!strcmp(name, "LazyImageLoading") ||
+            !strcmp(name, "LazyIframeLoading")) {
             webkit_settings_set_feature_enabled(settings, feature, FALSE);
         }
     }

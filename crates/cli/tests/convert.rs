@@ -4480,7 +4480,7 @@ fn what_is_lazy_is_in_the_document() {
          const isOld = [HTMLImageElement, HTMLIFrameElement].some(\
          (kind) => !('loading' in kind.prototype));\
          document.body.append(isOld ? 'Old' : document.images[0].loading)</script>\
-         <img loading=lazy width=100 height=100 src=/missing.png>"
+         <img loading=lazy style='visibility: hidden' src=/missing.png>"
     );
     let svg = |colour| ("image/svg+xml", picture(colour));
     let (red, blue, green) = (svg("#c80000"), svg("#0000c8"), svg("#00aa00"));
