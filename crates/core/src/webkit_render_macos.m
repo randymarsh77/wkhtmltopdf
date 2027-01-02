@@ -40,7 +40,7 @@ static BOOL on_main_thread(void) {
 
 /* ── Navigation delegate ─────────────────────────────────────────────────── */
 
-@interface WKRenderDelegate : NSObject <WKNavigationDelegate>
+@interface WKRenderDelegate : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
 @property (atomic) BOOL loadDone;
 @property (atomic) BOOL loadFailed;
 /* The process that runs the page has ended.  Nothing will happen any more. */
@@ -58,6 +58,11 @@ static BOOL on_main_thread(void) {
 @property (atomic, strong) NSURL *answered;
 @property (atomic) NSInteger nextStatus;
 @property (atomic, strong) NSURL *nextAnswered;
+/* WkAnswer.missing_parts, and the URLs in it. */
+@property (atomic, strong) NSMutableString *missingParts;
+@property (atomic, strong) NSMutableSet<NSString *> *missingUrls;
+/* WebKit says what it loads, except for local files. */
+@property (atomic) BOOL knowsLoads;
 @end
 
 /* Whether a host may get the cookies and the password. */
@@ -84,6 +89,92 @@ static BOOL is_trusted(const WkRequests *requests, NSString *host) {
      * take a pointer to them from the same translation unit. */
     @public BOOL _loadDone;
     @public BOOL _loadFailed;
+}
+
+- (instancetype)init {
+    self = [super init];
+    self.missingParts = [NSMutableString string];
+    self.missingUrls  = [NSMutableSet set];
+    return self;
+}
+
+- (void)addMissing:(NSString *)url
+            status:(NSInteger)status
+           message:(NSString *)message {
+    if (!url || [self.missingUrls containsObject:url]) return;
+    [self.missingUrls addObject:url];
+    message = [[message componentsSeparatedByCharactersInSet:
+                            NSCharacterSet.newlineCharacterSet]
+        componentsJoinedByString:@" "];
+    [self.missingParts
+        appendFormat:@"%ld\t%@\t%@\n", (long)status, url, message ?: @""];
+}
+
+/* Whether a load of WebKit is for a part of the page that can be seen.  `load` has
+ * no public name: it is a _WKResourceLoadInfo. */
+- (BOOL)isPart:(NSObject *)load {
+    enum {
+        Manifest = 0, Beacon = 1, CSPReport = 2, Document = 3, Media = 7, Ping = 9
+    };
+    @try {
+        switch ([[load valueForKey:@"resourceType"] integerValue]) {
+        case Manifest:
+        case Beacon:
+        case CSPReport:
+        case Media:
+        case Ping:
+            return NO;
+        case Document:
+            /* The page itself has no frame around it. */
+            return [load valueForKey:@"parentFrame"] != nil;
+        }
+    } @catch (NSException *exception) {
+        /* Another version of macOS has other names. */
+        return NO;
+    }
+    return YES;
+}
+
+/* This one and the next are of _WKResourceLoadDelegate. */
+- (void)webView:(WKWebView *)webView
+          resourceLoad:(NSObject *)load
+    didReceiveResponse:(NSURLResponse *)response {
+    if (![response isKindOfClass:NSHTTPURLResponse.class]) return;
+    NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+    if (status >= 400 && [self isPart:load]) {
+        [self addMissing:response.URL.absoluteString status:status message:nil];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+            resourceLoad:(NSObject *)load
+    didCompleteWithError:(NSError *)error
+                response:(NSURLResponse *)response {
+    /* Errors of other domains are for what WebKit does not let the page use, such
+     * as a script that is for the pages of another server only. */
+    if (![error.domain isEqualToString:NSURLErrorDomain] ||
+        error.code == NSURLErrorCancelled || ![self isPart:load]) {
+        return;
+    }
+    NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
+    [self addMissing:url.absoluteString
+              status:0
+             message:error.localizedDescription];
+}
+
+/* What missing_parts.js found. */
+- (void)userContentController:(WKUserContentController *)controller
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.body isKindOfClass:NSString.class]) return;
+    NSString *text  = message.body;
+    NSRange   space = [text rangeOfString:@" "];
+    if (space.location == NSNotFound) return;
+    NSString *url = [text substringFromIndex:NSMaxRange(space)];
+    NSInteger status = text.integerValue;
+    BOOL isThere = status > 0 && status < 400;
+    if (!isThere && (!self.knowsLoads || [url hasPrefix:@"file:"])) {
+        [self addMissing:url status:status message:nil];
+    }
 }
 
 - (void)webView:(WKWebView *)webView
@@ -503,6 +594,30 @@ static void give_answer(WKRenderDelegate *delegate, WkAnswer *out_answer) {
     out_answer->url     = url ? strdup(url) : NULL;
 }
 
+/* Find out which parts of the page do not load. */
+static void follow_parts(WKWebView *webView, WKRenderDelegate *delegate,
+                         const WkScripts *scripts) {
+    SEL set = NSSelectorFromString(@"_setResourceLoadDelegate:");
+    delegate.knowsLoads = [webView respondsToSelector:set];
+    if (delegate.knowsLoads) {
+        ((void (*)(id, SEL, id))[webView methodForSelector:set])(webView, set,
+                                                                 delegate);
+    }
+    /* In a world of its own, where the page cannot see it. */
+    WKContentWorld *world = [WKContentWorld worldWithName:@"wkhtmltopdf"];
+    WKUserContentController *content =
+        webView.configuration.userContentController;
+    [content addScriptMessageHandler:delegate
+                        contentWorld:world
+                                name:@"wkhtmltopdf"];
+    [content addUserScript:[[WKUserScript alloc]
+                                 initWithSource:@(scripts->find_missing)
+                                  injectionTime:
+                                      WKUserScriptInjectionTimeAtDocumentStart
+                               forMainFrameOnly:NO
+                                 inContentWorld:world]];
+}
+
 /* Whether the page has nothing in it, which is not shown as an error is. */
 static BOOL is_empty(WKWebView *webView) {
     return [evaluate(webView, @"document.documentElement.outerHTML")
@@ -521,6 +636,7 @@ static int load_url(WKWebView *webView, WKRenderDelegate *delegate,
     }
 
     delegate.requests = requests;
+    follow_parts(webView, delegate, scripts);
     int rc = set_proxy(webView.configuration.websiteDataStore, &requests->proxy);
     if (rc == WK_OK) rc = add_cookies(webView, requests);
     if (rc != WK_OK) return rc;
@@ -626,7 +742,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL };
         *out_is_wide = 0;
         *out_facts = NULL;
         *out_unread = NULL;
@@ -779,6 +895,7 @@ int wk_render_pdf(const char *url, const WkPdfOptions *opts,
         }
         memcpy(*out_data, pdfData.bytes, *out_len);
         *out_facts = facts ? strdup(facts.UTF8String) : NULL;
+        out_answer->missing_parts = strdup(delegate.missingParts.UTF8String);
 
         return WK_OK;
     }
@@ -886,7 +1003,7 @@ int wk_render_png(const char *url,
                   char **out_script_errors, WkAnswer *out_answer) {
     @autoreleasepool {
         wk_err_buf[0] = '\0';
-        *out_answer = (WkAnswer){ 0, NULL };
+        *out_answer = (WkAnswer){ 0, NULL, NULL };
         *out_script_errors = NULL;
         if (!on_main_thread()) return WK_ERR_INIT;
 
@@ -1001,6 +1118,7 @@ int wk_render_png(const char *url,
             return WK_ERR_IO;
         }
         memcpy(*out_data, pngData.bytes, *out_len);
+        out_answer->missing_parts = strdup(delegate.missingParts.UTF8String);
 
         return WK_OK;
     }

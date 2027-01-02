@@ -168,6 +168,8 @@ pub struct RenderedPage {
     pub warnings: Vec<String>,
     /// The error that this is the page of, if the server sent one.
     pub load_error: Option<LoadError>,
+    /// The parts of the page that did not load, such as pictures.
+    pub missing_parts: Vec<LoadError>,
 }
 
 /// A page that has been printed.
@@ -184,6 +186,8 @@ pub struct PrintedPage {
     pub warnings: Vec<String>,
     /// The error that this is the page of, if the server sent one.
     pub load_error: Option<LoadError>,
+    /// The parts of the page that did not load, such as pictures.
+    pub missing_parts: Vec<LoadError>,
 }
 
 /// What a page says about itself when it is printed.
@@ -371,16 +375,14 @@ impl PrintedPage {
         facts: Option<PageFacts>,
         unread: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let warnings = unread
-            .into_iter()
-            .map(|url| format!("print styles may apply in {url}, which could not be read"))
-            .collect();
+        let warnings = unread.into_iter().map(unread_warning).collect();
         Self {
             pdf,
             scale,
             facts,
             warnings,
             load_error: None,
+            missing_parts: Vec::new(),
         }
     }
 
@@ -393,6 +395,20 @@ impl PrintedPage {
         self.load_error = load_error;
         self
     }
+
+    pub(crate) fn with_missing_parts(mut self, missing_parts: Vec<LoadError>) -> Self {
+        // There is nothing to read, and so nothing that applies.
+        for part in &missing_parts {
+            let unread = unread_warning(&part.url);
+            self.warnings.retain(|warning| *warning != unread);
+        }
+        self.missing_parts = missing_parts;
+        self
+    }
+}
+
+fn unread_warning(url: &str) -> String {
+    format!("print styles may apply in {url}, which could not be read")
 }
 
 /// Gives the width and height of all of the page.  A page that cannot be
@@ -717,6 +733,7 @@ impl HeadlessRenderer {
             )
             .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
             let load_error = printed.answer.check(&input.to_url_string())?;
+            let missing_parts = printed.answer.missing_parts(&guard);
             let scale = if printed.is_wide {
                 wide_scale
             } else {
@@ -727,7 +744,8 @@ impl HeadlessRenderer {
             Ok(PrintedPage::new(printed.pdf, scale, facts, unread)
                 .with_warnings(requests.warnings(true))
                 .with_warnings(guard.warnings())
-                .with_load_error(load_error))
+                .with_load_error(load_error)
+                .with_missing_parts(missing_parts))
         }
 
         #[cfg(not(feature = "qt-webkit"))]
@@ -758,6 +776,9 @@ impl HeadlessRenderer {
             minimum_font_size: appearance.minimum_font_size.unwrap_or(0),
             default_encoding: appearance.default_encoding.unwrap_or_default().into(),
             style_script: style_sheet.as_deref().map_or(String::new(), script),
+            find_missing: crate::load_error::missing_parts_script(
+                "text => console.log('TOKEN' + text)",
+            ),
             run_scripts: self.run_scripts.clone(),
             window_status: self.window_status.clone().unwrap_or_default(),
             js_delay_ms: self.js_delay,
@@ -802,6 +823,7 @@ impl Renderer for HeadlessRenderer {
                 .map_err(|e| RenderError::RenderFailed(e.to_string()))?;
             Ok(RenderedPage {
                 load_error: picture.answer.check(&input.to_url_string())?,
+                missing_parts: picture.answer.missing_parts(&guard),
                 bytes: picture.png,
                 mime_type: "image/png".to_string(),
                 warnings: [requests.warnings(true), guard.warnings()].concat(),
@@ -906,6 +928,7 @@ mod tests {
             mime_type: "image/png".to_string(),
             warnings: Vec::new(),
             load_error: None,
+            missing_parts: Vec::new(),
         };
         assert_eq!(page.bytes, vec![1, 2, 3]);
         assert_eq!(page.mime_type, "image/png");

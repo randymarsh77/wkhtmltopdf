@@ -55,6 +55,7 @@ mod ffi {
         pub run_scripts: *const *const c_char,
         pub window_status: *const c_char,
         pub js_delay_ms: c_int,
+        pub find_missing: *const c_char,
     }
 
     #[repr(C)]
@@ -113,6 +114,7 @@ mod ffi {
     pub(super) struct WkAnswer {
         pub status: c_int,
         pub url: *mut c_char,
+        pub missing_parts: *mut c_char,
     }
 
     extern "C" {
@@ -202,6 +204,7 @@ struct CScripts {
     run_scripts: CStrings,
     window_status: Option<std::ffi::CString>,
     js_delay_ms: std::os::raw::c_int,
+    find_missing: Option<std::ffi::CString>,
 }
 
 #[cfg(has_webkit)]
@@ -212,6 +215,12 @@ impl CScripts {
             run_scripts: CStrings::new(then.run_scripts.iter().map(String::as_str))?,
             window_status: then.window_status.map(c_string).transpose()?,
             js_delay_ms: then.js_delay.as_millis().try_into().unwrap_or(i32::MAX),
+            #[cfg(target_os = "macos")]
+            find_missing: Some(c_string(&crate::load_error::missing_parts_script(
+                "text => webkit.messageHandlers.wkhtmltopdf.postMessage(text)",
+            ))?),
+            #[cfg(not(target_os = "macos"))]
+            find_missing: None,
         })
     }
 
@@ -222,6 +231,7 @@ impl CScripts {
             run_scripts: self.run_scripts.pointers.as_ptr(),
             window_status: pointer_or_null(&self.window_status),
             js_delay_ms: self.js_delay_ms,
+            find_missing: pointer_or_null(&self.find_missing),
         }
     }
 }
@@ -423,7 +433,7 @@ fn script_warnings(errors: *mut std::os::raw::c_char) -> Vec<String> {
 /// What is wrong with a page, from what the C side returned and the server answered:
 /// an error for one that is not there, and otherwise that it is the page of an error.
 #[cfg(has_webkit)]
-fn check(rc: i32, url: &str, answer: ffi::WkAnswer) -> Result<Option<LoadError>, RenderError> {
+fn check(rc: i32, url: &str, answer: &ffi::WkAnswer) -> Result<Option<LoadError>, RenderError> {
     let answered = take_string(answer.url).unwrap_or_else(|| url.into());
     let error = LoadError::of_answer(&answered, answer.status.into());
     Err(match rc {
@@ -433,10 +443,28 @@ fn check(rc: i32, url: &str, answer: ffi::WkAnswer) -> Result<Option<LoadError>,
             url: url.into(),
             status: error.and_then(|error| error.status),
             message: last_error(),
+            ..LoadError::default()
         }),
         -3 => RenderError::RenderFailed(last_error()),
         _ => RenderError::Io(std::io::Error::other(last_error())),
     })
+}
+
+/// The parts of the page that did not load, from what the C side says.
+#[cfg(has_webkit)]
+fn missing_parts(answer: &ffi::WkAnswer) -> Vec<LoadError> {
+    let lines = take_string(answer.missing_parts).unwrap_or_default();
+    let part = |line: &str| {
+        let mut fields = line.splitn(3, '\t');
+        let status = fields.next()?.parse().ok()?;
+        let url = fields.next()?;
+        Some(LoadError::of_part(
+            url,
+            status,
+            fields.next().unwrap_or_default(),
+        ))
+    };
+    lines.lines().filter_map(part).collect()
 }
 
 /// To be filled in by the C side.
@@ -444,6 +472,7 @@ fn check(rc: i32, url: &str, answer: ffi::WkAnswer) -> Result<Option<LoadError>,
 const NO_ANSWER: ffi::WkAnswer = ffi::WkAnswer {
     status: 0,
     url: std::ptr::null_mut(),
+    missing_parts: std::ptr::null_mut(),
 };
 
 #[cfg(has_webkit)]
@@ -612,7 +641,10 @@ pub fn webkit_print_to_pdf(
     let mut warnings = script_warnings(script_errors);
     warnings.extend(request_warnings);
 
-    let load_error = check(rc, &url_str, answer)?;
+    let load_error = check(rc, &url_str, &answer)?;
+    let guard = opts.files.guard(input);
+    let missing_parts = guard.missing(missing_parts(&answer));
+    warnings.extend(guard.warnings());
 
     if data.is_null() || len == 0 {
         return Err(RenderError::RenderFailed(
@@ -633,7 +665,8 @@ pub fn webkit_print_to_pdf(
     let unread = take_string(unread).unwrap_or_default();
     Ok(PrintedPage::new(bytes, scale, facts, unread.lines())
         .with_warnings(warnings)
-        .with_load_error(load_error))
+        .with_load_error(load_error)
+        .with_missing_parts(missing_parts))
 }
 
 /// Stub when native WebKit was not found at build time.
@@ -747,7 +780,10 @@ impl Renderer for WebkitRenderer {
         let mut warnings = script_warnings(script_errors);
         warnings.extend(request_warnings);
 
-        let load_error = check(rc, &url_str, answer)?;
+        let load_error = check(rc, &url_str, &answer)?;
+        let guard = self.files.guard(input);
+        let missing_parts = guard.missing(missing_parts(&answer));
+        warnings.extend(guard.warnings());
 
         if data.is_null() || len == 0 {
             return Err(RenderError::RenderFailed(
@@ -763,6 +799,7 @@ impl Renderer for WebkitRenderer {
             mime_type: "image/png".into(),
             warnings,
             load_error,
+            missing_parts,
         })
     }
 

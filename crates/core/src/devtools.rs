@@ -7,6 +7,7 @@
 //! connect to a pipe, and Chrome ends when it closes, so that no browser is left
 //! behind if this process is killed.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -82,6 +83,9 @@ pub(crate) struct ChromePage<'a> {
     /// The requests that a password was sent with, each with its session and with whether
     /// it was that of the proxy.
     logins: Vec<(Value, Value, bool)>,
+    /// What the page and its frames have asked for, by session and request.
+    asked: HashMap<(String, String), String>,
+    missing_parts: Vec<LoadError>,
     /// The scripts that failed, for the user.
     script_errors: Vec<String>,
     /// Chrome's profile and its messages.  Removed after Chrome has ended.
@@ -195,6 +199,8 @@ impl<'a> ChromePage<'a> {
             page_request: Value::Null,
             page_answers: Vec::new(),
             logins: Vec::new(),
+            asked: HashMap::new(),
+            missing_parts: Vec::new(),
             script_errors: Vec::new(),
             directory,
         };
@@ -206,9 +212,6 @@ impl<'a> ChromePage<'a> {
         page.session = session["sessionId"].as_str().map(String::from);
         page.call("Page.enable", json!({}))?;
         page.call("Inspector.enable", json!({}))?;
-        // To know what the server answers.  Nobody asks for what it sent.
-        let nothing = json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0 });
-        page.call("Network.enable", nothing)?;
         let frames = page.call("Page.getFrameTree", json!({}))?;
         let frame = &frames["frameTree"]["frame"];
         page.main_frame = frame["id"].clone();
@@ -233,6 +236,64 @@ impl<'a> ChromePage<'a> {
         LoadError::of_answer(url, self.answer["status"].as_i64()?)
     }
 
+    /// The parts of the page that did not load.
+    pub(crate) fn missing_parts(&self) -> Vec<LoadError> {
+        self.files.missing(self.missing_parts.clone())
+    }
+
+    /// Follow what becomes of the parts of the page.
+    fn follow_part(&mut self, event: &str, parameters: &Value, session: &Value) {
+        // `Other` is the icon of the page, or what it may need later.
+        const NOT_SHOWN: [&str; 7] = [
+            "CSPViolationReport",
+            "Manifest",
+            "Media",
+            "Other",
+            "Ping",
+            "Prefetch",
+            "Preflight",
+        ];
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let id = (text(session), text(&parameters["requestId"]));
+        let kind = parameters["type"].as_str().unwrap_or_default();
+        let is_page = kind == "Document" && parameters["frameId"] == self.main_frame;
+        if event == "Network.requestWillBeSent" {
+            // It comes again, with another URL, when the request is redirected.
+            let url = parameters["request"]["url"].as_str().unwrap_or_default();
+            // A URL with data can be long.
+            let is_asked = !url.starts_with("data:") && url != LOGIN_URL;
+            if is_asked && !is_page && !NOT_SHOWN.contains(&kind) {
+                self.asked.insert(id, url.to_owned());
+            }
+            return;
+        }
+        if event == "Network.responseReceived" {
+            let response = &parameters["response"];
+            let status = response["status"].as_i64().unwrap_or(0);
+            let url = response["url"].as_str().unwrap_or_default();
+            if let Some(error) = LoadError::of_answer(url, status) {
+                if self.asked.remove(&id).is_some() {
+                    self.missing_parts.push(error);
+                }
+            }
+            return;
+        }
+        let Some(url) = self.asked.remove(&id) else {
+            return;
+        };
+        // What Chrome itself does not let the page use, such as a font that is for the
+        // pages of another server only, did load.
+        let is_refused = parameters.get("blockedReason").is_some()
+            || parameters.get("corsErrorStatus").is_some();
+        if event == "Network.loadingFailed" && parameters["canceled"] != true && !is_refused {
+            self.missing_parts.push(LoadError {
+                url,
+                message: text(&parameters["errorText"]),
+                ..LoadError::default()
+            });
+        }
+    }
+
     /// The error for a page that is not there.
     fn not_loaded(&self, message: impl Into<String>) -> RenderError {
         let answered = self.load_error();
@@ -240,6 +301,7 @@ impl<'a> ChromePage<'a> {
             status: answered.and_then(|error| error.status),
             url: self.url.clone(),
             message: message.into(),
+            ..LoadError::default()
         })
     }
 
@@ -249,6 +311,7 @@ impl<'a> ChromePage<'a> {
             status: Some(if from_proxy { 407 } else { 401 }),
             url: self.url.clone(),
             message,
+            ..LoadError::default()
         })
     }
 
@@ -576,6 +639,15 @@ impl<'a> ChromePage<'a> {
             Err(RecvTimeoutError::Disconnected) => return Err(self.has_ended()),
         };
         let parameters = &message["params"];
+        if let Some(
+            event @ ("Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFinished"
+            | "Network.loadingFailed"),
+        ) = message["method"].as_str()
+        {
+            self.follow_part(event, parameters, &message["sessionId"]);
+        }
         match message["method"].as_str() {
             Some("Page.lifecycleEvent")
                 // Those of other frames come earlier: the page waits for them.
@@ -763,12 +835,14 @@ impl<'a> ChromePage<'a> {
     }
 
     /// The commands that a page needs before it loads, and each frame of it with a
-    /// process of its own: to ask before it loads something that [`Self::answer_to`]
-    /// and [`Self::login_to`] have to do with, not to run scripts, and to add a style
-    /// sheet.  There are none if nobody wants any of that.
+    /// process of its own: to say what servers answer, to ask before it loads something
+    /// that [`Self::answer_to`] and [`Self::login_to`] have to do with, not to run
+    /// scripts, and to add a style sheet.
     fn preparation(&self) -> Vec<(&'static str, Value)> {
         let requests = self.requests;
-        let mut commands = Vec::new();
+        // Nobody asks for what they sent.
+        let nothing = json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0 });
+        let mut commands = vec![("Network.enable", nothing)];
         let mut patterns = Vec::new();
         if self.files.is_needed() {
             patterns.push(json!({ "urlPattern": "file:*" }));
@@ -797,12 +871,10 @@ impl<'a> ChromePage<'a> {
             commands.push(("Page.enable", json!({})));
             commands.push(("Page.addScriptToEvaluateOnNewDocument", script));
         }
-        if !commands.is_empty() {
-            commands.push((
-                "Target.setAutoAttach",
-                json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
-            ));
-        }
+        commands.push((
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
+        ));
         commands
     }
 

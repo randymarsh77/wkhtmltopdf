@@ -17,6 +17,7 @@
 #include <QEventLoop>
 #include <QHostAddress>
 #include <QImage>
+#include <QMap>
 #include <QMarginsF>
 #include <QNetworkAccessManager>
 #include <QNetworkCookie>
@@ -28,11 +29,13 @@
 #include <QPageSize>
 #include <QPixmap>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QVariant>
 #include <QVariantList>
 #include <QWebEngineCookieStore>
@@ -313,6 +316,12 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
             }
             return;
         }
+        // Nothing says so later.
+        if (info.requestUrl().isLocalFile() &&
+            info.resourceType() !=
+                QWebEngineUrlRequestInfo::ResourceTypeMainFrame) {
+            local_parts_.insert(info.requestUrl());
+        }
         if (info.requestUrl() == QUrl(to_qstring(requests_.proxy.login_url))) {
             return;
         }
@@ -350,6 +359,9 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
     /// Where the page is, or was last when it was redirected.
     const QUrl &page_url() const { return page_url_; }
 
+    /// The local files that the page asked for, whether they are there or not.
+    const QSet<QUrl> &local_parts() const { return local_parts_; }
+
     /// Whether the page wanted to go to such a file itself.
     bool stopped_page() const { return stopped_page_; }
 
@@ -358,6 +370,7 @@ class Interceptor : public QWebEngineUrlRequestInterceptor {
     const Requests &trusted_;
     const QtRequests &requests_;
     QUrl page_url_;
+    QSet<QUrl> local_parts_;
     bool has_loaded_ = false;
     bool stopped_page_ = false;
 };
@@ -521,6 +534,20 @@ class Page : public QWebEnginePage {
         answer.is_missing = false;
         answer.status = status_;
         answer.url = answered_.toEncoded().toStdString();
+        const auto add = [&](const QString &url, int status) {
+            QtPart part;
+            part.url = url.toStdString();
+            part.status = status;
+            answer.parts.push_back(part);
+        };
+        for (const QUrl &file : interceptor_.local_parts()) {
+            add(QString::fromLatin1(file.toEncoded()), 0);
+        }
+        for (auto part = missing_.begin(); part != missing_.end(); ++part) {
+            if (!part.key().startsWith(QLatin1String("file:"))) {
+                add(part.key(), part.value());
+            }
+        }
         return answer;
     }
 
@@ -576,6 +603,10 @@ class Page : public QWebEnginePage {
 
     const QtRequests &requests() const { return interceptor_.requests(); }
 
+    /// What the script for it writes to the console starts with this, which the page
+    /// does not know.  See `missing_parts.js`.
+    const QString &token() const { return token_; }
+
     /// Evaluate a script and wait for its value.
     QVariant evaluate(const QString &script, quint32 world) {
         // Shared, because the engine also answers when the page is destroyed,
@@ -630,13 +661,26 @@ class Page : public QWebEnginePage {
     void javaScriptConsoleMessage(JavaScriptConsoleMessageLevel,
                                   const QString &message, int line,
                                   const QString &source) override {
-        if (debug_javascript_) {
+        if (message.startsWith(token_)) {
+            add_missing(message.mid(token_.size()));
+        } else if (debug_javascript_) {
             std::fprintf(stderr, "%s:%d %s\n", qUtf8Printable(source), line,
                          qUtf8Printable(message));
         }
     }
 
   private:
+    /// `part` is the status and the URL of a part of the page.
+    void add_missing(const QString &part) {
+        const int status = part.section(QLatin1Char(' '), 0, 0).toInt();
+        const QString url = part.section(QLatin1Char(' '), 1);
+        if (status > 0 && status < 400) {
+            missing_.remove(url);
+        } else if (status > 0 || !missing_.contains(url)) {
+            missing_.insert(url, status);
+        }
+    }
+
     /// Whether the page has nothing in it.
     bool is_empty() {
         return evaluate(QStringLiteral("document.documentElement.outerHTML"),
@@ -718,6 +762,9 @@ class Page : public QWebEnginePage {
     Interceptor &interceptor_;
     Login &login_;
     bool debug_javascript_;
+    const QString token_ = QUuid::createUuid().toString();
+    /// The status of each part that did not load, by URL.
+    QMap<QString, int> missing_;
     bool crashed_ = false;
     /// How the last load of a page ended: the status of HTTP if that is an error,
     /// where the page is, and what Chromium says went wrong.
@@ -764,14 +811,19 @@ void apply_settings(Page &page, const QtPageRequest &request) {
     if (!request.default_encoding.empty()) {
         settings.setDefaultTextEncoding(to_qstring(request.default_encoding));
     }
-    if (!request.style_script.empty()) {
+    const auto add_script = [&](const QString &source) {
         QWebEngineScript script;
         script.setInjectionPoint(QWebEngineScript::DocumentCreation);
         script.setWorldId(QWebEngineScript::ApplicationWorld);
         script.setRunsOnSubFrames(true);
-        script.setSourceCode(to_qstring(request.style_script));
+        script.setSourceCode(source);
         page.scripts().insert(script);
+    };
+    if (!request.style_script.empty()) {
+        add_script(to_qstring(request.style_script));
     }
+    add_script(to_qstring(request.find_missing)
+                   .replace(QLatin1String("TOKEN"), page.token()));
 }
 
 /// Resize the view and wait until the page has been laid out for it.

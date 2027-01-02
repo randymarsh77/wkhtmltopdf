@@ -4,6 +4,9 @@
 //! are converted whatever it says, because the server sent something to show, such as
 //! "Page not found".  As in the original, the conversion then is not a success, although
 //! there is a document.
+//!
+//! The same goes for the parts of a page, such as pictures and frames, except for those
+//! that `--load-media-error-handling` is about: see [`LoadErrors::handle_parts`].
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
@@ -18,14 +21,19 @@ use crate::{ConvertError, PageWarnings};
 pub const EMPTY_PAGE: &str =
     "<!DOCTYPE html><body style='margin: 0'><div style='height: 1px'></div>";
 
-/// A page that did not load, or that a server answered with an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What files of media are called in the original.
+const MEDIA_EXTENSIONS: [&str; 7] = ["css", "js", "svg", "png", "jpg", "jpeg", "gif"];
+
+/// A page, or a part of one, that did not load or that a server answered with an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadError {
     pub url: String,
     /// What the server answered, 400 or more, if it did.
     pub status: Option<u16>,
     /// What else there is to say about it, or nothing.
     pub message: String,
+    /// It is only an error because of `--load-media-error-handling`.
+    pub can_be_ignored: bool,
 }
 
 impl LoadError {
@@ -35,8 +43,38 @@ impl LoadError {
         Some(Self {
             url: url.into(),
             status: Some(status),
-            message: String::new(),
+            ..Self::default()
         })
+    }
+
+    /// A part of a page that did not load, with a status that can be of no error.
+    #[cfg(any(has_webkit, feature = "qt-webkit"))]
+    pub(crate) fn of_part(url: &str, status: i64, message: &str) -> Self {
+        // That is not what a server is asked for.
+        let url = url.split('#').next().unwrap_or_default();
+        let error = Self::of_answer(url, status);
+        error.unwrap_or_else(|| Self {
+            url: url.into(),
+            message: message.into(),
+            ..Self::default()
+        })
+    }
+
+    /// Whether it is a picture, a style sheet or a script by the end of its URL, as the
+    /// original reads it: `picture?name=a.png` is one, and `jquery.min.js` is not.
+    fn is_media(&self) -> bool {
+        let url = self.url.split('#').next().unwrap_or_default();
+        let name = url.rsplit('/').next().unwrap_or_default();
+        let extension = name.split_once('.').map_or("", |(_, extension)| extension);
+        let extension = extension.split('?').next().unwrap_or_default();
+        let mut known = MEDIA_EXTENSIONS.iter();
+        known.any(|known| extension.eq_ignore_ascii_case(known))
+    }
+
+    /// Whether anybody can be asked for a URL like this one.
+    fn has_known_scheme(&self) -> bool {
+        let scheme = self.url.split(':').next().unwrap_or_default();
+        ["http", "https", "file", "ftp"].contains(&scheme.to_ascii_lowercase().as_str())
     }
 
     /// The number and the name that Qt has for it.  Scripts look for the name on
@@ -45,6 +83,8 @@ impl LoadError {
         match self.status {
             // Whatever the engine says is wrong with a local file.
             None if self.url.starts_with("file:") => (203, "ContentNotFoundError"),
+            // Such as `cid:`, which names a part of an email.
+            None if !self.has_known_scheme() => (301, "ProtocolUnknownError"),
             None => (99, "UnknownNetworkError"),
             Some(401) => (204, "AuthenticationRequiredError"),
             Some(403 | 405) => (202, "ContentOperationNotPermittedError"),
@@ -71,7 +111,14 @@ impl LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Failed to load {}", self.url)?;
-        if let Some(status) = self.status {
+        if self.can_be_ignored {
+            write!(
+                f,
+                ", with code: {} (sometimes it will work just to ignore this error with \
+                 --load-media-error-handling ignore)",
+                self.code()
+            )?;
+        } else if let Some(status) = self.status {
             let (number, _) = self.in_qt();
             write!(
                 f,
@@ -87,6 +134,14 @@ impl fmt::Display for LoadError {
         }
         Ok(())
     }
+}
+
+/// The script that finds the parts of a page that do not load, in engines that do not
+/// say it themselves.  `report` is a function that gets what it finds.
+#[cfg(any(all(has_webkit, target_os = "macos"), feature = "qt-webkit"))]
+pub(crate) fn missing_parts_script(report: &str) -> String {
+    // The function follows a comment.
+    format!("(\n{})({report});", include_str!("missing_parts.js"))
 }
 
 /// Collects what [`Converter::load_errors`](crate::Converter::load_errors) returns.
@@ -123,6 +178,36 @@ impl LoadErrors {
         };
         warnings.add_new(&[format!("Failed loading page {} ({what})", error.url)]);
         Ok(is_shown)
+    }
+
+    /// The same for the parts of a page that did not load, with what
+    /// `--load-media-error-handling` says.  The document is without them in any case.
+    /// As in the original, the option is for what is called like a file of media, and
+    /// any other part is an error.
+    pub fn handle_parts(
+        &self,
+        parts: &[LoadError],
+        handling: LoadErrorHandling,
+        warnings: &PageWarnings,
+    ) {
+        for part in parts {
+            let what = match handling {
+                _ if !part.is_media() => {
+                    self.add(part);
+                    continue;
+                }
+                LoadErrorHandling::Abort => {
+                    self.add(&LoadError {
+                        can_be_ignored: true,
+                        ..part.clone()
+                    });
+                    continue;
+                }
+                LoadErrorHandling::Skip => "skip",
+                LoadErrorHandling::Ignore => "ignore",
+            };
+            warnings.add_new(&[format!("Failed to load {} ({what})", part.url)]);
+        }
     }
 
     pub fn to_vec(&self) -> Vec<LoadError> {
@@ -185,9 +270,61 @@ mod tests {
         );
         let gone = LoadError {
             url: "http://a/".into(),
-            status: None,
             message: "no such host".into(),
+            ..LoadError::default()
         };
         assert_eq!(gone.to_string(), "Failed to load http://a/: no such host");
+    }
+
+    #[test]
+    fn parts_are_errors_or_warnings_as_in_the_original() {
+        let handle = |urls: &[&str], handling| {
+            let (errors, warnings) = (LoadErrors::default(), PageWarnings::default());
+            let parts = urls.iter().map(|url| LoadError::of_answer(url, 404));
+            let parts: Vec<_> = parts.map(|part| part.expect("an error")).collect();
+            errors.handle_parts(&parts, handling, &warnings);
+            let errors = errors.to_vec();
+            let codes = errors.iter().map(|error| (error.url.clone(), error.code()));
+            (codes.collect::<Vec<_>>(), warnings.to_vec(), errors)
+        };
+        // What wkhtmltopdf 0.12.6 did with them.
+        let media = [
+            "http://a/a.png",
+            "http://a/b.c/A.CSS?v=1.2",
+            "file:///a b.js",
+        ];
+        let (errors, warnings, _) = handle(&media, LoadErrorHandling::Ignore);
+        assert_eq!(errors, []);
+        let expected = media.map(|url| format!("Failed to load {url} (ignore)"));
+        assert_eq!(warnings, expected);
+        let (_, warnings, _) = handle(&media[..1], LoadErrorHandling::Skip);
+        assert_eq!(warnings, ["Failed to load http://a/a.png (skip)"]);
+        let (codes, warnings, errors) = handle(&media[..1], LoadErrorHandling::Abort);
+        assert_eq!(codes, [(media[0].to_owned(), 1203)]);
+        assert_eq!(warnings, [""; 0]);
+        assert_eq!(
+            errors[0].to_string(),
+            "Failed to load http://a/a.png, with code: 1203 (sometimes it will work just to \
+             ignore this error with --load-media-error-handling ignore)"
+        );
+
+        let others = [
+            "http://a/picture",
+            "http://a/lib.min.js",
+            "http://a.png/",
+            "http://a/x.woff",
+        ];
+        let (errors, warnings, _) = handle(&others, LoadErrorHandling::Ignore);
+        assert_eq!(errors, others.map(|url| (url.to_owned(), 1203)));
+        assert_eq!(warnings, [""; 0]);
+    }
+
+    #[test]
+    fn what_no_server_has_is_an_error_of_its_own() {
+        let part = LoadError {
+            url: "cid:123".into(),
+            ..LoadError::default()
+        };
+        assert_eq!(part.code(), 1301);
     }
 }

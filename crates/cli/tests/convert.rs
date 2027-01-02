@@ -2737,7 +2737,7 @@ fn image_options_without_effect_are_reported() {
             "--height",
             "--javascript-delay",
             "--load-error-handling",
-            "--load-error-handling",
+            "--load-media-error-handling",
             "--minimum-font-size",
             "--no-images",
             "--post",
@@ -3632,6 +3632,220 @@ fn a_page_can_go_to_one_that_says_there_was_an_error() {
     }
 }
 
+/// What a run says of parts that did not load, sorted.
+fn missing_parts(output: &Output) -> Vec<String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("Failed to load "))
+        .map(String::from)
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn pictures_and_styles_that_do_not_load_are_handled_as_asked() {
+    // The frame is there, and its picture is not.
+    let html =
+        "<!DOCTYPE html><link rel=stylesheet href=/style.css><p>Page<img src='/a.png?v=1.2'>\
+                <script src=/script.js></script><iframe src=/frame.html></iframe>";
+    let server = serve(vec![
+        ("/page.html", "text/html", html.into()),
+        ("/frame.html", "text/html", "<img src=/frame.svg>".into()),
+    ]);
+    let parts = ["a.png?v=1.2", "frame.svg", "script.js", "style.css"];
+    let url = format!("{server}/page.html");
+    for backend in backends() {
+        let pages = Pages::new();
+        for (binary, out) in [
+            (env!("CARGO_BIN_EXE_wkhtmltopdf"), "out.pdf"),
+            (env!("CARGO_BIN_EXE_wkhtmltoimage"), "out.png"),
+        ] {
+            let out = pages.output(out);
+            let run = |options: &[&str]| {
+                let what = format!("{backend} {out:?} {options:?}");
+                let args = [&["--backend", &backend], options, &[&url]].concat();
+                let output = run(binary, &args, &[&out]);
+                // There is a document whatever the option says.
+                std::fs::remove_file(&out).expect(&what);
+                (output, what)
+            };
+            for (options, word) in [
+                (&[][..], "ignore"),
+                (&["--load-media-error-handling", "skip"], "skip"),
+            ] {
+                let (output, what) = run(options);
+                assert!(output.status.success(), "{what}");
+                let message = |part| format!("Warning: Failed to load {server}/{part} ({word})");
+                assert_eq!(missing_parts(&output), parts.map(message), "{what}");
+            }
+            let (output, what) = run(&["--load-media-error-handling", "abort"]);
+            assert_eq!(output.status.code(), Some(1), "{what}");
+            let errors = missing_parts(&output);
+            assert_eq!(errors.len(), parts.len(), "{what}: {errors:?}");
+            for (error, part) in errors.iter().zip(parts) {
+                let start = format!("Error: Failed to load {server}/{part}, with code: ");
+                assert!(error.starts_with(&start), "{what}: {error}");
+                let advice = "ignore this error with --load-media-error-handling ignore)";
+                assert!(error.ends_with(advice), "{what}: {error}");
+            }
+            // Old versions of Qt do not know what the server answered.
+            if backend != "qt" {
+                assert_ends_with(&output, NOT_FOUND, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn other_parts_that_do_not_load_are_errors() {
+    let html = "<!DOCTYPE html><p>Page<img src=/picture>";
+    let server = serve(vec![("/page.html", "text/html", html.into())]);
+    for backend in backends() {
+        let pages = Pages::new();
+        let local = pages.add(
+            "page.html",
+            "<p>Page<img src=picture><img src=picture#again><iframe src='no frame.html'></iframe>",
+        );
+        let local_url = |name: &str| {
+            let folder = local.parent().expect("a folder").display().to_string();
+            let folder = folder.replace('\\', "/");
+            format!("{}/{name}", folder.trim_start_matches('/'))
+        };
+        let from_server = PathBuf::from(format!("{server}/page.html"));
+        for (page, parts) in [
+            (&from_server, vec![format!("{server}/picture")]),
+            (
+                &local,
+                vec![
+                    format!("file:///{}", local_url("no%20frame.html")),
+                    format!("file:///{}", local_url("picture")),
+                ],
+            ),
+        ] {
+            // As in the original, whatever the option says.
+            for handling in ["ignore", "abort"] {
+                let what = format!("{backend} {page:?} {handling}");
+                let out = pages.output("out.pdf");
+                let args = [
+                    "--backend",
+                    &backend,
+                    "--load-media-error-handling",
+                    handling,
+                ];
+                let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[page, &out]);
+                assert_eq!(output.status.code(), Some(1), "{what}");
+                let errors = missing_parts(&output);
+                assert_eq!(errors.len(), parts.len(), "{what}: {errors:?}");
+                for (error, part) in errors.iter().zip(&parts) {
+                    let start = format!("Error: Failed to load {part}");
+                    assert!(error.starts_with(&start), "{what}: {error}");
+                }
+                // Old versions of Qt do not know what the server answered.
+                if backend != "qt" || page == &local {
+                    assert_ends_with(&output, NOT_FOUND, &what);
+                }
+                let doc = Document::load(&out).expect("a PDF");
+                assert!(text(&doc, 1).starts_with("Page"), "{what}");
+                std::fs::remove_file(&out).expect("remove it");
+            }
+        }
+    }
+}
+
+#[test]
+fn backgrounds_and_fonts_that_do_not_load_are_reported() {
+    let css = "body { background: url(/back.png) } p { font-family: x }\
+               @font-face { font-family: x; src: url(/font.woff) }";
+    let server = serve(vec![
+        ("/style.css", "text/css", css.into()),
+        (
+            "/page.html",
+            "text/html",
+            "<!DOCTYPE html><link rel=stylesheet href=/style.css><p>Page".into(),
+        ),
+    ]);
+    // Old versions of Qt do not know of them.
+    for backend in backends().iter().filter(|name| *name != "qt") {
+        let pages = Pages::new();
+        let out = pages.output("out.pdf");
+        let url = format!("{server}/page.html");
+        let args = ["--backend", backend, &url];
+        let output = run(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[&out]);
+        assert_ends_with(&output, NOT_FOUND, backend);
+        let parts = missing_parts(&output);
+        let [font, back] = &parts[..] else {
+            panic!("{backend}: {parts:?}");
+        };
+        let start = format!("Error: Failed to load {server}/font.woff, with network status");
+        assert!(font.starts_with(&start), "{backend}: {font}");
+        let expected = format!("Warning: Failed to load {server}/back.png (ignore)");
+        assert_eq!(back, &expected, "{backend}");
+    }
+}
+
+#[test]
+fn a_picture_that_a_header_misses_is_reported_once() {
+    for backend in backends() {
+        let pages = Pages::new();
+        let page = pages.add("page.html", "<p>1</p><p style='break-before:page'>2</p>");
+        // With a script it is printed for each page.
+        let header = pages.add("header.html", "<script>1</script>Header<img src=logo.png>");
+        let out = pages.output("out.pdf");
+        let args = ["--backend", &backend, "--header-html"];
+        let output = succeed(
+            env!("CARGO_BIN_EXE_wkhtmltopdf"),
+            &args,
+            &[&header, &page, &out],
+        );
+        let parts = missing_parts(&output);
+        assert_eq!(parts.len(), 1, "{backend}: {parts:?}");
+        assert!(
+            parts[0].ends_with("/logo.png (ignore)"),
+            "{backend}: {parts:?}"
+        );
+    }
+}
+
+#[test]
+fn what_a_page_does_not_miss_is_not_reported() {
+    // A broken script, what is given up, and what may be needed later.
+    let html = "<!DOCTYPE html><link rel=icon href=/icon.png><link rel=prefetch href=/later.html>\
+                <p>Page<img src='data:image/png;base64,eA=='>\
+                <script src=/script.js></script><script>\
+                const giveUp = new AbortController();\
+                fetch('/slow', { signal: giveUp.signal }).catch(() => {});\
+                giveUp.abort();</script>";
+    let server = serve(vec![
+        ("/page.html", "text/html", html.into()),
+        (
+            "/broken.html",
+            "text/html",
+            "<!DOCTYPE html><img src=/broken>".into(),
+        ),
+        ("/broken", "image/png", "no picture".into()),
+        ("/script.js", "text/javascript", "throw 1".into()),
+    ]);
+    for backend in backends() {
+        let pages = Pages::new();
+        std::fs::write(pages.output("broken"), "no picture").expect("write a file");
+        let local = pages.add("page.html", "<p>Page<img src=broken>");
+        let mut inputs = vec![PathBuf::from(format!("{server}/page.html")), local];
+        // Old versions of Qt do not know that the server has the picture.
+        if backend != "qt" {
+            inputs.push(format!("{server}/broken.html").into());
+        }
+        for page in &inputs {
+            let out = pages.output("out.pdf");
+            let args = ["--backend", &backend];
+            let output = succeed(env!("CARGO_BIN_EXE_wkhtmltopdf"), &args, &[page, &out]);
+            let parts = missing_parts(&output);
+            assert!(parts.is_empty(), "{backend} {page:?}: {parts:?}");
+        }
+    }
+}
+
 #[test]
 fn a_page_that_does_not_load_is_handled_as_asked() {
     let server = serve_errors();
@@ -4046,7 +4260,10 @@ fn hosts_can_be_asked_without_the_proxy() {
             assert_eq!(proxy.take(), [ITS_PICTURE, THE_PAGE], "{backend}");
         } else {
             assert_eq!(proxy.take(), [THE_PAGE], "{backend}");
-            assert_eq!(warnings.len(), 1, "{backend}: {warnings:?}");
+            // Without the proxy there is no such server.
+            let picture = format!("Failed to load {ITS_PICTURE} (ignore)");
+            assert!(warnings.contains(&picture), "{backend}: {warnings:?}");
+            assert_eq!(warnings.len(), 2, "{backend}: {warnings:?}");
         }
         assert!(
             warnings.iter().any(|text| text.contains("*.example")),
@@ -4355,8 +4572,9 @@ fn scripts_cannot_read_blocked_files() {
 
 #[test]
 fn blocked_files_are_named() {
-    // WebKit does not say what it blocks.
-    for backend in backends().iter().filter(|name| *name != "webkit") {
+    // WebKitGTK does not say what it blocks.
+    let is_silent = |name: &str| name == "webkit" && cfg!(target_os = "linux");
+    for backend in backends().iter().filter(|name| !is_silent(name)) {
         let pages = Pages::new();
         let page = pages.add("page.html", "<img src='secret.png'>");
         for (binary, out) in [

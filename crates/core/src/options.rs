@@ -103,6 +103,7 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--encoding",
             "--javascript-delay",
             "--load-error-handling",
+            "--load-media-error-handling",
             "--minimum-font-size",
             "--no-background",
             "--no-images",
@@ -123,6 +124,7 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--encoding",
             "--javascript-delay",
             "--load-error-handling",
+            "--load-media-error-handling",
             "--minimum-font-size",
             "--no-background",
             "--no-images",
@@ -145,6 +147,7 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--encoding",
             "--javascript-delay",
             "--load-error-handling",
+            "--load-media-error-handling",
             "--minimum-font-size",
             "--no-background",
             "--no-images",
@@ -169,6 +172,21 @@ pub fn followed_page_options(backend: RenderBackend) -> &'static [&'static str] 
             "--username, --password",
         ],
     }
+}
+
+/// A message for each given option of a page that an engine follows in part only.
+pub fn partly_followed_warnings(backend: RenderBackend, load: &LoadPage) -> Vec<String> {
+    let unseen = match backend {
+        RenderBackend::Qt => "style sheets of other servers",
+        RenderBackend::Webkit if cfg!(target_os = "macos") => "local style sheets",
+        _ => return Vec::new(),
+    };
+    let is_given = load.media_load_error_handling != LoadErrorHandling::Ignore;
+    let message = format!(
+        "--load-media-error-handling misses pictures that do not load in {unseen} with this \
+         backend"
+    );
+    is_given.then_some(message).into_iter().collect()
 }
 
 /// A message for each given option that is not followed.
@@ -214,6 +232,7 @@ mod tests {
             username: Some("me".into()),
             js_delay: 0,
             load_error_handling: LoadErrorHandling::Skip,
+            media_load_error_handling: LoadErrorHandling::Skip,
             window_status: Some("ready".into()),
             custom_headers: vec![("a".into(), "b".into())],
             cookies: vec![("a".into(), "b".into())],

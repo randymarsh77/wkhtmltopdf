@@ -18,6 +18,7 @@ use wkhtmltopdf_core::io::{temporary_page, PageSource};
 use wkhtmltopdf_core::load_error::{for_empty_page, EMPTY_PAGE};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
+    partly_followed_warnings,
 };
 use wkhtmltopdf_core::ChromeRenderer;
 use wkhtmltopdf_core::{
@@ -188,6 +189,9 @@ impl Converter for ImageConverter {
         if let Some(error) = &rendered.load_error {
             self.load_errors.add(error);
         }
+        let handling = load.media_load_error_handling;
+        self.load_errors
+            .handle_parts(&rendered.missing_parts, handling, &self.page_warnings);
         self.page_warnings.add(&rendered.warnings);
 
         // Decode the PNG bytes returned by the renderer.
@@ -208,7 +212,10 @@ impl Converter for ImageConverter {
             ("--transparent", s.transparent),
             ("--use-xserver", s.use_graphics),
         ]));
-        ignored_option_warnings(given, &[followed_page_options(self.engine())])
+        let engine = self.engine();
+        let mut warnings = ignored_option_warnings(given, &[followed_page_options(engine)]);
+        warnings.extend(partly_followed_warnings(engine, &s.load_page));
+        warnings
     }
 
     fn page_warnings(&self) -> Vec<String> {

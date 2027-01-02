@@ -35,6 +35,7 @@ use wkhtmltopdf_core::io::{temporary_page, PageSource};
 use wkhtmltopdf_core::load_error::{for_empty_page, EMPTY_PAGE};
 use wkhtmltopdf_core::options::{
     followed_page_options, given_options, given_page_options, ignored_option_warnings,
+    partly_followed_warnings,
 };
 use wkhtmltopdf_core::renderer::{HtmlInput, PrintedPage, RenderError, MARK_OPACITY};
 use wkhtmltopdf_core::{
@@ -230,9 +231,7 @@ impl PdfConverter {
                     }
                     Err(e) => return Err(ConvertError::Render(e.to_string())),
                 };
-            if let Some(error) = &printed.load_error {
-                self.load_errors.add(error);
-            }
+            self.add_load_errors(&printed, object);
             self.page_warnings.add_new(&printed.warnings);
             parts[index] = Some(Part::read(printed, &geometry).map_err(failed)?);
         }
@@ -273,9 +272,7 @@ impl PdfConverter {
     ) -> Result<Option<PrintedPage>, ConvertError> {
         let error = match self.print_with_engine(input, object, geometry, find) {
             Ok(printed) => {
-                if let Some(error) = &printed.load_error {
-                    self.load_errors.add(error);
-                }
+                self.add_load_errors(&printed, object);
                 return Ok(Some(printed));
             }
             Err(RenderError::LoadFailed(error)) => error,
@@ -291,7 +288,17 @@ impl PdfConverter {
         self.print_empty(object, geometry).map(Some)
     }
 
-    /// The same for what has a place in the document whatever comes of it.
+    /// Remember what the page is the error of, and which parts of it did not load.
+    fn add_load_errors(&self, printed: &PrintedPage, object: &PdfObject) {
+        if let Some(error) = &printed.load_error {
+            self.load_errors.add(error);
+        }
+        let handling = object.load.media_load_error_handling;
+        self.load_errors
+            .handle_parts(&printed.missing_parts, handling, &self.page_warnings);
+    }
+
+    /// The same as [`Self::print`] for what has a place in the document whatever comes of it.
     fn print_in_place(
         &self,
         input: &HtmlInput,
@@ -897,7 +904,15 @@ impl Converter for PdfConverter {
             followed_page_options(self.backend),
             followed_pdf_options(self.backend),
         ];
-        ignored_option_warnings(self.given_options(), &followed)
+        let mut warnings = ignored_option_warnings(self.given_options(), &followed);
+        for object in &self.objects {
+            for warning in partly_followed_warnings(self.backend, &object.load) {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+        warnings
     }
 
     fn page_warnings(&self) -> Vec<String> {
